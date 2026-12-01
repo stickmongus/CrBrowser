@@ -1,0 +1,1225 @@
+use crate::state::{ActivePane, BrowserState, PopupKind};
+use crate::storage::WindowBounds;
+use crate::webview;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
+};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
+    InvalidateRect, MonitorFromRect, MonitorFromWindow, ScreenToClient, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetTimer,
+    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, IDC_ARROW, IDC_SIZEWE, IDYES, MB_ICONWARNING, MB_YESNO, NCCALCSIZE_PARAMS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
+};
+
+const TIMER_SLEEP_CHECK: usize = 1001;
+pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
+pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 2;
+const SPLIT_DIVIDER_LOGICAL: i32 = 6;
+const RESIZE_BORDER_LOGICAL: i32 = 5;
+
+#[derive(Clone)]
+pub struct SavedPlacement {
+    pub style: i32,
+    pub placement: WINDOWPLACEMENT,
+}
+
+pub struct BrowserApp {
+    pub hwnd: Cell<HWND>,
+    pub popup_hwnd: Cell<HWND>,
+    pub dpi: Cell<u32>,
+    pub initial_url: RefCell<Option<String>>,
+    pub env: RefCell<Option<ICoreWebView2Environment>>,
+    pub chrome_ctrl: RefCell<Option<ICoreWebView2Controller>>,
+    pub chrome_wv: RefCell<Option<ICoreWebView2>>,
+    pub popup_ctrl: RefCell<Option<ICoreWebView2Controller>>,
+    pub popup_wv: RefCell<Option<ICoreWebView2>>,
+    pub state: RefCell<BrowserState>,
+    pub dragging_split: Cell<bool>,
+    pub saved_placement: RefCell<Option<SavedPlacement>>,
+    pub popup_no_activate: Cell<bool>,
+    pub pending_close: RefCell<Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)>>,
+}
+
+impl BrowserApp {
+    pub fn new(incognito: bool, initial_url: Option<String>) -> Rc<Self> {
+        Rc::new(Self {
+            hwnd: Cell::new(HWND::default()),
+            popup_hwnd: Cell::new(HWND::default()),
+            dpi: Cell::new(96),
+            initial_url: RefCell::new(initial_url),
+            env: RefCell::new(None),
+            chrome_ctrl: RefCell::new(None),
+            chrome_wv: RefCell::new(None),
+            popup_ctrl: RefCell::new(None),
+            popup_wv: RefCell::new(None),
+            state: RefCell::new(BrowserState::new(incognito)),
+            dragging_split: Cell::new(false),
+            saved_placement: RefCell::new(None),
+            popup_no_activate: Cell::new(false),
+            pending_close: RefCell::new(Vec::new()),
+        })
+    }
+
+    pub fn defer_close_webview(
+        &self,
+        ctrl: ICoreWebView2Controller,
+        wv: Option<ICoreWebView2>,
+    ) {
+        unsafe {
+            let _ = ctrl.SetIsVisible(false);
+        }
+        self.pending_close.borrow_mut().push((ctrl, wv));
+        let hwnd = self.hwnd.get();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_FLUSH_CLOSED, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn flush_closed_webviews(&self) {
+        let items: Vec<_> = self.pending_close.borrow_mut().drain(..).collect();
+        for (ctrl, wv) in items {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            drop(wv);
+            drop(ctrl);
+        }
+    }
+
+    pub fn scale(&self, logical: i32) -> i32 {
+        ((logical as f64) * (self.dpi.get() as f64) / 96.0).round() as i32
+    }
+
+    pub fn chrome_top_inset(&self) -> i32 {
+        let st = self.state.borrow();
+        if st.fullscreen || st.maximized {
+            0
+        } else {
+            // 3px top frame margin so native Windows top-edge resize works seamlessly
+            self.scale(3)
+        }
+    }
+
+    pub fn border_inset(&self) -> i32 {
+        let st = self.state.borrow();
+        if st.fullscreen || st.maximized {
+            0
+        } else {
+            self.scale(1)
+        }
+    }
+
+    pub fn content_rect(&self) -> RECT {
+        let hwnd = self.hwnd.get();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let top_inset = self.chrome_top_inset();
+        let side_inset = self.border_inset();
+        let chrome_h = self.scale(self.state.borrow().chrome_height_logical());
+        RECT {
+            left: side_inset,
+            top: top_inset + chrome_h,
+            right: (rc.right - side_inset).max(side_inset),
+            bottom: (rc.bottom - side_inset).max(top_inset + chrome_h),
+        }
+    }
+
+    pub fn split_divider_rect(&self) -> Option<RECT> {
+        let (split_active, ratio) = {
+            let st = self.state.borrow();
+            (st.right_tab_id.is_some(), st.split_ratio)
+        };
+        if !split_active {
+            return None;
+        }
+        let cr = self.content_rect();
+        let w = (cr.right - cr.left).max(1);
+        let div_w = self.scale(SPLIT_DIVIDER_LOGICAL).max(4);
+        let center_x = cr.left + ((w as f32) * ratio).round() as i32;
+        let left = (center_x - div_w / 2).clamp(cr.left + 80, (cr.right - 80 - div_w).max(cr.left));
+        Some(RECT {
+            left,
+            top: cr.top,
+            right: left + div_w,
+            bottom: cr.bottom,
+        })
+    }
+
+    pub fn layout_webviews(&self) {
+        let hwnd = self.hwnd.get();
+        if hwnd.0.is_null() {
+            return;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+
+        let top_inset = self.chrome_top_inset();
+        let side_inset = self.border_inset();
+        let chrome_h = self.scale(self.state.borrow().chrome_height_logical());
+
+        // Layout Chrome Shell WebView
+        let chrome_ctrl_opt = self.chrome_ctrl.borrow().clone();
+        if let Some(ctrl) = chrome_ctrl_opt {
+            let visible = chrome_h > 0;
+            let bounds = RECT {
+                left: side_inset,
+                top: top_inset,
+                right: (w - side_inset).max(side_inset),
+                bottom: top_inset + chrome_h,
+            };
+            unsafe {
+                let _ = ctrl.SetIsVisible(visible);
+                if visible {
+                    let _ = ctrl.SetBounds(bounds);
+                }
+            }
+        }
+
+        // Layout Content WebViews (single or split view)
+        let cr = self.content_rect();
+        let div_rect = self.split_divider_rect();
+
+        let (left_id, right_id, tab_ctrls): (
+            Option<u64>,
+            Option<u64>,
+            Vec<(u64, ICoreWebView2Controller)>,
+        ) = {
+            let st = self.state.borrow();
+            let list = st
+                .tabs
+                .iter()
+                .filter_map(|t| t.controller.clone().map(|c| (t.id, c)))
+                .collect();
+            (st.left_tab_id, st.right_tab_id, list)
+        };
+
+        let left_bounds = if let Some(div) = div_rect {
+            RECT {
+                left: cr.left,
+                top: cr.top,
+                right: div.left.max(cr.left),
+                bottom: cr.bottom,
+            }
+        } else {
+            cr
+        };
+
+        let right_bounds = div_rect.map(|div| RECT {
+            left: div.right.min(cr.right),
+            top: cr.top,
+            right: cr.right,
+            bottom: cr.bottom,
+        });
+
+        for (tab_id, ctrl) in tab_ctrls {
+            unsafe {
+                if Some(tab_id) == left_id {
+                    let _ = ctrl.SetBounds(left_bounds);
+                    let _ = ctrl.SetIsVisible(true);
+                } else if Some(tab_id) == right_id {
+                    if let Some(rb) = right_bounds {
+                        let _ = ctrl.SetBounds(rb);
+                        let _ = ctrl.SetIsVisible(true);
+                    }
+                } else {
+                    let _ = ctrl.SetIsVisible(false);
+                }
+            }
+        }
+
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+
+    pub fn update_window_title(&self) {
+        let title = {
+            let st = self.state.borrow();
+            let prefix = if st.always_on_top { "[항상 위] " } else { "" };
+            let suffix = if st.storage.incognito {
+                " - CrBrowser (시크릿)"
+            } else {
+                " - CrBrowser"
+            };
+            match st.focused_tab() {
+                Some(t) if !t.title.is_empty() => format!("{prefix}{}{suffix}", t.title),
+                _ => format!("{prefix}CrBrowser{}", if st.storage.incognito { " (시크릿)" } else { "" }),
+            }
+        };
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd.get(), PCWSTR(wide.as_ptr()));
+        }
+    }
+
+    pub fn start_window_drag(&self) {
+        self.hide_popup();
+        unsafe {
+            let _ = ReleaseCapture();
+            SendMessageW(
+                self.hwnd.get(),
+                WM_NCLBUTTONDOWN,
+                WPARAM(2), // HTCAPTION
+                LPARAM(0),
+            );
+        }
+    }
+
+    pub fn minimize(&self) {
+        self.hide_popup();
+        unsafe {
+            let _ = ShowWindow(self.hwnd.get(), SW_MINIMIZE);
+        }
+    }
+
+    pub fn toggle_maximize(&self) {
+        self.hide_popup();
+        let hwnd = self.hwnd.get();
+        unsafe {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
+    pub fn toggle_always_on_top(&self) {
+        let on_top = {
+            let mut st = self.state.borrow_mut();
+            st.always_on_top = !st.always_on_top;
+            let msg = if st.always_on_top {
+                "창 항상 위 켜짐 (Alt+T)"
+            } else {
+                "창 항상 위 꺼짐"
+            };
+            st.set_toast(msg, "info");
+            st.always_on_top
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd.get(),
+                if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        self.update_window_title();
+        webview::push_ui_state(self);
+    }
+
+    pub fn toggle_fullscreen(&self) {
+        self.hide_popup();
+        let hwnd = self.hwnd.get();
+        let enter_fs = {
+            let mut st = self.state.borrow_mut();
+            st.fullscreen = !st.fullscreen;
+            st.fullscreen
+        };
+
+        unsafe {
+            if enter_fs {
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                let _ = GetWindowPlacement(hwnd, &mut wp);
+                *self.saved_placement.borrow_mut() = Some(SavedPlacement {
+                    style,
+                    placement: wp,
+                });
+
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let _ = GetMonitorInfoW(mon, &mut mi);
+                let r = mi.rcMonitor;
+
+                SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as i32));
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_FRAMECHANGED,
+                );
+            } else {
+                let saved_opt = self.saved_placement.borrow_mut().take();
+                if let Some(saved) = saved_opt {
+                    SetWindowLongW(hwnd, GWL_STYLE, saved.style);
+                    let _ = SetWindowPlacement(hwnd, &saved.placement);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+        }
+        self.layout_webviews();
+        webview::push_ui_state(self);
+    }
+
+    pub fn show_popup(
+        &self,
+        kind: PopupKind,
+        logical_x: i32,
+        logical_y: i32,
+        logical_w: i32,
+        logical_h: i32,
+        no_activate: bool,
+        payload_json: &str,
+    ) {
+        let popup_hwnd = self.popup_hwnd.get();
+        if popup_hwnd.0.is_null() {
+            return;
+        }
+        let main_hwnd = self.hwnd.get();
+        let mut main_rect = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(main_hwnd, &mut main_rect);
+        }
+
+        // Convert client-relative logical coords to screen physical coords
+        let mut client_origin = POINT { x: 0, y: 0 };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(main_hwnd, &mut client_origin);
+        }
+
+        let top_inset = self.chrome_top_inset();
+        let side_inset = self.border_inset();
+        let px = client_origin.x + side_inset + self.scale(logical_x);
+        let py = client_origin.y + top_inset + self.scale(logical_y);
+        let pw = self.scale(logical_w).max(120);
+        let ph = self.scale(logical_h).max(40);
+
+        // Clamp within current monitor work area so popup never clips off-screen
+        let mon = unsafe { MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = GetMonitorInfoW(mon, &mut mi);
+        }
+        let work = mi.rcWork;
+        let pw = pw.min((work.right - work.left - 16).max(160));
+        let ph = ph.min((work.bottom - work.top - 16).max(120));
+        let final_x = px.clamp(work.left + 4, (work.right - pw - 4).max(work.left + 4));
+        let final_y = py.clamp(work.top + 4, (work.bottom - ph - 4).max(work.top + 4));
+
+        self.state.borrow_mut().popup_kind = kind;
+        self.popup_no_activate.set(no_activate);
+
+        let popup_wv_opt = self.popup_wv.borrow().clone();
+        if let Some(wv) = popup_wv_opt {
+            let wide: Vec<u16> = payload_json
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(wide.as_ptr()));
+            }
+        }
+
+        let popup_ctrl_opt = self.popup_ctrl.borrow().clone();
+        if let Some(ctrl) = popup_ctrl_opt {
+            unsafe {
+                let _ = ctrl.SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: pw,
+                    bottom: ph,
+                });
+                let _ = ctrl.SetIsVisible(true);
+            }
+        }
+
+        unsafe {
+            let flags = if no_activate {
+                SWP_NOACTIVATE
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
+            };
+            let _ = SetWindowPos(popup_hwnd, HWND_TOP, final_x, final_y, pw, ph, flags);
+            let _ = ShowWindow(
+                popup_hwnd,
+                if no_activate { SW_SHOWNOACTIVATE } else { SW_SHOW },
+            );
+        }
+    }
+
+    pub fn hide_popup(&self) {
+        let had = {
+            let mut st = self.state.borrow_mut();
+            let prev = st.popup_kind != PopupKind::None;
+            st.popup_kind = PopupKind::None;
+            st.omnibox_urls.clear();
+            st.omnibox_selected = None;
+            prev
+        };
+        if !had {
+            return;
+        }
+        let popup_hwnd = self.popup_hwnd.get();
+        if !popup_hwnd.0.is_null() {
+            unsafe {
+                let _ = ShowWindow(popup_hwnd, SW_HIDE);
+            }
+        }
+        let popup_ctrl_opt = self.popup_ctrl.borrow().clone();
+        if let Some(ctrl) = popup_ctrl_opt {
+            unsafe {
+                let _ = ctrl.SetIsVisible(false);
+            }
+        }
+    }
+
+    pub fn theme_colors(&self) -> (COLORREF, COLORREF, COLORREF, bool) {
+        let (theme, accent_hex) = {
+            let st = self.state.borrow();
+            (
+                st.storage.settings.theme.clone(),
+                st.storage.settings.accent_color.clone(),
+            )
+        };
+        let accent = parse_hex_colorref(&accent_hex).unwrap_or(COLORREF(0x00FF8C4F));
+        match theme.as_str() {
+            "light" => (
+                COLORREF(0x00F9F4F1), // #f1f4f9 (BGR)
+                COLORREF(0x00E5DAD4), // #d4dae5 (BGR)
+                accent,
+                false,
+            ),
+            "midnight" => (
+                COLORREF(0x00140F0D), // #0d0f14 (BGR)
+                COLORREF(0x002B221D), // #1d222b (BGR)
+                accent,
+                true,
+            ),
+            _ => (
+                COLORREF(0x001E1918), // #18191e (BGR)
+                COLORREF(0x00332D2B), // #2b2d33 (BGR)
+                accent,
+                true,
+            ),
+        }
+    }
+
+    pub fn apply_window_theme(&self) {
+        let (_, _, _, is_dark) = self.theme_colors();
+        let dark = BOOL(if is_dark { 1 } else { 0 });
+        for h in [self.hwnd.get(), self.popup_hwnd.get()] {
+            if !h.0.is_null() {
+                unsafe {
+                    let _ = DwmSetWindowAttribute(
+                        h,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        &dark as *const _ as *const _,
+                        std::mem::size_of::<BOOL>() as u32,
+                    );
+                    let _ = InvalidateRect(h, None, false);
+                }
+            }
+        }
+    }
+
+    pub fn save_window_bounds(&self) {
+        let hwnd = self.hwnd.get();
+        if hwnd.0.is_null() {
+            return;
+        }
+        let is_fs = self.state.borrow().fullscreen;
+        if is_fs {
+            return;
+        }
+        unsafe {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                let r = wp.rcNormalPosition;
+                let w = (r.right - r.left).max(520);
+                let h = (r.bottom - r.top).max(380);
+                let bounds = WindowBounds {
+                    x: r.left,
+                    y: r.top,
+                    width: w,
+                    height: h,
+                    maximized: IsZoomed(hwnd).as_bool(),
+                };
+                let mut st = self.state.borrow_mut();
+                st.storage.settings.window_bounds = Some(bounds);
+                st.storage.save_settings();
+            }
+        }
+    }
+
+    pub fn spawn_new_window(&self, incognito: bool, url: Option<&str>) {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = std::process::Command::new(exe);
+            if incognito {
+                cmd.arg("--incognito");
+            }
+            if let Some(u) = url {
+                if !u.is_empty() {
+                    cmd.arg(u);
+                }
+            }
+            let _ = cmd.spawn();
+        }
+    }
+
+    pub fn open_path_in_shell(&self, path: &str, reveal_folder: bool) {
+        if reveal_folder {
+            let arg = format!("/select,\"{path}\"");
+            let arg_w: Vec<u16> = arg.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                ShellExecuteW(
+                    self.hwnd.get(),
+                    w!("open"),
+                    w!("explorer.exe"),
+                    PCWSTR(arg_w.as_ptr()),
+                    PCWSTR::null(),
+                    SW_SHOW,
+                );
+            }
+        } else {
+            let p_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                ShellExecuteW(
+                    self.hwnd.get(),
+                    w!("open"),
+                    PCWSTR(p_w.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOW,
+                );
+            }
+        }
+    }
+
+    pub fn trim_process_memory(&self) {
+        unsafe {
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
+
+    pub fn request_close(&self) {
+        let in_progress = self.state.borrow().in_progress_downloads_count();
+        if in_progress > 0 {
+            let res = unsafe {
+                MessageBoxW(
+                    self.hwnd.get(),
+                    w!("진행 중인 다운로드가 있습니다. 브라우저를 종료하시겠습니까?\n종료 시 다운로드가 취소됩니다."),
+                    w!("다운로드 진행 중 - CrBrowser"),
+                    MB_YESNO | MB_ICONWARNING,
+                )
+            };
+            if res != IDYES {
+                return;
+            }
+        }
+        self.save_window_bounds();
+        self.state.borrow().save_session();
+        self.hide_popup();
+        unsafe {
+            let _ = KillTimer(self.hwnd.get(), TIMER_SLEEP_CHECK);
+            let _ = DestroyWindow(self.hwnd.get());
+        }
+    }
+}
+
+fn parse_hex_colorref(hex: &str) -> Option<COLORREF> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u32::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u32::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u32::from_str_radix(&s[4..6], 16).ok()?;
+    Some(COLORREF((b << 16) | (g << 8) | r))
+}
+
+pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND)> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None)?;
+        let hicon = LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default();
+        let bg_brush = CreateSolidBrush(COLORREF(0x001E1918)); // #18191e (BGR)
+
+        let main_class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(main_wnd_proc),
+            hInstance: hinstance.into(),
+            hIcon: hicon,
+            hIconSm: hicon,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: bg_brush,
+            lpszClassName: w!("CBrowserMainWindow"),
+            ..Default::default()
+        };
+        RegisterClassExW(&main_class);
+
+        let popup_brush = CreateSolidBrush(COLORREF(0x0028211F)); // #1f2128 (BGR)
+        let popup_class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(popup_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: popup_brush,
+            lpszClassName: w!("CBrowserPopupWindow"),
+            ..Default::default()
+        };
+        RegisterClassExW(&popup_class);
+
+        let title = if app.state.borrow().storage.incognito {
+            w!("CrBrowser (시크릿)")
+        } else {
+            w!("CrBrowser")
+        };
+
+        let (init_x, init_y, init_w, init_h, start_max) = {
+            let saved = app.state.borrow().storage.settings.window_bounds.clone();
+            if let Some(b) = saved {
+                let w = b.width.clamp(520, 3840);
+                let h = b.height.clamp(380, 2160);
+                let rect = RECT {
+                    left: b.x,
+                    top: b.y,
+                    right: b.x + w,
+                    bottom: b.y + h,
+                };
+                let mon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let work = mi.rcWork;
+                    let cw = w.min((work.right - work.left).max(520));
+                    let ch = h.min((work.bottom - work.top).max(380));
+                    let cx = b.x.clamp(work.left, (work.right - cw).max(work.left));
+                    let cy = b.y.clamp(work.top, (work.bottom - ch).max(work.top));
+                    (cx, cy, cw, ch, b.maximized)
+                } else {
+                    (CW_USEDEFAULT, CW_USEDEFAULT, 1320, 840, b.maximized)
+                }
+            } else {
+                (CW_USEDEFAULT, CW_USEDEFAULT, 1320, 840, false)
+            }
+        };
+
+        let raw_ptr = Rc::into_raw(Rc::clone(app)) as *const std::ffi::c_void;
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            w!("CBrowserMainWindow"),
+            title,
+            WS_OVERLAPPEDWINDOW,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
+            None,
+            None,
+            hinstance,
+            Some(raw_ptr),
+        )?;
+
+        app.hwnd.set(hwnd);
+        let dpi = GetDpiForWindow(hwnd);
+        app.dpi.set(if dpi > 0 { dpi } else { 96 });
+
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 1,
+            cyBottomHeight: 0,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        // Owned floating popup window (for Omnibox suggestions, menus, popovers)
+        let popup_ptr = Rc::into_raw(Rc::clone(app)) as *const std::ffi::c_void;
+        let popup_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("CBrowserPopupWindow"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            320,
+            240,
+            hwnd,
+            None,
+            hinstance,
+            Some(popup_ptr),
+        )?;
+        app.popup_hwnd.set(popup_hwnd);
+
+        app.apply_window_theme();
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            popup_hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+
+        let _ = SetTimer(hwnd, TIMER_SLEEP_CHECK, 60_000, None);
+
+        // Background GitHub Releases update check (delayed 2.5s -> zero startup impact!)
+        crate::updater::spawn_update_check(hwnd, WM_APP_UPDATE_EVENT, false, 2500);
+
+        // Show immediately so perceived launch delay is virtually zero!
+        let _ = ShowWindow(hwnd, if start_max { SW_MAXIMIZE } else { SW_SHOW });
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+
+        Ok((hwnd, popup_hwnd))
+    }
+}
+
+unsafe fn get_app(hwnd: HWND) -> Option<Rc<BrowserApp>> {
+    let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+    ) as *const BrowserApp;
+    if ptr.is_null() {
+        None
+    } else {
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
+}
+
+unsafe extern "system" fn main_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
+        let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+        if !cs.lpCreateParams.is_null() {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                cs.lpCreateParams as isize,
+            );
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let Some(app) = get_app(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+
+    match msg {
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                let is_fs = app.state.borrow().fullscreen;
+                if !is_fs && IsZoomed(hwnd).as_bool() {
+                    // Prevent maximized borderless window from overflowing past monitor work area
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        params.rgrc[0] = mi.rcWork;
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_NCHITTEST => {
+            let is_fs = app.state.borrow().fullscreen;
+            let is_max = IsZoomed(hwnd).as_bool();
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+            if !is_fs && !is_max {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                let b = app.scale(RESIZE_BORDER_LOGICAL).max(4);
+                let left = x < rc.left + b;
+                let right = x >= rc.right - b;
+                let top = y < rc.top + b;
+                let bottom = y >= rc.bottom - b;
+
+                if top && left {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if top && right {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if bottom && left {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if bottom && right {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if left {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if right {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if top {
+                    return LRESULT(HTTOP as isize);
+                }
+                if bottom {
+                    return LRESULT(HTBOTTOM as isize);
+                }
+            }
+
+            // Check if cursor is over Split View divider
+            if let Some(div) = app.split_divider_rect() {
+                let mut pt = POINT { x, y };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if pt.x >= div.left - 2
+                    && pt.x <= div.right + 2
+                    && pt.y >= div.top
+                    && pt.y <= div.bottom
+                {
+                    return LRESULT(HTCLIENT as isize);
+                }
+            }
+
+            LRESULT(HTCLIENT as isize)
+        }
+
+        WM_SETCURSOR => {
+            if let Some(div) = app.split_divider_rect() {
+                let mut pt = POINT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if app.dragging_split.get()
+                    || (pt.x >= div.left - 2
+                        && pt.x <= div.right + 2
+                        && pt.y >= div.top
+                        && pt.y <= div.bottom)
+                {
+                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
+                        SetCursor(cur);
+                        return LRESULT(1);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_LBUTTONDOWN => {
+            if let Some(div) = app.split_divider_rect() {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if x >= div.left - 3 && x <= div.right + 3 && y >= div.top && y <= div.bottom {
+                    app.dragging_split.set(true);
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
+            }
+            app.hide_popup();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_MOUSEMOVE => {
+            if app.dragging_split.get() {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let cr = app.content_rect();
+                let w = (cr.right - cr.left).max(1) as f32;
+                let ratio = ((x - cr.left) as f32 / w).clamp(0.2, 0.8);
+                app.state.borrow_mut().split_ratio = ratio;
+                app.layout_webviews();
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_LBUTTONUP => {
+            if app.dragging_split.get() {
+                app.dragging_split.set(false);
+                let _ = ReleaseCapture();
+                app.state.borrow().save_session();
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO);
+            mmi.ptMinTrackSize.x = app.scale(520);
+            mmi.ptMinTrackSize.y = app.scale(380);
+            LRESULT(0)
+        }
+
+        WM_SIZE => {
+            let zoomed = IsZoomed(hwnd).as_bool();
+            let changed = {
+                let mut st = app.state.borrow_mut();
+                let prev = st.maximized;
+                st.maximized = zoomed;
+                prev != zoomed
+            };
+            app.hide_popup();
+            app.layout_webviews();
+            if changed {
+                webview::push_ui_state(&app);
+            }
+            LRESULT(0)
+        }
+
+        WM_MOVE => {
+            app.hide_popup();
+            LRESULT(0)
+        }
+
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            if new_dpi > 0 {
+                app.dpi.set(new_dpi);
+            }
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            app.layout_webviews();
+            LRESULT(0)
+        }
+
+        WM_ERASEBKGND => LRESULT(1),
+
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let (bg_col, div_col, acc_col, _) = app.theme_colors();
+            let bg = CreateSolidBrush(bg_col);
+            let _ = FillRect(hdc, &rc, bg);
+            let _ = DeleteObject(bg);
+
+            // Paint Split View divider and subtle active-pane indicator
+            if let Some(div) = app.split_divider_rect() {
+                let div_brush = CreateSolidBrush(div_col);
+                let _ = FillRect(hdc, &div, div_brush);
+                let _ = DeleteObject(div_brush);
+
+                // Center grip pill on the divider
+                let mid_y = (div.top + div.bottom) / 2;
+                let pill = RECT {
+                    left: div.left + 1,
+                    top: (mid_y - 24).max(div.top),
+                    right: (div.right - 1).max(div.left + 2),
+                    bottom: (mid_y + 24).min(div.bottom),
+                };
+                let accent = CreateSolidBrush(acc_col);
+                let _ = FillRect(hdc, &pill, accent);
+
+                // Subtle 2px top accent bar over the active split pane
+                let cr = app.content_rect();
+                let active_pane = app.state.borrow().active_pane;
+                let bar = match active_pane {
+                    ActivePane::Left => RECT {
+                        left: cr.left,
+                        top: cr.top.saturating_sub(2),
+                        right: div.left,
+                        bottom: cr.top,
+                    },
+                    ActivePane::Right => RECT {
+                        left: div.right,
+                        top: cr.top.saturating_sub(2),
+                        right: cr.right,
+                        bottom: cr.top,
+                    },
+                };
+                let _ = FillRect(hdc, &bar, accent);
+                let _ = DeleteObject(accent);
+            }
+
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+
+        WM_APP_FLUSH_CLOSED => {
+            app.flush_closed_webviews();
+            LRESULT(0)
+        }
+
+        WM_APP_UPDATE_EVENT => {
+            let ptr = lparam.0 as *mut crate::updater::UpdateCheckOutcome;
+            if !ptr.is_null() {
+                let outcome = unsafe { Box::from_raw(ptr) };
+                webview::handle_update_outcome(&app, *outcome);
+            }
+            LRESULT(0)
+        }
+
+        WM_SETFOCUS => {
+            webview::focus_active_content_or_chrome(&app);
+            LRESULT(0)
+        }
+
+        WM_ACTIVATE => {
+            let active_state = (wparam.0 & 0xFFFF) as u32;
+            if active_state == 0 {
+                // Main window deactivated; if newly active window is not our popup, hide popup
+                let other = HWND(lparam.0 as *mut std::ffi::c_void);
+                if other != app.popup_hwnd.get() {
+                    app.hide_popup();
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_TIMER => {
+            if wparam.0 == TIMER_SLEEP_CHECK {
+                webview::suspend_idle_tabs(&app);
+            }
+            LRESULT(0)
+        }
+
+        WM_CLOSE => {
+            app.request_close();
+            LRESULT(0)
+        }
+
+        WM_DESTROY => {
+            app.state.borrow().storage.cleanup_incognito();
+            // Drop the Rc stored in GWLP_USERDATA
+            let ptr = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                0,
+            ) as *const BrowserApp;
+            if !ptr.is_null() {
+                drop(Rc::from_raw(ptr));
+            }
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
+        let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+        if !cs.lpCreateParams.is_null() {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                cs.lpCreateParams as isize,
+            );
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let Some(app) = get_app(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+
+    match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE => {
+            if app.popup_no_activate.get() {
+                return LRESULT(3); // MA_NOACTIVATE
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_ACTIVATE => {
+            let active_state = (wparam.0 & 0xFFFF) as u32;
+            if active_state == 0 && !app.popup_no_activate.get() {
+                app.hide_popup();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DESTROY => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                0,
+            ) as *const BrowserApp;
+            if !ptr.is_null() {
+                drop(Rc::from_raw(ptr));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

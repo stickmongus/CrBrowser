@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg: #1e2028;
+    --bg-hover: rgba(255,255,255,0.08);
+    --border: rgba(255,255,255,0.10);
+    --text: #eef1f6;
+    --muted: #96a0b0;
+    --accent: #4f8cff;
+    --danger: #ff6b6b;
+    --success: #38c172;
+    --warn: #f5a524;
+  }
+  [data-theme="midnight"] {
+    --bg: #11141d;
+    --bg-hover: rgba(255,255,255,0.07);
+  }
+  [data-theme="light"] {
+    --bg: #ffffff;
+    --bg-hover: rgba(15,23,42,0.06);
+    --border: rgba(15,23,42,0.12);
+    --text: #161a24;
+    --muted: #5a6475;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--border);
+    font-family: 'Segoe UI Variable', 'Segoe UI', 'Malgun Gothic', sans-serif;
+    font-size: 13px; overflow-y: auto; overflow-x: hidden;
+  }
+  body::-webkit-scrollbar { width: 6px; }
+  body::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.16); border-radius: 99px; }
+
+  #root { padding: 6px; }
+
+  .item {
+    width: 100%; border: 0; background: transparent; color: var(--text);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 7px 10px; border-radius: 8px; cursor: pointer;
+    font-family: inherit; font-size: 12.5px; text-align: left;
+  }
+  .item:hover { background: var(--bg-hover); }
+  .item.danger { color: var(--danger); }
+  .item-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+  .item-icon { width: 18px; text-align: center; opacity: 0.9; flex-shrink: 0; }
+  .item-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .shortcut { color: var(--muted); font-size: 11px; flex-shrink: 0; }
+
+  .sep { height: 1px; background: var(--border); margin: 5px 6px; }
+  .section-title {
+    padding: 4px 10px; font-size: 11px; font-weight: 600;
+    color: var(--muted); letter-spacing: .2px;
+  }
+
+  .zoom-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 10px; gap: 6px;
+  }
+  .zoom-controls { display: flex; align-items: center; gap: 4px; }
+  .mini-btn {
+    border: 1px solid var(--border); background: rgba(255,255,255,0.05);
+    color: var(--text); border-radius: 6px; height: 24px; min-width: 28px;
+    padding: 0 7px; font-size: 12px; cursor: pointer; font-family: inherit;
+  }
+  .mini-btn:hover { background: rgba(255,255,255,0.14); }
+
+  /* Omnibox suggestions */
+  .omni-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 11px; border-radius: 8px; cursor: pointer;
+    border-left: 2.5px solid transparent;
+  }
+  .omni-item:hover { background: var(--bg-hover); }
+  .omni-item.selected {
+    background: rgba(79,140,255,0.18);
+    border-left-color: var(--accent);
+  }
+  .omni-meta { min-width: 0; flex: 1; }
+  .omni-title { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .omni-url { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Shield / Downloads Cards */
+  .card-head {
+    padding: 8px 10px 10px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .card-title { font-weight: 600; font-size: 13.5px; }
+  .card-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .stat-box {
+    margin: 8px 6px; padding: 10px 12px; border-radius: 10px;
+    background: rgba(79,140,255,0.12); border: 1px solid rgba(79,140,255,0.24);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .stat-num { font-size: 20px; font-weight: 700; color: #7cc4ff; }
+  .toggle-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; border-radius: 8px; cursor: pointer;
+  }
+  .toggle-row:hover { background: var(--bg-hover); }
+  .pill-status {
+    font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    background: rgba(255,255,255,0.1); color: var(--muted);
+  }
+  .pill-status.on { background: rgba(56,193,114,0.22); color: #6ee7b7; }
+  .pill-status.warn { background: rgba(245,165,36,0.22); color: #fcd34d; }
+
+  .dl-card {
+    padding: 8px 10px; border-radius: 8px; margin: 4px 2px;
+    background: rgba(255,255,255,0.04); border: 1px solid var(--border);
+  }
+  .dl-name { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dl-meta { font-size: 11px; color: var(--muted); margin: 3px 0 6px; display: flex; justify-content: space-between; }
+  .bar-bg { height: 4px; border-radius: 99px; background: rgba(255,255,255,0.1); overflow: hidden; margin-bottom: 6px; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; }
+  .dl-actions { display: flex; gap: 6px; }
+  .empty { padding: 26px 12px; text-align: center; color: var(--muted); font-size: 12.5px; }
+</style>
+</head>
+<body>
+  <div id="root"></div>
+
+<script>
+const send = (action, extra = {}) => window.chrome?.webview?.postMessage({ action, ...extra });
+const root = document.getElementById('root');
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+  return (b / 1073741824).toFixed(2) + ' GB';
+}
+
+function menuItem(icon, label, shortcut, action, extra = {}, danger = false) {
+  const b = document.createElement('button');
+  b.className = 'item' + (danger ? ' danger' : '');
+  b.innerHTML = `<span class="item-left"><span class="item-icon">${icon}</span><span class="item-label">${esc(label)}</span></span>`
+    + (shortcut ? `<span class="shortcut">${esc(shortcut)}</span>` : '');
+  b.onclick = () => send(action, extra);
+  return b;
+}
+
+function sep() {
+  const d = document.createElement('div');
+  d.className = 'sep';
+  return d;
+}
+
+function renderOmnibox(data) {
+  root.innerHTML = '';
+  for (const it of (data.items || [])) {
+    const d = document.createElement('div');
+    d.className = 'omni-item';
+    const ic = it.kind === 'bookmark' ? '★' : it.kind === 'history' ? '🕒' : '🔍';
+    d.innerHTML = `<span>${ic}</span><div class="omni-meta"><div class="omni-title">${esc(it.title)}</div><div class="omni-url">${esc(it.url)}</div></div>`;
+    d.onmousedown = (e) => {
+      e.preventDefault();
+      send('navigate', { url: it.url });
+    };
+    root.appendChild(d);
+  }
+}
+
+function renderMainMenu(s) {
+  root.innerHTML = '';
+  const act = s.active;
+  root.appendChild(menuItem('＋', '새 탭', 'Ctrl+T', 'new_tab'));
+  root.appendChild(menuItem('🗔', '새 창', 'Ctrl+N', 'new_window'));
+  root.appendChild(menuItem('🕶', '새 시크릿 창', 'Ctrl+Shift+N', 'new_incognito'));
+  if (s.can_reopen_closed) {
+    root.appendChild(menuItem('↺', '닫은 탭 다시 열기', 'Ctrl+Shift+T', 'reopen_closed'));
+  }
+  root.appendChild(sep());
+
+  root.appendChild(menuItem('▥', s.split_active ? '화면 분할 해제' : '화면 분할 (Split View)', 'Ctrl+Shift+S', 'toggle_split'));
+  if (s.split_active) {
+    root.appendChild(menuItem('⇄', '분할 화면 좌우 바꾸기', '', 'swap_split'));
+  }
+
+  // Inline Zoom bar
+  const zr = document.createElement('div');
+  zr.className = 'zoom-row';
+  zr.innerHTML = `<span style="font-size:12.5px">확대 / 축소</span>
+    <div class="zoom-controls">
+      <button class="mini-btn" id="z-out">−</button>
+      <button class="mini-btn" id="z-rst">${act ? act.zoom_percent : 100}%</button>
+      <button class="mini-btn" id="z-in">+</button>
+    </div>`;
+  root.appendChild(zr);
+  zr.querySelector('#z-out').onclick = () => send('zoom_out');
+  zr.querySelector('#z-rst').onclick = () => send('zoom_reset');
+  zr.querySelector('#z-in').onclick = () => send('zoom_in');
+
+  root.appendChild(sep());
+  root.appendChild(menuItem('★', '북마크 관리자', 'Ctrl+Shift+O', 'open_bookmarks'));
+  root.appendChild(menuItem('▤', s.settings.show_bookmark_bar ? '북마크바 숨기기' : '북마크바 표시', 'Ctrl+Shift+B', 'toggle_bookmark_bar'));
+  root.appendChild(menuItem('🕒', '방문 기록', 'Ctrl+H', 'open_history'));
+  root.appendChild(menuItem('⬇', '다운로드', 'Ctrl+J', 'open_downloads'));
+
+  root.appendChild(sep());
+  const sec = document.createElement('div');
+  sec.className = 'section-title';
+  sec.textContent = 'CrBrowser 편의 도구';
+  root.appendChild(sec);
+
+  root.appendChild(menuItem('🔎', '페이지에서 찾기', 'Ctrl+F', 'find_in_page'));
+  root.appendChild(menuItem('🌐', '현재 페이지 한글 번역 (새 탭)', '', 'translate'));
+  root.appendChild(menuItem('🔓', '우클릭 · 드래그 방지 해제', '', 'unlock_right_click'));
+  root.appendChild(menuItem('📺', '영상 PiP 모드 (화면 속 화면)', '', 'pip'));
+  root.appendChild(menuItem('📱', act?.mobile_view ? '데스크톱 뷰로 복원' : '모바일 뷰 전환', '', 'mobile_view'));
+  root.appendChild(menuItem(s.all_muted ? '🔊' : '🔇', s.all_muted ? '모든 탭 음소거 해제' : '모든 탭 음소거', 'Ctrl+Shift+M', 'mute_all'));
+  root.appendChild(menuItem('🔍', '선택 텍스트 검색', 'Ctrl+Shift+F', 'search_selection'));
+  root.appendChild(menuItem('🔄', `검색 엔진 전환 (${(s.settings.search_engine||'google').toUpperCase()})`, 'Alt+S', 'cycle_search_engine'));
+  root.appendChild(menuItem('📌', s.always_on_top ? '창 항상 위 끄기' : '창 항상 위 켜기', 'Alt+T', 'always_on_top'));
+  root.appendChild(menuItem('🌙', s.settings.force_dark_web ? '웹 강제 다크모드 끄기' : '웹 강제 다크모드 켜기', '', 'toggle_force_dark'));
+  root.appendChild(menuItem('⚡', '수동 메모리 최적화', 'Ctrl+M', 'optimize_memory'));
+
+  root.appendChild(sep());
+  root.appendChild(menuItem('⛶', '전체화면', 'F11', 'fullscreen'));
+  root.appendChild(menuItem('🖨', '인쇄...', 'Ctrl+P', 'print'));
+  root.appendChild(menuItem('🛠', '개발자 도구', 'F12', 'devtools'));
+  root.appendChild(menuItem('📋', '업데이트 로그', '', 'open_changelog'));
+  root.appendChild(menuItem('🔄', '업데이트 확인 (GitHub)', '', 'check_update'));
+  root.appendChild(menuItem('⚙', '설정', 'Ctrl+,', 'open_settings'));
+  root.appendChild(menuItem('✕', '종료', '', 'exit', {}, true));
+}
+
+function renderTabMenu(data) {
+  root.innerHTML = '';
+  const t = data.tab;
+  const ex = { tab_id: t.id };
+  root.appendChild(menuItem('↻', '새로고침', '', 'tab_reload', ex));
+  root.appendChild(menuItem('⧉', '탭 복제', '', 'tab_duplicate', ex));
+  root.appendChild(menuItem('📌', t.pinned ? '탭 고정 해제' : '탭 고정', '', 'tab_pin', ex));
+  root.appendChild(menuItem(t.muted ? '🔊' : '🔇', t.muted ? '탭 음소거 해제' : '탭 음소거', '', 'mute_tab', ex));
+  root.appendChild(menuItem('▥', '오른쪽 분할 화면에 열기', '', 'tab_open_split', ex));
+  root.appendChild(sep());
+  root.appendChild(menuItem('🌐', '한글로 번역 (새 탭)', '', 'translate', ex));
+  root.appendChild(menuItem('📱', t.mobile_view ? '데스크톱 뷰로 복원' : '모바일 뷰 전환', '', 'mobile_view', ex));
+  root.appendChild(menuItem('🔓', '우클릭 방지 해제', '', 'unlock_right_click', ex));
+  root.appendChild(menuItem('📺', '영상 PiP 모드', '', 'pip', ex));
+  root.appendChild(sep());
+  if (data.can_reopen) {
+    root.appendChild(menuItem('↺', '닫은 탭 다시 열기', 'Ctrl+Shift+T', 'reopen_closed'));
+  }
+  root.appendChild(menuItem('✕', '탭 닫기', 'Ctrl+W', 'tab_close', ex));
+  root.appendChild(menuItem('🗑', '다른 탭 모두 닫기', '', 'tab_close_others', ex, true));
+}
+
+function renderShield(s) {
+  root.innerHTML = '';
+  const act = s.active;
+  const host = act?.host || '내부 페이지';
+  root.innerHTML = `
+    <div class="card-head">
+      <div>
+        <div class="card-title">🛡 CrBrowser 사이트 보호</div>
+        <div class="card-sub">${esc(host)}</div>
+      </div>
+    </div>
+    <div class="stat-box">
+      <div>
+        <div style="font-size:12px;color:#b8d4ff;">이 페이지에서 차단됨</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:2px;">누적 차단: ${(s.settings.ads_blocked_total || 0).toLocaleString()}개</div>
+      </div>
+      <div class="stat-num">${act ? act.ads_blocked : 0}</div>
+    </div>
+  `;
+
+  if (act && act.host) {
+    const r1 = document.createElement('div');
+    r1.className = 'toggle-row';
+    r1.innerHTML = `<span>이 사이트 광고 · 트래커 차단</span><span class="pill-status ${act.adblock_site_enabled ? 'on' : ''}">${act.adblock_site_enabled ? '켜짐' : '예외'}</span>`;
+    r1.onclick = () => send('toggle_site_adblock');
+    root.appendChild(r1);
+
+    const r2 = document.createElement('div');
+    r2.className = 'toggle-row';
+    r2.innerHTML = `<span>이 사이트 팝업 허용</span><span class="pill-status ${act.popup_site_allowed ? 'warn' : 'on'}">${act.popup_site_allowed ? '항상 허용' : '차단 중'}</span>`;
+    r2.onclick = () => send('toggle_site_popup');
+    root.appendChild(r2);
+  }
+
+  const r3 = document.createElement('div');
+  r3.className = 'toggle-row';
+  r3.innerHTML = `<span>전체 광고 차단기</span><span class="pill-status ${s.settings.adblock_enabled ? 'on' : ''}">${s.settings.adblock_enabled ? '활성' : '비활성'}</span>`;
+  r3.onclick = () => send('toggle_global_adblock');
+  root.appendChild(r3);
+
+  if (act && act.blocked_popups && act.blocked_popups.length > 0) {
+    root.appendChild(sep());
+    const sec = document.createElement('div');
+    sec.className = 'section-title';
+    sec.textContent = `차단된 팝업 (${act.blocked_popups.length}) — 클릭하여 열기`;
+    root.appendChild(sec);
+    for (const u of act.blocked_popups.slice(0, 4)) {
+      root.appendChild(menuItem('↗', u, '허용', 'open_blocked_popup', { url: u }));
+    }
+  }
+}
+
+function renderDownloads(dls) {
+  root.innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'card-head';
+  head.innerHTML = `<div class="card-title">⬇ 최근 다운로드</div><button class="mini-btn" id="all-dl">전체 보기</button>`;
+  root.appendChild(head);
+  head.querySelector('#all-dl').onclick = () => send('open_downloads');
+
+  if (!dls || dls.length === 0) {
+    const em = document.createElement('div');
+    em.className = 'empty';
+    em.textContent = '아직 다운로드 기록이 없습니다.';
+    root.appendChild(em);
+    return;
+  }
+
+  for (const d of dls) {
+    const pct = d.total_bytes > 0 ? Math.min(100, Math.round((d.received_bytes / d.total_bytes) * 100)) : 0;
+    const statusText = d.state === 'completed' ? '완료됨'
+      : d.state === 'in_progress' ? `${pct}% (${fmtBytes(d.received_bytes)} / ${fmtBytes(d.total_bytes)})`
+      : d.state === 'cancelled' ? '취소됨' : '중단됨';
+    const c = document.createElement('div');
+    c.className = 'dl-card';
+    c.innerHTML = `
+      <div class="dl-name" title="${esc(d.filename)}">${esc(d.filename)}</div>
+      <div class="dl-meta"><span>${esc(statusText)}</span><span>${fmtBytes(d.total_bytes || d.received_bytes)}</span></div>
+      ${d.state === 'in_progress' ? `<div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div>` : ''}
+      <div class="dl-actions"></div>
+    `;
+    const acts = c.querySelector('.dl-actions');
+    if (d.state === 'completed') {
+      const b1 = document.createElement('button');
+      b1.className = 'mini-btn'; b1.textContent = '파일 열기';
+      b1.onclick = () => send('download_open', { path: d.save_path });
+      const b2 = document.createElement('button');
+      b2.className = 'mini-btn'; b2.textContent = '폴더 열기';
+      b2.onclick = () => send('download_reveal', { path: d.save_path });
+      acts.append(b1, b2);
+    } else if (d.state === 'in_progress') {
+      const b1 = document.createElement('button');
+      b1.className = 'mini-btn'; b1.textContent = '취소';
+      b1.onclick = () => send('download_cancel', { id: d.id });
+      acts.append(b1);
+    }
+    root.appendChild(c);
+  }
+}
+
+window.chrome?.webview?.addEventListener('message', (ev) => {
+  const data = ev.data;
+  if (!data) return;
+  const theme = data.theme || data.state?.settings?.theme || 'dark';
+  const accent = data.accent || data.state?.settings?.accent_color || '#4f8cff';
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.setProperty('--accent', accent);
+  if (data.kind === 'omnibox') renderOmnibox(data);
+  else if (data.kind === 'omnibox_select') {
+    const items = root.querySelectorAll('.omni-item');
+    items.forEach((el, idx) => {
+      const sel = idx === data.index;
+      el.classList.toggle('selected', sel);
+      if (sel) el.scrollIntoView({ block: 'nearest' });
+    });
+  }
+  else if (data.kind === 'main_menu') renderMainMenu(data.state);
+  else if (data.kind === 'tab_menu') renderTabMenu(data);
+  else if (data.kind === 'shield') renderShield(data.state);
+  else if (data.kind === 'downloads') renderDownloads(data.downloads);
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') send('close_popup');
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,278 @@
+use serde_json::Value;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
+};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const GITHUB_REPO: &str = "stickmongus/CrBrowser";
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub latest_version: String,
+    pub notes: String,
+    pub download_url: Option<String>,
+    pub release_page_url: String,
+}
+
+#[derive(Debug)]
+pub enum UpdateCheckOutcome {
+    UpdateAvailable { info: UpdateInfo, manual: bool },
+    UpToDate { manual: bool },
+    Failed { manual: bool, reason: String },
+    DownloadReady { installer_path: PathBuf },
+    DownloadFailed { reason: String, fallback_url: String },
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
+    let clean = s.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or(clean);
+    let mut parts = core.split('.').filter_map(|p| p.parse::<u32>().ok());
+    let major = parts.next()?;
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    match (parse_semver(latest), parse_semver(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+fn http_get_bytes(url_str: &str, accept_json: bool) -> Result<Vec<u8>, String> {
+    let parsed = url::Url::parse(url_str).map_err(|e| e.to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL에 호스트가 없습니다".to_string())?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+    let mut path_and_query = parsed.path().to_string();
+    if let Some(q) = parsed.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(q);
+    }
+
+    let ua_w = to_wide(&format!("CrBrowser/{APP_VERSION}"));
+    let host_w = to_wide(host);
+    let path_w = to_wide(&path_and_query);
+
+    unsafe {
+        let h_session = WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if h_session.is_null() {
+            return Err("WinHttpOpen 실패".to_string());
+        }
+
+        let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), port, 0);
+        if h_connect.is_null() {
+            let _ = WinHttpCloseHandle(h_session);
+            return Err("WinHttpConnect 실패".to_string());
+        }
+
+        let flags = if is_https {
+            WINHTTP_FLAG_SECURE
+        } else {
+            windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        let h_request = WinHttpOpenRequest(
+            h_connect,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        if h_request.is_null() {
+            let _ = WinHttpCloseHandle(h_connect);
+            let _ = WinHttpCloseHandle(h_session);
+            return Err("WinHttpOpenRequest 실패".to_string());
+        }
+
+        let headers = if accept_json {
+            w!("Accept: application/vnd.github+json\r\n")
+        } else {
+            w!("Accept: */*\r\n")
+        };
+        let sent = WinHttpSendRequest(h_request, Some(headers.as_wide()), None, 0, 0, 0);
+        if sent.is_err() || WinHttpReceiveResponse(h_request, std::ptr::null_mut()).is_err() {
+            let _ = WinHttpCloseHandle(h_request);
+            let _ = WinHttpCloseHandle(h_connect);
+            let _ = WinHttpCloseHandle(h_session);
+            return Err("네트워크 요청 실패".to_string());
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            h_request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut std::ffi::c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        );
+
+        let mut out = Vec::new();
+        loop {
+            let mut avail: u32 = 0;
+            if WinHttpQueryDataAvailable(h_request, &mut avail).is_err() || avail == 0 {
+                break;
+            }
+            let mut buf = vec![0u8; avail as usize];
+            let mut read: u32 = 0;
+            if WinHttpReadData(
+                h_request,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                avail,
+                &mut read,
+            )
+            .is_err()
+                || read == 0
+            {
+                break;
+            }
+            buf.truncate(read as usize);
+            out.extend_from_slice(&buf);
+        }
+
+        let _ = WinHttpCloseHandle(h_request);
+        let _ = WinHttpCloseHandle(h_connect);
+        let _ = WinHttpCloseHandle(h_session);
+
+        if status_code >= 400 {
+            return Err(format!("HTTP {status_code}"));
+        }
+        Ok(out)
+    }
+}
+
+pub fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
+    let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let bytes = http_get_bytes(&api_url, true)?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let tag = v["tag_name"]
+        .as_str()
+        .ok_or_else(|| "릴리즈 태그가 없습니다".to_string())?;
+    let latest_clean = tag.trim_start_matches(['v', 'V']).to_string();
+
+    if !is_newer(&latest_clean, APP_VERSION) {
+        return Ok(None);
+    }
+
+    let release_page_url = v["html_url"]
+        .as_str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases/latest"));
+
+    let notes = v["body"].as_str().unwrap_or("").trim().to_string();
+
+    let download_url = v["assets"].as_array().and_then(|assets| {
+        assets
+            .iter()
+            .find(|a| {
+                let name = a["name"].as_str().unwrap_or("").to_lowercase();
+                name.ends_with(".exe") && name.contains("setup")
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a["name"].as_str().unwrap_or("").to_lowercase().ends_with(".exe"))
+            })
+            .and_then(|a| a["browser_download_url"].as_str().map(|s| s.to_string()))
+    });
+
+    Ok(Some(UpdateInfo {
+        latest_version: latest_clean,
+        notes,
+        download_url,
+        release_page_url,
+    }))
+}
+
+pub fn spawn_update_check(hwnd: HWND, msg_id: u32, manual: bool, delay_ms: u64) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        let outcome = match check_latest_release() {
+            Ok(Some(info)) => UpdateCheckOutcome::UpdateAvailable { info, manual },
+            Ok(None) => UpdateCheckOutcome::UpToDate { manual },
+            Err(reason) => UpdateCheckOutcome::Failed { manual, reason },
+        };
+        let boxed = Box::new(outcome);
+        let ptr = Box::into_raw(boxed) as isize;
+        unsafe {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut std::ffi::c_void),
+                msg_id,
+                WPARAM(0),
+                LPARAM(ptr),
+            );
+        }
+    });
+}
+
+pub fn spawn_download_installer(
+    hwnd: HWND,
+    msg_id: u32,
+    download_url: String,
+    fallback_url: String,
+    version: String,
+) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let outcome = match http_get_bytes(&download_url, false) {
+            Ok(bytes) if bytes.len() > 100_000 => {
+                let path = std::env::temp_dir().join(format!("CrBrowser_setup{version}.exe"));
+                match File::create(&path).and_then(|mut f| f.write_all(&bytes)) {
+                    Ok(()) => UpdateCheckOutcome::DownloadReady {
+                        installer_path: path,
+                    },
+                    Err(e) => UpdateCheckOutcome::DownloadFailed {
+                        reason: e.to_string(),
+                        fallback_url,
+                    },
+                }
+            }
+            Ok(_) => UpdateCheckOutcome::DownloadFailed {
+                reason: "다운로드된 파일 크기가 비정상입니다".to_string(),
+                fallback_url,
+            },
+            Err(reason) => UpdateCheckOutcome::DownloadFailed {
+                reason,
+                fallback_url,
+            },
+        };
+        let boxed = Box::new(outcome);
+        let ptr = Box::into_raw(boxed) as isize;
+        unsafe {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut std::ffi::c_void),
+                msg_id,
+                WPARAM(0),
+                LPARAM(ptr),
+            );
+        }
+    });
+}

@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg-strip: #16171c;
+    --bg-toolbar: #22242c;
+    --bg-tab-hover: #242630;
+    --bg-omnibox: #15171d;
+    --bg-omnibox-focus: #111318;
+    --border: rgba(255,255,255,0.08);
+    --text: #eceff4;
+    --text-muted: #98a2b3;
+    --accent: #4f8cff;
+    --danger: #e5484d;
+    --success: #30a46c;
+    --warn: #f5a524;
+  }
+  [data-theme="midnight"] {
+    --bg-strip: #0d0f14;
+    --bg-toolbar: #161922;
+    --bg-tab-hover: #1a1e29;
+    --bg-omnibox: #0d0f15;
+    --bg-omnibox-focus: #080a0e;
+  }
+  [data-theme="light"] {
+    --bg-strip: #dde1e8;
+    --bg-toolbar: #f7f8fa;
+    --bg-tab-hover: #e7eaf0;
+    --bg-omnibox: #e9edf3;
+    --bg-omnibox-focus: #ffffff;
+    --border: rgba(15,23,42,0.10);
+    --text: #181c24;
+    --text-muted: #5a6475;
+  }
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0; padding: 0; overflow: hidden;
+    background: var(--bg-strip); color: var(--text);
+    font-family: 'Segoe UI Variable', 'Segoe UI', 'Malgun Gothic', sans-serif;
+    font-size: 13px;
+  }
+
+  /* 1. Top Tab Strip (40px) */
+  #tabstrip {
+    height: 40px;
+    display: flex;
+    align-items: flex-end;
+    padding: 0 0 0 8px;
+    background: var(--bg-strip);
+    gap: 2px;
+  }
+  .incognito-pill {
+    align-self: center;
+    background: #5b3fd6;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    margin-right: 6px;
+    white-space: nowrap;
+  }
+  #tabs-wrap {
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    height: 36px;
+  }
+  #tabs-wrap::-webkit-scrollbar { display: none; }
+
+  .tab {
+    position: relative;
+    height: 33px;
+    min-width: 72px;
+    width: 190px;
+    max-width: 220px;
+    flex: 0 1 190px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 8px 0 10px;
+    border-radius: 10px 10px 0 0;
+    color: var(--text-muted);
+    background: transparent;
+    cursor: pointer;
+    transition: background .12s, color .12s;
+    overflow: hidden;
+  }
+  .tab.pinned {
+    min-width: 40px;
+    width: 40px;
+    max-width: 40px;
+    flex: 0 0 40px;
+    padding: 0;
+    justify-content: center;
+  }
+  .tab:hover { background: var(--bg-tab-hover); color: var(--text); }
+  .tab.active-left, .tab.active-right {
+    background: var(--bg-toolbar);
+    color: var(--text);
+  }
+  .tab.active-focused::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 10px; right: 10px; height: 2px;
+    background: var(--accent);
+    border-radius: 0 0 2px 2px;
+  }
+  .tab.split-badge::after {
+    content: attr(data-split);
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: rgba(79,140,255,0.22);
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .tab.dragging { opacity: 0.45; }
+  .tab.drag-over { box-shadow: inset 2px 0 0 var(--accent); }
+  .tab.suspended { opacity: 0.62; }
+
+  .tab-icon {
+    width: 15px; height: 15px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .tab-icon img { width: 15px; height: 15px; border-radius: 3px; object-fit: contain; }
+  .spinner {
+    width: 13px; height: 13px;
+    border: 2px solid rgba(255,255,255,0.18);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin .75s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .tab-title {
+    flex: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .tab-audio {
+    width: 18px; height: 18px; border-radius: 50%;
+    border: 0; background: transparent; color: var(--accent);
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; padding: 0; flex-shrink: 0; font-size: 11px;
+  }
+  .tab-audio:hover { background: rgba(255,255,255,0.12); }
+  .tab-close {
+    width: 18px; height: 18px; border-radius: 50%;
+    border: 0; background: transparent; color: var(--text-muted);
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; padding: 0; flex-shrink: 0; font-size: 11px;
+    opacity: 0.7;
+  }
+  .tab-close:hover { background: rgba(255,255,255,0.14); color: var(--text); opacity: 1; }
+
+  #btn-new-tab {
+    align-self: center;
+    width: 28px; height: 28px; margin-left: 4px;
+    border: 0; border-radius: 8px; background: transparent; color: var(--text-muted);
+    font-size: 17px; line-height: 1; cursor: pointer; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #btn-new-tab:hover { background: var(--bg-tab-hover); color: var(--text); }
+
+  #drag-region {
+    flex: 1 0 36px;
+    min-width: 36px;
+    height: 100%;
+    cursor: default;
+  }
+
+  #win-controls {
+    display: flex;
+    align-items: stretch;
+    height: 40px;
+    flex-shrink: 0;
+  }
+  .win-btn {
+    width: 44px; height: 40px; border: 0; background: transparent;
+    color: var(--text-muted); cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    transition: background .12s, color .12s;
+  }
+  .win-btn:hover { background: rgba(255,255,255,0.08); color: var(--text); }
+  .win-btn.pin-active { color: var(--accent); background: rgba(79,140,255,0.14); }
+  .win-btn.close:hover { background: var(--danger); color: #fff; }
+  .win-btn svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 1.6; }
+
+  /* 2. Navigation Toolbar (44px) */
+  #toolbar {
+    height: 44px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 10px;
+    background: var(--bg-toolbar);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-btn {
+    width: 30px; height: 30px; border: 0; border-radius: 8px;
+    background: transparent; color: var(--text);
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0; position: relative;
+    transition: background .12s, opacity .12s;
+  }
+  .nav-btn:hover:not(:disabled) { background: rgba(255,255,255,0.09); }
+  .nav-btn:disabled { opacity: 0.34; cursor: default; }
+  .nav-btn.active { background: rgba(79,140,255,0.18); color: var(--accent); }
+  .nav-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+  .badge-dot {
+    position: absolute; top: 3px; right: 3px;
+    min-width: 14px; height: 14px; padding: 0 3px;
+    border-radius: 999px; background: var(--accent); color: #fff;
+    font-size: 9px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .dl-prog {
+    position: absolute; left: 4px; right: 4px; bottom: 2px;
+    height: 2.5px; border-radius: 99px; background: rgba(255,255,255,0.16);
+    overflow: hidden; display: none;
+  }
+  .dl-prog-fill {
+    height: 100%; width: 0%; background: var(--accent);
+    border-radius: 99px; transition: width .18s;
+  }
+
+  #omnibox-wrap {
+    flex: 1;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px 0 11px;
+    border-radius: 999px;
+    background: var(--bg-omnibox);
+    border: 1.5px solid transparent;
+    transition: border-color .14s, background .14s;
+  }
+  #omnibox-wrap:focus-within {
+    background: var(--bg-omnibox-focus);
+    border-color: var(--accent);
+  }
+  #site-icon {
+    width: 15px; height: 15px; color: var(--text-muted);
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  #site-icon.https { color: var(--success); }
+  #site-icon svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; }
+
+  #omnibox {
+    flex: 1; min-width: 80px; height: 100%;
+    border: 0; outline: 0; background: transparent;
+    color: var(--text); font-family: inherit; font-size: 13px;
+    user-select: text; -webkit-user-select: text;
+  }
+  #omnibox::placeholder { color: var(--text-muted); }
+
+  .omni-pill {
+    height: 22px; padding: 0 7px; border-radius: 999px; border: 0;
+    background: rgba(255,255,255,0.07); color: var(--text-muted);
+    font-size: 11px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+  }
+  .omni-pill:hover { background: rgba(255,255,255,0.14); color: var(--text); }
+  .omni-pill.shield-on { color: #7cc4ff; background: rgba(79,140,255,0.16); }
+  .omni-pill.popup-warn { color: #ffcc66; background: rgba(245,165,36,0.2); }
+  .omni-icon-btn {
+    width: 24px; height: 24px; border-radius: 50%; border: 0;
+    background: transparent; color: var(--text-muted);
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .omni-icon-btn:hover { background: rgba(255,255,255,0.1); color: var(--text); }
+  .omni-icon-btn.starred { color: #f6c445; }
+  .omni-icon-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; }
+  .omni-icon-btn.starred svg { fill: currentColor; }
+
+  /* 3. Bookmark Bar (32px) */
+  #bookmark-bar {
+    height: 32px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 10px;
+    background: var(--bg-toolbar);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  #bookmark-bar.hidden { display: none; }
+  #bookmark-bar::-webkit-scrollbar { display: none; }
+  .bm-item {
+    height: 24px; max-width: 165px; padding: 0 8px;
+    border: 0; border-radius: 6px; background: transparent; color: var(--text);
+    font-size: 12px; cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .bm-item:hover { background: rgba(255,255,255,0.09); }
+  .bm-item img { width: 13px; height: 13px; border-radius: 2px; flex-shrink: 0; }
+  .bm-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* 4. Find Bar (40px) */
+  #find-bar {
+    height: 40px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 0 12px;
+    background: var(--bg-toolbar);
+    border-bottom: 1px solid var(--border);
+  }
+  #find-bar.hidden { display: none; }
+  #find-input {
+    width: 240px; height: 28px; padding: 0 10px;
+    border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg-omnibox); color: var(--text);
+    font-family: inherit; font-size: 12.5px; outline: none;
+    user-select: text; -webkit-user-select: text;
+  }
+  #find-input:focus { border-color: var(--accent); }
+  .find-btn {
+    height: 28px; padding: 0 9px; border-radius: 7px; border: 0;
+    background: rgba(255,255,255,0.08); color: var(--text);
+    font-size: 12px; cursor: pointer;
+  }
+  .find-btn:hover { background: rgba(255,255,255,0.16); }
+
+  /* Toast */
+  #toast {
+    position: fixed;
+    right: 12px;
+    top: 46px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    background: #272c38;
+    color: #fff;
+    border: 1px solid rgba(255,255,255,0.14);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-6px);
+    transition: opacity .18s, transform .18s;
+    z-index: 99;
+  }
+  #toast.show { opacity: 1; transform: translateY(0); }
+  #toast.success { border-color: rgba(48,164,108,0.65); }
+  #toast.warn { border-color: rgba(245,165,36,0.7); }
+</style>
+</head>
+<body>
+  <div id="tabstrip">
+    <div id="incognito-badge" class="incognito-pill" style="display:none">시크릿</div>
+    <div id="tabs-wrap"></div>
+    <button id="btn-new-tab" title="새 탭 (Ctrl+T)">+</button>
+    <div id="drag-region"></div>
+    <div id="win-controls">
+      <button id="btn-pin-top" class="win-btn" title="창 항상 위 (Alt+T)">
+        <svg viewBox="0 0 24 24"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+      </button>
+      <button id="btn-min" class="win-btn" title="최소화">
+        <svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      </button>
+      <button id="btn-max" class="win-btn" title="최대화 / 복원">
+        <svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>
+      </button>
+      <button id="btn-close" class="win-btn close" title="닫기">
+        <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div id="toolbar">
+    <button id="btn-back" class="nav-btn" title="뒤로 (Alt+←)">
+      <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+    </button>
+    <button id="btn-fwd" class="nav-btn" title="앞으로 (Alt+→)">
+      <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+    </button>
+    <button id="btn-reload" class="nav-btn" title="새로고침 (F5)">
+      <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+    </button>
+    <button id="btn-home" class="nav-btn" title="홈">
+      <svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V21a1 1 0 0 1-1 1h-5v-7h-6v7H4a1 1 0 0 1-1-1z"/></svg>
+    </button>
+
+    <div id="omnibox-wrap">
+      <div id="site-icon">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      </div>
+      <input id="omnibox" type="text" autocomplete="off" spellcheck="false" placeholder="검색어 또는 주소 입력 (Ctrl+L)">
+      <button id="btn-popup-warn" class="omni-pill popup-warn" style="display:none" title="차단된 팝업 확인">팝업 차단</button>
+      <button id="btn-shield" class="omni-pill shield-on" title="광고 차단 및 사이트 보호 설정">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span id="shield-count"></span>
+      </button>
+      <button id="btn-star" class="omni-icon-btn" title="북마크 추가/삭제 (Ctrl+D)">
+        <svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+      </button>
+    </div>
+
+    <button id="btn-split" class="nav-btn" title="화면 분할 (Ctrl+Shift+S)">
+      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
+    </button>
+    <button id="btn-swap" class="nav-btn" style="display:none" title="분할 화면 좌우 전환">
+      <svg viewBox="0 0 24 24"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+    </button>
+    <button id="btn-downloads" class="nav-btn" title="다운로드 (Ctrl+J)">
+      <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      <span id="dl-badge" class="badge-dot" style="display:none"></span>
+      <span id="dl-prog" class="dl-prog"><span id="dl-prog-fill" class="dl-prog-fill"></span></span>
+    </button>
+    <button id="btn-menu" class="nav-btn" title="메뉴">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="19" r="1.5" fill="currentColor"/></svg>
+    </button>
+  </div>
+
+  <div id="bookmark-bar"></div>
+
+  <div id="find-bar" class="hidden">
+    <span style="color:var(--text-muted);font-size:12px;">페이지에서 찾기</span>
+    <input id="find-input" type="text" placeholder="검색어 입력 (Enter / Shift+Enter)">
+    <button id="find-prev" class="find-btn">▲ 이전</button>
+    <button id="find-next" class="find-btn">▼ 다음</button>
+    <button id="find-close" class="find-btn">✕</button>
+  </div>
+
+  <div id="toast"></div>
+
+<script>
+const post = (obj) => window.chrome?.webview?.postMessage(obj);
+let state = null;
+let lastToastId = 0;
+let toastTimer = null;
+let draggingTabId = null;
+let omniboxFocused = false;
+let imeComposing = false;
+
+const $ = (id) => document.getElementById(id);
+
+function faviconForUrl(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return `https://www.google.com/s2/favicons?sz=32&domain=${encodeURIComponent(u.hostname)}`;
+    }
+  } catch {}
+  return '';
+}
+
+const GLOBE_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/></svg>';
+const tabNodes = new Map();
+let lastFocusedTabId = null;
+let lastBookmarksJson = '';
+
+function createTabElement(id) {
+  const el = document.createElement('div');
+  el.className = 'tab';
+  el.draggable = true;
+  el.dataset.id = String(id);
+
+  const icon = document.createElement('div');
+  icon.className = 'tab-icon';
+  icon.innerHTML = GLOBE_SVG;
+  el.appendChild(icon);
+
+  const title = document.createElement('span');
+  title.className = 'tab-title';
+  el.appendChild(title);
+
+  const audioBtn = document.createElement('button');
+  audioBtn.className = 'tab-audio';
+  audioBtn.draggable = false;
+  audioBtn.style.display = 'none';
+  audioBtn.addEventListener('mousedown', (e) => { e.stopPropagation(); e.preventDefault(); });
+  audioBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    post({ type: 'toggle_tab_mute', id });
+  });
+  el.appendChild(audioBtn);
+
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'tab-close';
+  closeBtn.draggable = false;
+  closeBtn.textContent = '✕';
+  closeBtn.title = '탭 닫기 (Ctrl+W)';
+  closeBtn.addEventListener('mousedown', (e) => {
+    if (e.button === 0) {
+      e.stopPropagation();
+      e.preventDefault();
+    }
+  });
+  closeBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    post({ type: 'close_tab', id });
+  });
+  el.appendChild(closeBtn);
+
+  el.addEventListener('mousedown', (e) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      e.stopPropagation();
+      post({ type: 'close_tab', id });
+    } else if (e.button === 0 && !e.target.closest('button') && !el.classList.contains('active-focused')) {
+      post({ type: 'activate_tab', id });
+    }
+  });
+  el.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    post({ type: 'open_tab_menu', id, x: Math.round(e.clientX), y: Math.round(e.clientY + 6) });
+  });
+
+  // Drag reorder (ignore drags originating on buttons)
+  el.addEventListener('dragstart', (e) => {
+    if (e.target && e.target.closest && e.target.closest('button')) {
+      e.preventDefault();
+      return;
+    }
+    draggingTabId = id;
+    el.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    try { e.dataTransfer.setData('text/plain', String(id)); } catch {}
+  });
+  el.addEventListener('dragend', () => {
+    draggingTabId = null;
+    document.querySelectorAll('.tab').forEach(x => x.classList.remove('dragging', 'drag-over'));
+  });
+  el.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (draggingTabId && draggingTabId !== id) {
+      el.classList.add('drag-over');
+    }
+  });
+  el.addEventListener('dragleave', () => el.classList.remove('drag-over'));
+  el.addEventListener('drop', (e) => {
+    e.preventDefault();
+    el.classList.remove('drag-over');
+    if (draggingTabId && draggingTabId !== id) {
+      post({ type: 'reorder_tab', from: draggingTabId, to: id });
+    }
+  });
+
+  el._refs = { icon, title, audioBtn, closeBtn, iconKey: '' };
+  return el;
+}
+
+function updateTabElement(el, t, splitActive) {
+  const isDragging = el.classList.contains('dragging');
+  const isDragOver = el.classList.contains('drag-over');
+  el.className = 'tab'
+    + (t.pinned ? ' pinned' : '')
+    + (t.is_left_active ? ' active-left' : '')
+    + (t.is_right_active ? ' active-right' : '')
+    + (t.is_focused_active ? ' active-focused' : '')
+    + (t.suspended ? ' suspended' : '')
+    + (isDragging ? ' dragging' : '')
+    + (isDragOver ? ' drag-over' : '');
+
+  if (splitActive && (t.is_left_active || t.is_right_active)) {
+    el.classList.add('split-badge');
+    el.dataset.split = t.is_left_active ? 'L' : 'R';
+  } else {
+    delete el.dataset.split;
+  }
+
+  const fullTitle = (t.title || '새 탭') + (t.suspended ? ' (절전됨)' : '');
+  if (el.title !== fullTitle) el.title = fullTitle;
+
+  const r = el._refs;
+  const iconKey = t.loading ? 'loading' : (t.favicon || 'globe');
+  if (r.iconKey !== iconKey) {
+    r.iconKey = iconKey;
+    r.icon.innerHTML = '';
+    if (t.loading) {
+      r.icon.innerHTML = '<div class="spinner"></div>';
+    } else if (t.favicon) {
+      const img = document.createElement('img');
+      img.src = t.favicon;
+      img.draggable = false;
+      img.onerror = () => { r.icon.innerHTML = GLOBE_SVG; };
+      r.icon.appendChild(img);
+    } else {
+      r.icon.innerHTML = GLOBE_SVG;
+    }
+  }
+
+  r.title.style.display = t.pinned ? 'none' : '';
+  const displayTitle = (t.mobile_view ? '📱 ' : '') + (t.title || '새 탭');
+  if (r.title.textContent !== displayTitle) r.title.textContent = displayTitle;
+
+  const showAudio = !t.pinned && (t.audible || t.muted);
+  r.audioBtn.style.display = showAudio ? 'flex' : 'none';
+  if (showAudio) {
+    r.audioBtn.textContent = t.muted ? '🔇' : '🔊';
+    r.audioBtn.title = t.muted ? '음소거 해제' : '음소거';
+  }
+  r.closeBtn.style.display = t.pinned ? 'none' : 'flex';
+}
+
+function renderState(s) {
+  state = s;
+  document.documentElement.dataset.theme = s.settings.theme || 'dark';
+  document.documentElement.style.setProperty('--accent', s.settings.accent_color || '#4f8cff');
+
+  $('incognito-badge').style.display = s.incognito ? 'inline-block' : 'none';
+  $('btn-pin-top').classList.toggle('pin-active', !!s.always_on_top);
+  $('btn-max').innerHTML = s.maximized
+    ? '<svg viewBox="0 0 24 24"><rect x="7" y="4" width="13" height="13" rx="1.5"/><path d="M4 8v11a1.5 1.5 0 0 0 1.5 1.5H16"/></svg>'
+    : '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>';
+
+  // Reconcile Tabs IN-PLACE so clicks / close buttons / drags are NEVER interrupted!
+  const wrap = $('tabs-wrap');
+  const liveIds = new Set(s.tabs.map(t => t.id));
+  for (const [id, node] of tabNodes.entries()) {
+    if (!liveIds.has(id)) {
+      node.remove();
+      tabNodes.delete(id);
+    }
+  }
+
+  let focusedNode = null;
+  let focusedId = null;
+  s.tabs.forEach((t, idx) => {
+    let el = tabNodes.get(t.id);
+    if (!el) {
+      el = createTabElement(t.id);
+      tabNodes.set(t.id, el);
+    }
+    updateTabElement(el, t, !!s.split_active);
+    if (wrap.children[idx] !== el) {
+      wrap.insertBefore(el, wrap.children[idx] || null);
+    }
+    if (t.is_focused_active) {
+      focusedNode = el;
+      focusedId = t.id;
+    }
+  });
+
+  if (focusedNode && focusedId !== lastFocusedTabId) {
+    lastFocusedTabId = focusedId;
+    focusedNode.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+  }
+
+  // Toolbar state
+  const act = s.active;
+  $('btn-back').disabled = !act?.can_go_back;
+  $('btn-fwd').disabled = !act?.can_go_forward;
+  $('btn-reload').innerHTML = act?.loading
+    ? '<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>'
+    : '<svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+
+  if (!omniboxFocused && act) {
+    $('omnibox').value = act.display_url || '';
+  }
+  const engineLabel = (s.settings.search_engine || 'google').toUpperCase();
+  $('omnibox').placeholder = `${engineLabel} 검색 또는 주소 입력 (Ctrl+L)`;
+
+  const siteIcon = $('site-icon');
+  siteIcon.className = act?.is_https ? 'https' : '';
+  siteIcon.innerHTML = act?.is_https
+    ? '<svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
+    : '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
+
+  const shieldBtn = $('btn-shield');
+  shieldBtn.classList.toggle('shield-on', !!(act ? act.adblock_site_enabled : s.settings.adblock_enabled));
+  $('shield-count').textContent = (act && act.ads_blocked > 0) ? String(act.ads_blocked) : '';
+
+  const popWarn = $('btn-popup-warn');
+  if (act && act.blocked_popups && act.blocked_popups.length > 0) {
+    popWarn.style.display = 'inline-flex';
+    popWarn.textContent = `팝업 ${act.blocked_popups.length}개 차단`;
+  } else {
+    popWarn.style.display = 'none';
+  }
+
+  $('btn-star').classList.toggle('starred', !!act?.is_bookmarked);
+  $('btn-split').classList.toggle('active', !!s.split_active);
+  $('btn-swap').style.display = s.split_active ? 'flex' : 'none';
+
+  const dlBadge = $('dl-badge');
+  const dlProg = $('dl-prog');
+  const dlProgFill = $('dl-prog-fill');
+  if (s.active_downloads_count > 0) {
+    dlBadge.style.display = 'flex';
+    dlBadge.textContent = String(s.active_downloads_count);
+    dlProg.style.display = 'block';
+    dlProgFill.style.width = `${Math.max(8, s.download_progress_pct ?? 20)}%`;
+  } else {
+    dlBadge.style.display = 'none';
+    dlProg.style.display = 'none';
+  }
+
+  // Bookmark bar (only re-render when bookmarks actually change so clicks never drop!)
+  const bmBar = $('bookmark-bar');
+  bmBar.classList.toggle('hidden', !s.settings.show_bookmark_bar);
+  const bmJson = JSON.stringify(s.bookmarks);
+  if (bmJson !== lastBookmarksJson) {
+    lastBookmarksJson = bmJson;
+    bmBar.innerHTML = '';
+    for (const bm of s.bookmarks) {
+      const b = document.createElement('button');
+      b.className = 'bm-item';
+      b.title = `${bm.title}\n${bm.url}\n(우클릭: 삭제 / 휠클릭: 새 탭)`;
+      const fav = faviconForUrl(bm.url);
+      if (fav) {
+        const img = document.createElement('img');
+        img.src = fav;
+        img.onerror = () => img.remove();
+        b.appendChild(img);
+      }
+      const sp = document.createElement('span');
+      sp.textContent = bm.title;
+      b.appendChild(sp);
+      b.onclick = () => post({ type: 'open_bookmark', url: bm.url, new_tab: false });
+      b.onmousedown = (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          post({ type: 'open_bookmark', url: bm.url, new_tab: true });
+        }
+      };
+      b.oncontextmenu = (e) => {
+        e.preventDefault();
+        post({ type: 'delete_bookmark', id: bm.id });
+      };
+      bmBar.appendChild(b);
+    }
+  }
+
+  // Find bar
+  $('find-bar').classList.toggle('hidden', !s.find_open);
+
+  // Toast
+  if (s.toast && s.toast.id !== lastToastId) {
+    lastToastId = s.toast.id;
+    const toast = $('toast');
+    toast.textContent = s.toast.message;
+    toast.className = `show ${s.toast.kind || 'info'}`;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
+  }
+}
+
+// Window Controls
+$('drag-region').addEventListener('mousedown', (e) => {
+  if (e.button === 0 && e.detail === 1) post({ type: 'window_drag' });
+});
+$('drag-region').addEventListener('dblclick', () => post({ type: 'window_toggle_maximize' }));
+$('btn-pin-top').onclick = () => post({ type: 'toggle_always_on_top' });
+$('btn-min').onclick = () => post({ type: 'window_minimize' });
+$('btn-max').onclick = () => post({ type: 'window_toggle_maximize' });
+$('btn-close').onclick = () => post({ type: 'window_close' });
+$('btn-new-tab').onclick = () => post({ type: 'new_tab', url: 'crbrowser://newtab' });
+$('tabs-wrap').addEventListener('wheel', (e) => {
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    $('tabs-wrap').scrollLeft += e.deltaY;
+    e.preventDefault();
+  }
+}, { passive: false });
+
+// Navigation
+$('btn-back').onclick = () => post({ type: 'back' });
+$('btn-fwd').onclick = () => post({ type: 'forward' });
+$('btn-reload').onclick = () => post({ type: 'reload' });
+$('btn-home').onclick = () => post({ type: 'home' });
+$('btn-star').onclick = () => post({ type: 'toggle_bookmark' });
+$('btn-split').onclick = () => post({ type: 'toggle_split' });
+$('btn-swap').onclick = () => post({ type: 'swap_split' });
+
+// Popovers
+function anchorPos(el) {
+  const r = el.getBoundingClientRect();
+  return { x: Math.round(r.right), y: Math.round(r.bottom + 6) };
+}
+$('btn-menu').onclick = () => {
+  const p = anchorPos($('btn-menu'));
+  post({ type: 'open_main_menu', x: p.x, y: p.y });
+};
+$('btn-shield').onclick = () => {
+  const p = anchorPos($('btn-shield'));
+  post({ type: 'open_shield_popup', x: p.x, y: p.y });
+};
+$('btn-popup-warn').onclick = () => {
+  const p = anchorPos($('btn-popup-warn'));
+  post({ type: 'open_shield_popup', x: p.x, y: p.y });
+};
+$('btn-downloads').onclick = () => {
+  const p = anchorPos($('btn-downloads'));
+  post({ type: 'open_downloads_popup', x: p.x, y: p.y });
+};
+
+// Omnibox + Autocomplete
+const omni = $('omnibox');
+omni.addEventListener('focus', () => {
+  omniboxFocused = true;
+  setTimeout(() => omni.select(), 0);
+});
+omni.addEventListener('blur', () => {
+  omniboxFocused = false;
+  setTimeout(() => post({ type: 'hide_omnibox_popup' }), 140);
+  if (state?.active) omni.value = state.active.display_url || '';
+});
+omni.addEventListener('compositionstart', () => { imeComposing = true; });
+omni.addEventListener('compositionend', () => { imeComposing = false; sendOmniQuery(); });
+omni.addEventListener('input', () => { if (!imeComposing) sendOmniQuery(); });
+omni.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown' && !imeComposing) {
+    e.preventDefault();
+    post({ type: 'omnibox_nav', dir: 1 });
+  } else if (e.key === 'ArrowUp' && !imeComposing) {
+    e.preventDefault();
+    post({ type: 'omnibox_nav', dir: -1 });
+  } else if (e.key === 'Enter' && !imeComposing) {
+    e.preventDefault();
+    const val = omni.value.trim();
+    if (val) {
+      post({ type: 'omnibox_submit', input: val });
+      omni.blur();
+    }
+  } else if (e.key === 'Escape') {
+    post({ type: 'hide_omnibox_popup' });
+    if (state?.active) omni.value = state.active.display_url || '';
+    omni.blur();
+  }
+});
+function sendOmniQuery() {
+  const r = $('omnibox-wrap').getBoundingClientRect();
+  post({
+    type: 'omnibox_input',
+    query: omni.value,
+    x: Math.round(r.left),
+    y: Math.round(r.bottom + 5),
+    w: Math.round(r.width),
+  });
+}
+
+// Find Bar
+const findInput = $('find-input');
+findInput.addEventListener('input', () => post({ type: 'find_query', query: findInput.value, backward: false }));
+findInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    post({ type: 'find_query', query: findInput.value, backward: e.shiftKey });
+  } else if (e.key === 'Escape') {
+    post({ type: 'find_close' });
+  }
+});
+$('find-next').onclick = () => post({ type: 'find_query', query: findInput.value, backward: false });
+$('find-prev').onclick = () => post({ type: 'find_query', query: findInput.value, backward: true });
+$('find-close').onclick = () => post({ type: 'find_close' });
+
+// Messages from Rust
+window.chrome?.webview?.addEventListener('message', (ev) => {
+  const msg = ev.data;
+  if (!msg) return;
+  if (msg.type === 'state') {
+    renderState(msg.data);
+  } else if (msg.type === 'focus_omnibox') {
+    omni.focus();
+    omni.select();
+  } else if (msg.type === 'focus_find') {
+    findInput.focus();
+    findInput.select();
+  }
+});
+
+post({ type: 'chrome_ready' });
+</script>
+</body>
+</html>

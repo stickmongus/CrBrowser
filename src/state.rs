@@ -1,0 +1,441 @@
+use crate::adblock;
+use crate::pages;
+use crate::storage::{now_millis, Bookmark, DownloadRecord, SavedTab, SessionData, Settings, Storage};
+use serde::Serialize;
+use std::collections::HashMap;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2DownloadOperation,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivePane {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupKind {
+    None,
+    Omnibox,
+    MainMenu,
+    TabMenu(u64),
+    Shield,
+    Downloads,
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub title: String,
+    pub url: String, // user-facing URL (e.g. cbrowser://newtab or https://...)
+    pub favicon: String,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub pinned: bool,
+    pub muted: bool,
+    pub audible: bool,
+    pub mobile_view: bool,
+    pub right_click_unlocked: bool,
+    pub ads_blocked: u32,
+    pub blocked_popups: Vec<String>,
+    pub zoom: f64,
+    pub last_active_ms: u64,
+    pub suspended: bool,
+    pub webview_creating: bool,
+    pub controller: Option<ICoreWebView2Controller>,
+    pub webview: Option<ICoreWebView2>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClosedTab {
+    pub url: String,
+    pub title: String,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TabUiDto {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub favicon: String,
+    pub loading: bool,
+    pub pinned: bool,
+    pub muted: bool,
+    pub audible: bool,
+    pub mobile_view: bool,
+    pub suspended: bool,
+    pub is_left_active: bool,
+    pub is_right_active: bool,
+    pub is_focused_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveTabDetailDto {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub display_url: String,
+    pub host: String,
+    pub is_https: bool,
+    pub is_internal: bool,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_bookmarked: bool,
+    pub muted: bool,
+    pub mobile_view: bool,
+    pub right_click_unlocked: bool,
+    pub ads_blocked: u32,
+    pub adblock_site_enabled: bool,
+    pub blocked_popups: Vec<String>,
+    pub popup_site_allowed: bool,
+    pub zoom_percent: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiSnapshot {
+    pub tabs: Vec<TabUiDto>,
+    pub active: Option<ActiveTabDetailDto>,
+    pub bookmarks: Vec<Bookmark>,
+    pub settings: Settings,
+    pub incognito: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub always_on_top: bool,
+    pub split_active: bool,
+    pub active_pane: ActivePane,
+    pub split_ratio: f32,
+    pub all_muted: bool,
+    pub active_downloads_count: usize,
+    pub download_progress_pct: Option<u8>,
+    pub latest_download: Option<DownloadRecord>,
+    pub find_open: bool,
+    pub find_query: String,
+    pub toast: Option<ToastDto>,
+    pub can_reopen_closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToastDto {
+    pub id: u64,
+    pub message: String,
+    pub kind: String, // "info" | "success" | "warn"
+}
+
+pub struct BrowserState {
+    pub storage: Storage,
+    pub tabs: Vec<Tab>,
+    pub next_tab_id: u64,
+    pub left_tab_id: Option<u64>,
+    pub right_tab_id: Option<u64>,
+    pub active_pane: ActivePane,
+    pub split_ratio: f32,
+    pub closed_tabs: Vec<ClosedTab>,
+    pub always_on_top: bool,
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub all_muted: bool,
+    pub find_open: bool,
+    pub find_query: String,
+    pub popup_kind: PopupKind,
+    pub omnibox_urls: Vec<String>,
+    pub omnibox_selected: Option<usize>,
+    pub toast: Option<ToastDto>,
+    pub next_toast_id: u64,
+    pub active_downloads: HashMap<String, ICoreWebView2DownloadOperation>,
+}
+
+impl BrowserState {
+    pub fn new(incognito: bool) -> Self {
+        let storage = Storage::load(incognito);
+        Self {
+            storage,
+            tabs: Vec::new(),
+            next_tab_id: 1,
+            left_tab_id: None,
+            right_tab_id: None,
+            active_pane: ActivePane::Left,
+            split_ratio: 0.5,
+            closed_tabs: Vec::new(),
+            always_on_top: false,
+            fullscreen: false,
+            maximized: false,
+            all_muted: false,
+            find_open: false,
+            find_query: String::new(),
+            popup_kind: PopupKind::None,
+            omnibox_urls: Vec::new(),
+            omnibox_selected: None,
+            toast: None,
+            next_toast_id: 1,
+            active_downloads: HashMap::new(),
+        }
+    }
+
+    pub fn focused_tab_id(&self) -> Option<u64> {
+        match self.active_pane {
+            ActivePane::Right => self.right_tab_id.or(self.left_tab_id),
+            ActivePane::Left => self.left_tab_id.or(self.right_tab_id),
+        }
+    }
+
+    pub fn focused_tab(&self) -> Option<&Tab> {
+        let id = self.focused_tab_id()?;
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn focused_tab_mut(&mut self) -> Option<&mut Tab> {
+        let id = self.focused_tab_id()?;
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn tab_by_id(&self, id: u64) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn alloc_tab(&mut self, url: String, title: String, pinned: bool) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let display_url = pages::to_display_url(&url);
+        let init_title = if !title.trim().is_empty() {
+            title
+        } else {
+            pages::internal_route_title(&display_url)
+                .unwrap_or("새 탭")
+                .to_string()
+        };
+        let tab = Tab {
+            id,
+            title: init_title,
+            url: display_url,
+            favicon: String::new(),
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            pinned,
+            muted: self.all_muted,
+            audible: false,
+            mobile_view: false,
+            right_click_unlocked: false,
+            ads_blocked: 0,
+            blocked_popups: Vec::new(),
+            zoom: 1.0,
+            last_active_ms: now_millis(),
+            suspended: false,
+            webview_creating: false,
+            controller: None,
+            webview: None,
+        };
+        if pinned {
+            let insert_at = self.tabs.iter().take_while(|t| t.pinned).count();
+            self.tabs.insert(insert_at, tab);
+        } else {
+            self.tabs.push(tab);
+        }
+        id
+    }
+
+    pub fn set_toast(&mut self, message: impl Into<String>, kind: &str) {
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.toast = Some(ToastDto {
+            id,
+            message: message.into(),
+            kind: kind.to_string(),
+        });
+    }
+
+    pub fn reorder_tab(&mut self, from_id: u64, to_id: u64) -> bool {
+        if from_id == to_id {
+            return false;
+        }
+        let from_idx = match self.tabs.iter().position(|t| t.id == from_id) {
+            Some(i) => i,
+            None => return false,
+        };
+        let to_idx = match self.tabs.iter().position(|t| t.id == to_id) {
+            Some(i) => i,
+            None => return false,
+        };
+        // Keep pinned tabs grouped on the left and unpinned on the right
+        if self.tabs[from_idx].pinned != self.tabs[to_idx].pinned {
+            return false;
+        }
+        let tab = self.tabs.remove(from_idx);
+        self.tabs.insert(to_idx, tab);
+        true
+    }
+
+    pub fn toggle_pin(&mut self, tab_id: u64) -> bool {
+        let idx = match self.tabs.iter().position(|t| t.id == tab_id) {
+            Some(i) => i,
+            None => return false,
+        };
+        let mut tab = self.tabs.remove(idx);
+        tab.pinned = !tab.pinned;
+        let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
+        self.tabs.insert(pinned_count, tab);
+        true
+    }
+
+    pub fn build_session(&self) -> SessionData {
+        let active_id = self.left_tab_id;
+        let active_index = active_id
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+            .unwrap_or(0);
+        let split_right_index = self
+            .right_tab_id
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id));
+        SessionData {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| SavedTab {
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    pinned: t.pinned,
+                })
+                .collect(),
+            active_index,
+            split_right_index,
+            split_ratio: self.split_ratio,
+        }
+    }
+
+    pub fn save_session(&self) {
+        if !self.tabs.is_empty() {
+            self.storage.save_session(&self.build_session());
+        }
+    }
+
+    pub fn in_progress_downloads_count(&self) -> usize {
+        self.storage
+            .downloads
+            .iter()
+            .filter(|d| d.state == "in_progress")
+            .count()
+    }
+
+    pub fn chrome_height_logical(&self) -> i32 {
+        if self.fullscreen {
+            return 0;
+        }
+        // Tab bar (40) + Toolbar (44) + Bookmark bar (32 if visible) + Find bar (40 if open)
+        let mut h = 84;
+        if self.storage.settings.show_bookmark_bar {
+            h += 32;
+        }
+        if self.find_open {
+            h += 40;
+        }
+        h
+    }
+
+    pub fn ui_snapshot(&self) -> UiSnapshot {
+        let focused_id = self.focused_tab_id();
+        let tabs: Vec<TabUiDto> = self
+            .tabs
+            .iter()
+            .map(|t| TabUiDto {
+                id: t.id,
+                title: t.title.clone(),
+                url: t.url.clone(),
+                favicon: t.favicon.clone(),
+                loading: t.loading,
+                pinned: t.pinned,
+                muted: t.muted,
+                audible: t.audible,
+                mobile_view: t.mobile_view,
+                suspended: t.suspended,
+                is_left_active: self.left_tab_id == Some(t.id),
+                is_right_active: self.right_tab_id == Some(t.id),
+                is_focused_active: focused_id == Some(t.id),
+            })
+            .collect();
+
+        let active = self.focused_tab().map(|t| {
+            let is_internal = pages::is_internal_url(&t.url);
+            let display_url = if t.url == "crbrowser://newtab" || t.url == "cbrowser://newtab" {
+                String::new()
+            } else {
+                t.url.clone()
+            };
+            let host = adblock::extract_host(&t.url).unwrap_or_default();
+            let adblock_site_enabled = self.storage.settings.adblock_enabled
+                && !is_internal
+                && !host.is_empty()
+                && !adblock::is_host_whitelisted(&host, &self.storage.settings.adblock_whitelist);
+            let popup_site_allowed = !host.is_empty()
+                && adblock::is_host_whitelisted(&host, &self.storage.settings.popup_whitelist);
+            ActiveTabDetailDto {
+                id: t.id,
+                title: t.title.clone(),
+                url: t.url.clone(),
+                display_url,
+                host,
+                is_https: t.url.starts_with("https://"),
+                is_internal,
+                loading: t.loading,
+                can_go_back: t.can_go_back,
+                can_go_forward: t.can_go_forward,
+                is_bookmarked: self.storage.is_bookmarked(&t.url),
+                muted: t.muted,
+                mobile_view: t.mobile_view,
+                right_click_unlocked: t.right_click_unlocked,
+                ads_blocked: t.ads_blocked,
+                adblock_site_enabled,
+                blocked_popups: t.blocked_popups.clone(),
+                popup_site_allowed,
+                zoom_percent: (t.zoom * 100.0).round() as u32,
+            }
+        });
+
+        let active_downloads_count = self.in_progress_downloads_count();
+        let download_progress_pct = if active_downloads_count > 0 {
+            let (rec, tot) = self
+                .storage
+                .downloads
+                .iter()
+                .filter(|d| d.state == "in_progress")
+                .fold((0u64, 0u64), |(r, t), d| {
+                    (r.saturating_add(d.received_bytes), t.saturating_add(d.total_bytes))
+                });
+            if tot > 0 {
+                Some(((rec.saturating_mul(100) / tot).min(100)) as u8)
+            } else {
+                Some(35)
+            }
+        } else {
+            None
+        };
+        let latest_download = self.storage.downloads.first().cloned();
+
+        UiSnapshot {
+            tabs,
+            active,
+            bookmarks: self.storage.bookmarks.clone(),
+            settings: self.storage.settings.clone(),
+            incognito: self.storage.incognito,
+            maximized: self.maximized,
+            fullscreen: self.fullscreen,
+            always_on_top: self.always_on_top,
+            split_active: self.right_tab_id.is_some(),
+            active_pane: self.active_pane,
+            split_ratio: self.split_ratio,
+            all_muted: self.all_muted,
+            active_downloads_count,
+            download_progress_pct,
+            latest_download,
+            find_open: self.find_open,
+            find_query: self.find_query.clone(),
+            toast: self.toast.clone(),
+            can_reopen_closed: !self.closed_tabs.is_empty(),
+        }
+    }
+}
