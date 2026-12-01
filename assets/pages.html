@@ -749,7 +749,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.0.2 (최신)</h2>
+        <h2>v2.0.3 (최신)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>광고 · 트래커 차단 엔진 대폭 강화</b>: Chromium 네이티브 CDP 차단(<code>net::ERR_BLOCKED_BY_CLIENT</code>) 도입으로 <code>no-cors fetch</code>·스크립트·트래커까지 완벽 차단 + 350여 개 글로벌·국내 광고/트래커/OEM 텔레메트리 필터셋 확장<br>
+          • <b>모던 인앱 업데이트 카드 도입</b>: 구식 Windows 알림창 제거 → 브라우저 테마에 맞춘 업데이트 카드(마크다운 렌더링 + 실시간 다운로드 진행률 바 + 툴바 <code>업데이트</code> 배지)
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.0.2</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>전체 UI 아이콘 벡터(SVG) 전면 교체</b>: 메뉴(⋮), 탭 우클릭 메뉴, 주소창 자동완성, 탭 음소거/닫기/모바일 배지, 페이지 찾기, 새 탭·북마크·방문기록·다운로드·설정·업데이트 로그의 이모지를 깔끔한 선형 SVG 아이콘으로 통일
         </p>

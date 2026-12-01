@@ -147,6 +147,61 @@
   .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; }
   .dl-actions { display: flex; gap: 6px; }
   .empty { padding: 26px 12px; text-align: center; color: var(--muted); font-size: 12.5px; }
+
+  /* Modern Update Card */
+  .upd-wrap { padding: 6px 6px 4px; display: flex; flex-direction: column; gap: 10px; }
+  .upd-head { display: flex; align-items: center; gap: 10px; }
+  .upd-badge-ic {
+    width: 36px; height: 36px; border-radius: 10px;
+    background: rgba(79,140,255,0.16); color: var(--accent);
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .upd-badge-ic svg { width: 19px; height: 19px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .upd-title { font-size: 14px; font-weight: 700; line-height: 1.25; }
+  .upd-ver-row { display: flex; align-items: center; gap: 6px; margin-top: 3px; font-size: 11.5px; color: var(--muted); }
+  .upd-ver-pill {
+    padding: 1px 7px; border-radius: 999px; font-weight: 600; font-size: 11px;
+    background: rgba(79,140,255,0.18); color: #8ec0ff;
+  }
+  [data-theme="light"] .upd-ver-pill { color: var(--accent); }
+  .upd-notes {
+    max-height: 148px; overflow-y: auto; padding: 10px 12px; border-radius: 10px;
+    background: rgba(255,255,255,0.04); border: 1px solid var(--border);
+    font-size: 12px; line-height: 1.55; color: var(--text); user-select: text;
+  }
+  [data-theme="light"] .upd-notes { background: rgba(15,23,42,0.03); }
+  .upd-notes::-webkit-scrollbar { width: 5px; }
+  .upd-notes::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.16); border-radius: 99px; }
+  .upd-notes h4 { margin: 8px 0 4px; font-size: 11.5px; font-weight: 700; color: var(--muted); }
+  .upd-notes h4:first-child { margin-top: 0; }
+  .upd-notes ul { margin: 0 0 6px; padding-left: 16px; }
+  .upd-notes li { margin: 2px 0; }
+  .upd-notes p { margin: 0 0 6px; color: var(--muted); }
+  .upd-notes code {
+    font-family: Consolas, monospace; font-size: 11px; padding: 1px 5px;
+    border-radius: 4px; background: rgba(255,255,255,0.09);
+  }
+  .upd-keep { font-size: 11.5px; color: var(--muted); }
+  .upd-prog-box {
+    padding: 9px 11px; border-radius: 10px;
+    background: rgba(79,140,255,0.10); border: 1px solid rgba(79,140,255,0.24);
+  }
+  .upd-prog-meta { display: flex; justify-content: space-between; font-size: 11.5px; margin-bottom: 6px; }
+  .upd-err {
+    padding: 8px 10px; border-radius: 8px; font-size: 11.5px;
+    background: rgba(255,107,107,0.12); border: 1px solid rgba(255,107,107,0.3); color: var(--danger);
+  }
+  .upd-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+  .btn-ui {
+    border: 0; border-radius: 8px; padding: 7px 14px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; font-family: inherit; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn-ui-ghost { background: rgba(255,255,255,0.07); color: var(--text); }
+  .btn-ui-ghost:hover { background: rgba(255,255,255,0.13); }
+  [data-theme="light"] .btn-ui-ghost { background: rgba(15,23,42,0.06); }
+  .btn-ui-primary { background: var(--accent); color: #fff; }
+  .btn-ui-primary:hover { filter: brightness(1.08); }
+  .btn-ui:disabled { opacity: 0.55; cursor: default; }
 </style>
 </head>
 <body>
@@ -424,6 +479,94 @@ function renderDownloads(dls) {
   }
 }
 
+function renderInlineMd(text) {
+  return esc(text)
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+
+function renderMarkdown(md) {
+  if (!md || !md.trim()) return '<p>성능 및 안정성 개선이 포함되어 있습니다.</p>';
+  const lines = md.replace(/\r\n/g, '\n').split('\n');
+  let html = '';
+  let inList = false;
+  const closeList = () => { if (inList) { html += '</ul>'; inList = false; } };
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) { closeList(); continue; }
+    if (/^#{1,2}\s+/.test(line)) {
+      closeList();
+      const title = line.replace(/^#{1,2}\s+/, '');
+      if (!/^CrBrowser\s+v/i.test(title)) {
+        html += `<h4>${renderInlineMd(title)}</h4>`;
+      }
+    } else if (/^#{3,6}\s+/.test(line)) {
+      closeList();
+      html += `<h4>${renderInlineMd(line.replace(/^#{3,6}\s+/, ''))}</h4>`;
+    } else if (/^[-*•]\s+/.test(line)) {
+      if (!inList) { html += '<ul>'; inList = true; }
+      html += `<li>${renderInlineMd(line.replace(/^[-*•]\s+/, ''))}</li>`;
+    } else {
+      closeList();
+      html += `<p>${renderInlineMd(line)}</p>`;
+    }
+  }
+  closeList();
+  return html || '<p>성능 및 안정성 개선이 포함되어 있습니다.</p>';
+}
+
+function renderUpdate(d) {
+  root.innerHTML = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'upd-wrap';
+  const pct = Number(d.progress_pct || 0);
+  const sizeText = d.total_bytes > 0
+    ? `${fmtBytes(d.received_bytes)} / ${fmtBytes(d.total_bytes)}`
+    : (d.received_bytes > 0 ? fmtBytes(d.received_bytes) : '연결 중...');
+
+  wrap.innerHTML = `
+    <div class="upd-head">
+      <div class="upd-badge-ic">${svg('update')}</div>
+      <div>
+        <div class="upd-title">CrBrowser 새 버전 출시</div>
+        <div class="upd-ver-row">
+          <span>v${esc(d.current_version)}</span>
+          <span>→</span>
+          <span class="upd-ver-pill">v${esc(d.latest_version)}</span>
+        </div>
+      </div>
+    </div>
+    <div class="upd-notes">${renderMarkdown(d.notes)}</div>
+    ${d.downloading ? `
+      <div class="upd-prog-box">
+        <div class="upd-prog-meta">
+          <span>업데이트 다운로드 중... (${pct}%)</span>
+          <span style="color:var(--muted)">${esc(sizeText)}</span>
+        </div>
+        <div class="bar-bg" style="margin:0"><div class="bar-fill" style="width:${pct}%"></div></div>
+      </div>
+    ` : d.error ? `
+      <div class="upd-err">다운로드 실패: ${esc(d.error)}</div>
+    ` : `
+      <div class="upd-keep">로그인 정보, 북마크, 설정은 그대로 유지됩니다.</div>
+    `}
+    <div class="upd-actions">
+      ${d.error ? `<button class="btn-ui btn-ui-ghost" id="upd-page">GitHub에서 받기</button>` : ''}
+      <button class="btn-ui btn-ui-ghost" id="upd-later">${d.downloading ? '숨기기' : '나중에'}</button>
+      <button class="btn-ui btn-ui-primary" id="upd-go" ${d.downloading ? 'disabled' : ''}>
+        ${d.downloading ? '다운로드 중...' : (d.has_installer ? '지금 업데이트' : '릴리즈 열기')}
+      </button>
+    </div>
+  `;
+  root.appendChild(wrap);
+  const later = wrap.querySelector('#upd-later');
+  if (later) later.onclick = () => send('dismiss_update_popup');
+  const go = wrap.querySelector('#upd-go');
+  if (go) go.onclick = () => send('start_update');
+  const pg = wrap.querySelector('#upd-page');
+  if (pg) pg.onclick = () => send('open_update_page');
+}
+
 window.chrome?.webview?.addEventListener('message', (ev) => {
   const data = ev.data;
   if (!data) return;
@@ -444,6 +587,7 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   else if (data.kind === 'tab_menu') renderTabMenu(data);
   else if (data.kind === 'shield') renderShield(data.state);
   else if (data.kind === 'downloads') renderDownloads(data.downloads);
+  else if (data.kind === 'update') renderUpdate(data);
 });
 
 window.addEventListener('keydown', (e) => {

@@ -22,6 +22,7 @@ pub enum PopupKind {
     TabMenu(u64),
     Shield,
     Downloads,
+    Update,
 }
 
 pub struct Tab {
@@ -115,6 +116,8 @@ pub struct UiSnapshot {
     pub find_query: String,
     pub toast: Option<ToastDto>,
     pub can_reopen_closed: bool,
+    pub update_available: Option<String>,
+    pub update_downloading: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +148,12 @@ pub struct BrowserState {
     pub toast: Option<ToastDto>,
     pub next_toast_id: u64,
     pub active_downloads: HashMap<String, ICoreWebView2DownloadOperation>,
+    pub available_update: Option<crate::updater::UpdateInfo>,
+    pub update_downloading: bool,
+    pub update_progress_pct: u8,
+    pub update_received_bytes: u64,
+    pub update_total_bytes: u64,
+    pub update_error: Option<String>,
 }
 
 impl BrowserState {
@@ -171,6 +180,12 @@ impl BrowserState {
             toast: None,
             next_toast_id: 1,
             active_downloads: HashMap::new(),
+            available_update: None,
+            update_downloading: false,
+            update_progress_pct: 0,
+            update_received_bytes: 0,
+            update_total_bytes: 0,
+            update_error: None,
         }
     }
 
@@ -436,6 +451,11 @@ impl BrowserState {
             find_query: self.find_query.clone(),
             toast: self.toast.clone(),
             can_reopen_closed: !self.closed_tabs.is_empty(),
+            update_available: self
+                .available_update
+                .as_ref()
+                .map(|u| u.latest_version.clone()),
+            update_downloading: self.update_downloading,
         }
     }
 }

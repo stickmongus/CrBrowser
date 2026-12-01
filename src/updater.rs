@@ -1,3 +1,4 @@
+use serde::Serialize;
 use serde_json::Value;
 use std::fs::File;
 use std::io::Write;
@@ -7,15 +8,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "stickmongus/CrBrowser";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct UpdateInfo {
     pub latest_version: String,
     pub notes: String,
@@ -25,9 +26,10 @@ pub struct UpdateInfo {
 
 #[derive(Debug)]
 pub enum UpdateCheckOutcome {
-    UpdateAvailable { info: UpdateInfo, manual: bool },
+    UpdateAvailable { info: UpdateInfo },
     UpToDate { manual: bool },
     Failed { manual: bool, reason: String },
+    DownloadProgress { percent: u8, received: u64, total: u64 },
     DownloadReady { installer_path: PathBuf },
     DownloadFailed { reason: String, fallback_url: String },
 }
@@ -53,7 +55,10 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-fn http_get_bytes(url_str: &str, accept_json: bool) -> Result<Vec<u8>, String> {
+fn http_get_bytes<F>(url_str: &str, accept_json: bool, mut on_progress: F) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, u64),
+{
     let parsed = url::Url::parse(url_str).map_err(|e| e.to_string())?;
     let host = parsed
         .host_str()
@@ -132,18 +137,31 @@ fn http_get_bytes(url_str: &str, accept_json: bool) -> Result<Vec<u8>, String> {
             std::ptr::null_mut(),
         );
 
+        let mut total_bytes: u32 = 0;
+        let mut cl_len = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            h_request,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut total_bytes as *mut u32 as *mut std::ffi::c_void),
+            &mut cl_len,
+            std::ptr::null_mut(),
+        );
+        let total = total_bytes as u64;
+
         let mut out = Vec::new();
         loop {
             let mut avail: u32 = 0;
             if WinHttpQueryDataAvailable(h_request, &mut avail).is_err() || avail == 0 {
                 break;
             }
-            let mut buf = vec![0u8; avail as usize];
+            let chunk_size = avail.min(65536);
+            let mut buf = vec![0u8; chunk_size as usize];
             let mut read: u32 = 0;
             if WinHttpReadData(
                 h_request,
                 buf.as_mut_ptr() as *mut std::ffi::c_void,
-                avail,
+                chunk_size,
                 &mut read,
             )
             .is_err()
@@ -153,6 +171,7 @@ fn http_get_bytes(url_str: &str, accept_json: bool) -> Result<Vec<u8>, String> {
             }
             buf.truncate(read as usize);
             out.extend_from_slice(&buf);
+            on_progress(out.len() as u64, total);
         }
 
         let _ = WinHttpCloseHandle(h_request);
@@ -168,7 +187,7 @@ fn http_get_bytes(url_str: &str, accept_json: bool) -> Result<Vec<u8>, String> {
 
 pub fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    let bytes = http_get_bytes(&api_url, true)?;
+    let bytes = http_get_bytes(&api_url, true, |_, _| {})?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let tag = v["tag_name"]
         .as_str()
@@ -216,7 +235,7 @@ pub fn spawn_update_check(hwnd: HWND, msg_id: u32, manual: bool, delay_ms: u64) 
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
         let outcome = match check_latest_release() {
-            Ok(Some(info)) => UpdateCheckOutcome::UpdateAvailable { info, manual },
+            Ok(Some(info)) => UpdateCheckOutcome::UpdateAvailable { info },
             Ok(None) => UpdateCheckOutcome::UpToDate { manual },
             Err(reason) => UpdateCheckOutcome::Failed { manual, reason },
         };
@@ -242,7 +261,31 @@ pub fn spawn_download_installer(
 ) {
     let hwnd_raw = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let outcome = match http_get_bytes(&download_url, false) {
+        let mut last_pct: u8 = 255;
+        let outcome = match http_get_bytes(&download_url, false, |rec, tot| {
+            let pct = if tot > 0 {
+                ((rec.saturating_mul(100) / tot).min(99)) as u8
+            } else {
+                35
+            };
+            if pct != last_pct && (last_pct == 255 || pct >= last_pct.saturating_add(4)) {
+                last_pct = pct;
+                let boxed = Box::new(UpdateCheckOutcome::DownloadProgress {
+                    percent: pct,
+                    received: rec,
+                    total: tot,
+                });
+                let ptr = Box::into_raw(boxed) as isize;
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut std::ffi::c_void),
+                        msg_id,
+                        WPARAM(0),
+                        LPARAM(ptr),
+                    );
+                }
+            }
+        }) {
             Ok(bytes) if bytes.len() > 100_000 => {
                 let path = std::env::temp_dir().join(format!("CrBrowser_setup{version}.exe"));
                 match File::create(&path).and_then(|mut f| f.write_all(&bytes)) {

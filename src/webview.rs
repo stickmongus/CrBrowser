@@ -37,7 +37,8 @@ use webview2_com::{
     ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CustomItemSelectedEventHandler, DOMContentLoadedEventHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
+    DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
     FaviconChangedEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
@@ -197,6 +198,66 @@ fn apply_content_color_scheme(
     };
     unsafe {
         let _ = wv.CallDevToolsProtocolMethod(w!("Emulation.setAutoDarkModeOverride"), params, None);
+    }
+}
+
+fn sync_tab_adblock_cdp(wv: &ICoreWebView2, enabled: bool) {
+    unsafe {
+        if enabled {
+            let _ = wv.CallDevToolsProtocolMethod(w!("Network.enable"), w!("{}"), None);
+            let blocked_w = adblock::cdp_blocked_urls_json_wide();
+            let _ = wv.CallDevToolsProtocolMethod(
+                w!("Network.setBlockedURLs"),
+                PCWSTR(blocked_w.as_ptr()),
+                None,
+            );
+        } else {
+            let _ = wv.CallDevToolsProtocolMethod(
+                w!("Network.setBlockedURLs"),
+                w!(r#"{"urls":[]}"#),
+                None,
+            );
+        }
+    }
+}
+
+fn should_enable_adblock_for_url(app: &BrowserApp, url: &str) -> bool {
+    let st = app.state.borrow();
+    if !st.storage.settings.adblock_enabled {
+        return false;
+    }
+    if url.is_empty() || pages::is_internal_url(url) {
+        return false;
+    }
+    if let Some(host) = adblock::extract_host(url) {
+        if adblock::is_host_whitelisted(&host, &st.storage.settings.adblock_whitelist) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sync_adblock_to_all_tabs(app: &BrowserApp) {
+    let items: Vec<(ICoreWebView2, bool)> = {
+        let st = app.state.borrow();
+        let enabled_global = st.storage.settings.adblock_enabled;
+        let wl = st.storage.settings.adblock_whitelist.clone();
+        st.tabs
+            .iter()
+            .filter_map(|t| {
+                let wv = t.webview.clone()?;
+                let en = enabled_global
+                    && !t.url.is_empty()
+                    && !pages::is_internal_url(&t.url)
+                    && adblock::extract_host(&t.url)
+                        .map(|h| !adblock::is_host_whitelisted(&h, &wl))
+                        .unwrap_or(true);
+                Some((wv, en))
+            })
+            .collect()
+    };
+    for (wv, en) in items {
+        sync_tab_adblock_cdp(&wv, en);
     }
 }
 
@@ -729,7 +790,59 @@ fn configure_content_webview(
         let _ = wv.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
     }
 
-    // 1. WebResourceRequested (Network Ad/Tracker Blocker)
+    // 0. Native Chromium CDP Network Blocker (`net::ERR_BLOCKED_BY_CLIENT`)
+    //    Aborts ad/tracker requests at the Chromium network layer so no-cors fetch(),
+    //    <script>, <img>, XHR, and sendBeacon are genuinely blocked (not 204 success).
+    {
+        let initial_url = app
+            .state
+            .borrow()
+            .tab_by_id(tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let init_en = should_enable_adblock_for_url(app, &initial_url);
+        sync_tab_adblock_cdp(&wv, init_en);
+
+        if let Ok(receiver) = unsafe { wv.GetDevToolsProtocolEventReceiver(w!("Network.loadingFailed")) } {
+            let app_c = Rc::clone(app);
+            let mut token = EventRegistrationToken::default();
+            let handler =
+                DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut json_raw = PWSTR::null();
+                    unsafe {
+                        if args.ParameterObjectAsJson(&mut json_raw).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    let payload = take_pwstr(json_raw);
+                    if payload.contains("\"blockedReason\":\"inspector\"")
+                        || payload.contains("ERR_BLOCKED_BY_CLIENT")
+                    {
+                        let updated = {
+                            let mut st = app_c.state.borrow_mut();
+                            st.storage.settings.ads_blocked_total =
+                                st.storage.settings.ads_blocked_total.saturating_add(1);
+                            if let Some(tab) = st.tab_by_id_mut(tab_id) {
+                                tab.ads_blocked = tab.ads_blocked.saturating_add(1);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if updated {
+                            push_ui_state(&app_c);
+                        }
+                    }
+                    Ok(())
+                }));
+            unsafe {
+                let _ = receiver.add_DevToolsProtocolEventReceived(&handler, &mut token);
+            }
+        }
+    }
+
+    // 1. WebResourceRequested (Second-layer Network Ad/Tracker Blocker)
     {
         let app_c = Rc::clone(app);
         let mut token = EventRegistrationToken::default();
@@ -772,7 +885,7 @@ fn configure_content_webview(
                     if let Some(resp) = make_mem_response(
                         &env,
                         b"",
-                        204,
+                        403,
                         "Blocked by CrBrowser Adblock",
                         "Content-Type: text/plain",
                     ) {
@@ -838,6 +951,8 @@ fn configure_content_webview(
             }
             if let Some(is_int) = next_internal {
                 apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, is_int);
+                let ad_en = should_enable_adblock_for_url(&app_c, &uri);
+                sync_tab_adblock_cdp(&wv_c, ad_en);
             }
             push_ui_state(&app_c);
             Ok(())
@@ -2702,6 +2817,7 @@ fn toggle_site_adblock(app: &Rc<BrowserApp>) {
         }
         st.storage.save_settings();
     }
+    sync_adblock_to_all_tabs(app);
     reload_tab(app, tab_id);
     push_ui_state(app);
     broadcast_internal_pages(app);
@@ -3215,6 +3331,15 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 app.show_popup(PopupKind::Downloads, x - 310, y, 340, h, false, &s);
             }
         }
+        "open_update_popup" => {
+            if app.state.borrow().popup_kind == PopupKind::Update {
+                app.hide_popup();
+                return;
+            }
+            let x = v["x"].as_i64().unwrap_or(800) as i32;
+            let y = v["y"].as_i64().unwrap_or(82) as i32;
+            open_update_popup(app, Some((x, y)));
+        }
         _ => {}
     }
 }
@@ -3224,7 +3349,7 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         return;
     };
     let action = v["action"].as_str().unwrap_or("");
-    let keep_open = matches!(action, "zoom_in" | "zoom_out" | "zoom_reset");
+    let keep_open = matches!(action, "zoom_in" | "zoom_out" | "zoom_reset" | "start_update");
     if !keep_open {
         app.hide_popup();
     }
@@ -3266,6 +3391,56 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 0,
             );
         }
+        "start_update" => {
+            let info_opt = {
+                let mut st = app.state.borrow_mut();
+                if st.update_downloading {
+                    None
+                } else if let Some(info) = st.available_update.clone() {
+                    st.update_downloading = true;
+                    st.update_progress_pct = 0;
+                    st.update_received_bytes = 0;
+                    st.update_total_bytes = 0;
+                    st.update_error = None;
+                    Some(info)
+                } else {
+                    None
+                }
+            };
+            if let Some(info) = info_opt {
+                if let Some(dl_url) = info.download_url {
+                    push_ui_state(app);
+                    push_update_popup_state(app);
+                    crate::updater::spawn_download_installer(
+                        app.hwnd.get(),
+                        crate::window::WM_APP_UPDATE_EVENT,
+                        dl_url,
+                        info.release_page_url,
+                        info.latest_version,
+                    );
+                } else {
+                    {
+                        let mut st = app.state.borrow_mut();
+                        st.update_downloading = false;
+                    }
+                    app.hide_popup();
+                    push_ui_state(app);
+                    create_tab(app, &info.release_page_url, "업데이트 다운로드", false, true, false);
+                }
+            }
+        }
+        "open_update_page" => {
+            let url_opt = app
+                .state
+                .borrow()
+                .available_update
+                .as_ref()
+                .map(|u| u.release_page_url.clone());
+            if let Some(u) = url_opt {
+                create_tab(app, &u, "CrBrowser 릴리즈", false, true, false);
+            }
+        }
+        "dismiss_update_popup" => app.hide_popup(),
         "find_in_page" => set_find_open(app, true),
         "print" => print_active(app),
         "devtools" => open_devtools(app),
@@ -3339,6 +3514,7 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                     "info",
                 );
             }
+            sync_adblock_to_all_tabs(app);
             push_ui_state(app);
             broadcast_internal_pages(app);
         }
@@ -3651,6 +3827,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             if theme_changed {
                 apply_theme_to_all_webviews(app);
             }
+            sync_adblock_to_all_tabs(app);
             push_ui_state(app);
             broadcast_internal_pages(app);
         }
@@ -3663,6 +3840,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     .retain(|h| !h.eq_ignore_ascii_case(host));
                 st.storage.save_settings();
             }
+            sync_adblock_to_all_tabs(app);
             push_ui_state(app);
             broadcast_internal_pages(app);
         }
@@ -3696,50 +3874,77 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
     }
 }
 
+fn build_update_popup_payload(app: &BrowserApp) -> Option<String> {
+    let st = app.state.borrow();
+    let info = st.available_update.as_ref()?;
+    let payload = json!({
+        "kind": "update",
+        "current_version": crate::updater::APP_VERSION,
+        "latest_version": info.latest_version,
+        "notes": info.notes,
+        "has_installer": info.download_url.is_some(),
+        "downloading": st.update_downloading,
+        "progress_pct": st.update_progress_pct,
+        "received_bytes": st.update_received_bytes,
+        "total_bytes": st.update_total_bytes,
+        "error": st.update_error,
+        "theme": st.storage.settings.theme,
+        "accent": st.storage.settings.accent_color,
+    });
+    serde_json::to_string(&payload).ok()
+}
+
+fn push_update_popup_state(app: &BrowserApp) {
+    if app.state.borrow().popup_kind != PopupKind::Update {
+        return;
+    }
+    let wv_opt = app.popup_wv.borrow().clone();
+    if let (Some(wv), Some(payload)) = (wv_opt, build_update_popup_payload(app)) {
+        let w = to_wide(&payload);
+        unsafe {
+            let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+        }
+    }
+}
+
+fn open_update_popup(app: &BrowserApp, anchor: Option<(i32, i32)>) {
+    let Some(payload) = build_update_popup_payload(app) else {
+        return;
+    };
+    let card_w = 390;
+    let card_h = 345;
+    let (x, y) = match anchor {
+        Some((ax, ay)) => (ax - card_w + 30, ay),
+        None => {
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(
+                    app.hwnd.get(),
+                    &mut rc,
+                );
+            }
+            let dpi = app.dpi.get().max(96) as i32;
+            let client_w_logical = ((rc.right - rc.left) * 96) / dpi;
+            ((client_w_logical - card_w - 14).max(16), 86)
+        }
+    };
+    app.show_popup(PopupKind::Update, x, y, card_w, card_h, false, &payload);
+}
+
 pub fn handle_update_outcome(app: &Rc<BrowserApp>, outcome: crate::updater::UpdateCheckOutcome) {
-    use crate::updater::{spawn_download_installer, UpdateCheckOutcome, APP_VERSION};
-    use windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION;
+    use crate::updater::{UpdateCheckOutcome, APP_VERSION};
 
     match outcome {
-        UpdateCheckOutcome::UpdateAvailable { info, .. } => {
-            let notes_snippet = if info.notes.is_empty() {
-                String::new()
-            } else {
-                let s: String = info.notes.chars().take(280).collect();
-                format!("\n\n[변경 사항]\n{s}")
-            };
-            let body = format!(
-                "CrBrowser 새 버전(v{})이 출시되었습니다! (현재 v{APP_VERSION})\n\n지금 자동으로 다운로드하고 업데이트를 설치할까요?\n(로그인 기록, 북마크, 설정은 그대로 유지됩니다.){notes_snippet}",
-                info.latest_version
-            );
-            let body_w = to_wide(&body);
-            let title_w = to_wide("CrBrowser 자동 업데이트");
-            let res = unsafe {
-                MessageBoxW(
-                    app.hwnd.get(),
-                    PCWSTR(body_w.as_ptr()),
-                    PCWSTR(title_w.as_ptr()),
-                    MB_YESNO | MB_ICONINFORMATION,
-                )
-            };
-            if res == IDYES {
-                if let Some(dl_url) = info.download_url {
-                    app.state.borrow_mut().set_toast(
-                        format!("CrBrowser v{} 업데이트 다운로드 중...", info.latest_version),
-                        "info",
-                    );
-                    push_ui_state(app);
-                    spawn_download_installer(
-                        app.hwnd.get(),
-                        crate::window::WM_APP_UPDATE_EVENT,
-                        dl_url,
-                        info.release_page_url,
-                        info.latest_version,
-                    );
-                } else {
-                    create_tab(app, &info.release_page_url, "업데이트 다운로드", false, true, false);
-                }
+        UpdateCheckOutcome::UpdateAvailable { info } => {
+            {
+                let mut st = app.state.borrow_mut();
+                st.available_update = Some(info);
+                st.update_downloading = false;
+                st.update_progress_pct = 0;
+                st.update_error = None;
             }
+            push_ui_state(app);
+            open_update_popup(app, None);
         }
         UpdateCheckOutcome::UpToDate { manual } => {
             if manual {
@@ -3758,7 +3963,26 @@ pub fn handle_update_outcome(app: &Rc<BrowserApp>, outcome: crate::updater::Upda
                 push_ui_state(app);
             }
         }
+        UpdateCheckOutcome::DownloadProgress {
+            percent,
+            received,
+            total,
+        } => {
+            {
+                let mut st = app.state.borrow_mut();
+                st.update_progress_pct = percent;
+                st.update_received_bytes = received;
+                st.update_total_bytes = total;
+            }
+            push_update_popup_state(app);
+        }
         UpdateCheckOutcome::DownloadReady { installer_path } => {
+            {
+                let mut st = app.state.borrow_mut();
+                st.update_downloading = false;
+                st.update_progress_pct = 100;
+            }
+            app.hide_popup();
             let path_str = installer_path.to_string_lossy().to_string();
             app.open_path_in_shell(&path_str, false);
             app.request_close();
@@ -3767,11 +3991,19 @@ pub fn handle_update_outcome(app: &Rc<BrowserApp>, outcome: crate::updater::Upda
             reason,
             fallback_url,
         } => {
-            app.state
-                .borrow_mut()
-                .set_toast(format!("자동 다운로드 실패 ({reason}) — 릴리즈 페이지를 엽니다"), "warn");
+            let popup_open = {
+                let mut st = app.state.borrow_mut();
+                st.update_downloading = false;
+                st.update_error = Some(reason.clone());
+                st.set_toast(format!("업데이트 다운로드 실패 ({reason})"), "warn");
+                st.popup_kind == PopupKind::Update
+            };
             push_ui_state(app);
-            create_tab(app, &fallback_url, "CrBrowser 릴리즈", false, true, false);
+            if popup_open {
+                push_update_popup_state(app);
+            } else {
+                create_tab(app, &fallback_url, "CrBrowser 릴리즈", false, true, false);
+            }
         }
     }
 }

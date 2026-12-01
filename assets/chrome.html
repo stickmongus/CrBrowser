@@ -229,6 +229,17 @@
   .nav-btn.active { background: rgba(79,140,255,0.18); color: var(--accent); }
   .nav-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
+  .update-pill {
+    height: 26px; padding: 0 10px; border: 0; border-radius: 999px;
+    background: var(--accent); color: #fff;
+    font-family: inherit; font-size: 11.5px; font-weight: 600;
+    cursor: pointer; flex-shrink: 0;
+    display: none; align-items: center; gap: 5px;
+    transition: filter .15s, transform .12s;
+  }
+  .update-pill:hover { filter: brightness(1.1); }
+  .update-pill svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+
   .badge-dot {
     position: absolute; top: 3px; right: 3px;
     min-width: 14px; height: 14px; padding: 0 3px;
@@ -436,6 +447,10 @@
       <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
       <span id="dl-badge" class="badge-dot" style="display:none"></span>
       <span id="dl-prog" class="dl-prog"><span id="dl-prog-fill" class="dl-prog-fill"></span></span>
+    </button>
+    <button id="btn-update" class="update-pill" title="새 버전 업데이트">
+      <svg viewBox="0 0 24 24"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 20h14"/></svg>
+      <span id="update-label">업데이트</span>
     </button>
     <button id="btn-menu" class="nav-btn" title="메뉴">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="19" r="1.5" fill="currentColor"/></svg>
@@ -768,6 +783,16 @@ function renderState(s) {
     }
   }
 
+  // Update pill
+  const updBtn = $('btn-update');
+  if (s.update_available) {
+    updBtn.style.display = 'inline-flex';
+    $('update-label').textContent = s.update_downloading ? '설치 준비 중...' : '업데이트';
+    updBtn.title = `CrBrowser v${s.update_available} 업데이트 가능`;
+  } else {
+    updBtn.style.display = 'none';
+  }
+
   // Find bar
   $('find-bar').classList.toggle('hidden', !s.find_open);
 
@@ -828,6 +853,10 @@ $('btn-popup-warn').onclick = () => {
 $('btn-downloads').onclick = () => {
   const p = anchorPos($('btn-downloads'));
   post({ type: 'open_downloads_popup', x: p.x, y: p.y });
+};
+$('btn-update').onclick = () => {
+  const p = anchorPos($('btn-update'));
+  post({ type: 'open_update_popup', x: p.x, y: p.y });
 };
 
 // Omnibox + Autocomplete
