@@ -1,4 +1,5 @@
 use crate::adblock;
+use crate::extensions;
 use crate::pages;
 use crate::state::{ActivePane, ClosedTab, PopupKind};
 use crate::storage::{new_id, now_millis, Bookmark, DownloadRecord, SpeedDialItem};
@@ -13,6 +14,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_2,
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
@@ -33,12 +35,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
-    ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
-    ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    CustomItemSelectedEventHandler, DOMContentLoadedEventHandler,
-    DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
-    DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
+    CallDevToolsProtocolMethodCompletedHandler, ClearBrowsingDataCompletedHandler,
+    ContainsFullScreenElementChangedEventHandler, ContextMenuRequestedEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
+    DOMContentLoadedEventHandler, DevToolsProtocolEventReceivedEventHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
     FaviconChangedEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
@@ -788,6 +790,14 @@ fn configure_content_webview(
 
         // Intercept ALL resource requests for ad/tracker blocking!
         let _ = wv.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+
+        // Early document_start cosmetic adblock CSS injection (prevents ad flicker before DOMContentLoaded)
+        let early_css_js = format!(
+            "if (location.hostname !== 'cbrowser.example') {{ {} }}",
+            adblock::COSMETIC_ADBLOCK_SCRIPT
+        );
+        let early_w = to_wide(&early_css_js);
+        let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(early_w.as_ptr()), None);
     }
 
     // 0. Native Chromium CDP Network Blocker (`net::ERR_BLOCKED_BY_CLIENT`)
@@ -932,6 +942,20 @@ fn configure_content_webview(
                     String::new()
                 }
             };
+            // ClearURLs: strip tracking query parameters (utm_*, fbclid, gclid, si, etc.) before loading
+            let clear_urls_on = app_c.state.borrow().storage.settings.ext_clear_urls;
+            if clear_urls_on {
+                if let Some(cleaned) = extensions::clean_tracking_url(&uri) {
+                    if cleaned != uri {
+                        unsafe {
+                            let _ = args.SetCancel(true);
+                            let cw = to_wide(&cleaned);
+                            let _ = wv_c.Navigate(PCWSTR(cw.as_ptr()));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             let next_internal = if !uri.is_empty() && !uri.starts_with("data:") {
                 Some(pages::is_internal_url(&uri))
             } else {
@@ -962,13 +986,21 @@ fn configure_content_webview(
         }
     }
 
-    // 3. DOMContentLoaded -> Cosmetic adblock CSS + internal page data bootstrap
+    // 3. DOMContentLoaded -> Cosmetic adblock + Built-in extensions + UserScripts + internal page bootstrap
     if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
         let app_c = Rc::clone(app);
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
-            let (is_internal, apply_adblock) = {
+            let (
+                is_internal,
+                apply_adblock,
+                ext_yt,
+                ext_yt_shorts,
+                ext_cookie,
+                ext_tr,
+                matching_scripts,
+            ) = {
                 let st = app_c.state.borrow();
                 let url = st
                     .tab_by_id(tab_id)
@@ -976,18 +1008,71 @@ fn configure_content_webview(
                     .unwrap_or_default();
                 let internal = pages::is_internal_url(&url);
                 let host = adblock::extract_host(&url).unwrap_or_default();
+                let s = &st.storage.settings;
                 let ad = !internal
-                    && st.storage.settings.adblock_enabled
-                    && !adblock::is_host_whitelisted(&host, &st.storage.settings.adblock_whitelist);
-                (internal, ad)
+                    && s.adblock_enabled
+                    && !adblock::is_host_whitelisted(&host, &s.adblock_whitelist);
+                let scripts: Vec<(String, String, String)> = if internal {
+                    Vec::new()
+                } else {
+                    st.storage
+                        .userscripts
+                        .iter()
+                        .filter(|u| u.enabled && extensions::matches_pattern(&u.pattern, &url))
+                        .map(|u| (u.id.clone(), u.kind.clone(), u.code.clone()))
+                        .collect()
+                };
+                (
+                    internal,
+                    ad,
+                    !internal && s.ext_youtube_enhancer,
+                    !internal && s.ext_youtube_hide_shorts,
+                    !internal && s.ext_cookie_blocker,
+                    !internal && s.ext_inline_translate,
+                    scripts,
+                )
             };
 
             if is_internal {
                 push_internal_page_data(&app_c, &wv_c);
-            } else if apply_adblock {
-                let js_w = to_wide(adblock::COSMETIC_ADBLOCK_SCRIPT);
+            } else {
                 unsafe {
-                    let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                    if apply_adblock {
+                        let js_w = to_wide(adblock::COSMETIC_ADBLOCK_SCRIPT);
+                        let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                    } else {
+                        let rm = w!("document.getElementById('__cbrowser_adblock_css')?.remove();");
+                        let _ = wv_c.ExecuteScript(rm, None);
+                    }
+                    if ext_yt {
+                        let js_w = to_wide(extensions::YOUTUBE_ENHANCER_JS);
+                        let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                    }
+                    if ext_yt_shorts {
+                        let js_w = to_wide(extensions::YOUTUBE_HIDE_SHORTS_JS);
+                        let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                    }
+                    if ext_cookie {
+                        let js_w = to_wide(extensions::COOKIE_BLOCKER_JS);
+                        let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                    }
+                    if ext_tr {
+                        let js_w = to_wide(extensions::INLINE_TRANSLATE_JS);
+                        let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                    }
+                    for (uid, kind, code) in matching_scripts {
+                        let injected = if kind == "css" {
+                            let css_json = serde_json::to_string(&code).unwrap_or_else(|_| "\"\"".into());
+                            let id_json = serde_json::to_string(&format!("__cr_us_{uid}")).unwrap_or_else(|_| "\"__cr_us\"".into());
+                            format!(
+                                "(function(){{const id={id_json};if(document.getElementById(id))return;const s=document.createElement('style');s.id=id;s.textContent={css_json};(document.head||document.documentElement).appendChild(s);}})();"
+                            )
+                        } else {
+                            format!("(function(){{try{{\n{code}\n}}catch(e){{console.error('[CrBrowser UserScript]',e);}}}})();")
+                        };
+                        let js_w = to_wide(&injected);
+                        let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                    }
                 }
             }
             Ok(())
@@ -1518,7 +1603,8 @@ fn configure_content_webview(
         }
     }
 
-    // 14. Rich Page Context Menu (1.5.3 power tools + Split View right in page right-click!)
+    // 14. Clean Chrome-style Context Menu (strips Edge clutter, eliminates duplicates,
+    //     places Link/Search at natural top positions, groups CrBrowser tools in a neat submenu!)
     if let Ok(wv11) = wv.cast::<ICoreWebView2_11>() {
         let app_c = Rc::clone(app);
         let mut token = EventRegistrationToken::default();
@@ -1537,6 +1623,90 @@ fn configure_content_webview(
                 return Ok(());
             };
 
+            // 1. Strip Edge-specific clutter & duplicate items so the menu stays crisp & clean
+            const STRIP_NAMES: &[&str] = &[
+                "share",
+                "webcapture",
+                "webselect",
+                "readaloud",
+                "searchwebfor",
+                "createqrcode",
+                "openlinkinnewtab",
+                "openlinkinnewwindow",
+                "openlinkinprivatewindow",
+                "collections",
+                "addtocollections",
+                "minimenu",
+                "sidebarsearch",
+                "visualsearch",
+                "magnifyimage",
+                "editimage",
+                "smartactions",
+                "sendtodevice",
+                "define",
+                "more",
+                "emoji",
+                "writingassistance",
+            ];
+            unsafe {
+                let mut count = 0u32;
+                let _ = items.Count(&mut count);
+                let mut i = count;
+                while i > 0 {
+                    i -= 1;
+                    if let Ok(it) = items.GetValueAtIndex(i) {
+                        let mut name_raw = PWSTR::null();
+                        let name = if it.Name(&mut name_raw).is_ok() {
+                            take_pwstr(name_raw).to_lowercase()
+                        } else {
+                            String::new()
+                        };
+                        if STRIP_NAMES.iter().any(|bad| name == *bad || name.contains(bad)) {
+                            let _ = items.RemoveValueAtIndex(i);
+                        }
+                    }
+                }
+                // Collapse duplicate/leading/trailing separators
+                let mut prev_sep = true;
+                let mut idx = 0u32;
+                loop {
+                    let mut cnt = 0u32;
+                    let _ = items.Count(&mut cnt);
+                    if idx >= cnt {
+                        break;
+                    }
+                    let is_sep = items
+                        .GetValueAtIndex(idx)
+                        .ok()
+                        .and_then(|it| {
+                            let mut k = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
+                            it.Kind(&mut k).ok().map(|_| k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)
+                        })
+                        .unwrap_or(false);
+                    if is_sep && prev_sep {
+                        let _ = items.RemoveValueAtIndex(idx);
+                        continue;
+                    }
+                    prev_sep = is_sep;
+                    idx += 1;
+                }
+                let mut cnt = 0u32;
+                let _ = items.Count(&mut cnt);
+                if cnt > 0 {
+                    let last_sep = items
+                        .GetValueAtIndex(cnt - 1)
+                        .ok()
+                        .and_then(|it| {
+                            let mut k = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
+                            it.Kind(&mut k).ok().map(|_| k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR)
+                        })
+                        .unwrap_or(false);
+                    if last_sep {
+                        let _ = items.RemoveValueAtIndex(cnt - 1);
+                    }
+                }
+            }
+
             let mut has_link = windows::Win32::Foundation::BOOL(0);
             let mut has_sel = windows::Win32::Foundation::BOOL(0);
             let mut link_raw = PWSTR::null();
@@ -1554,60 +1724,66 @@ fn configure_content_webview(
             let link_uri = take_pwstr(link_raw);
             let sel_text = take_pwstr(sel_raw);
 
-            let add_cmd = |label: &str, cb: Box<dyn FnMut()>| {
+            let make_cmd = |label: &str, cb: Box<dyn FnMut()>| {
                 let lbl_w = to_wide(label);
-                if let Ok(item) = unsafe {
+                let item = unsafe {
                     env9.CreateContextMenuItem(
                         PCWSTR(lbl_w.as_ptr()),
                         None,
                         COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
                     )
-                } {
-                    let mut cb = cb;
-                    let mut t = EventRegistrationToken::default();
-                    let h = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
-                        cb();
-                        Ok(())
-                    }));
-                    unsafe {
-                        let _ = item.add_CustomItemSelected(&h, &mut t);
-                        let mut cnt = 0;
-                        let _ = items.Count(&mut cnt);
-                        let _ = items.InsertValueAtIndex(cnt, &item);
-                    }
                 }
+                .ok()?;
+                let mut cb = cb;
+                let mut t = EventRegistrationToken::default();
+                let h = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                    cb();
+                    Ok(())
+                }));
+                unsafe {
+                    let _ = item.add_CustomItemSelected(&h, &mut t);
+                }
+                Some(item)
             };
 
-            if let Ok(sep) = unsafe {
+            let make_sep = || unsafe {
                 env9.CreateContextMenuItem(
                     w!(""),
                     None,
                     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
                 )
-            } {
-                unsafe {
-                    let mut cnt = 0;
-                    let _ = items.Count(&mut cnt);
-                    let _ = items.InsertValueAtIndex(cnt, &sep);
-                }
-            }
+                .ok()
+            };
 
+            // 2. Insert contextual Link & Selection actions at the TOP (like Chrome)
+            let mut top_idx: u32 = 0;
+            let mut added_top = false;
             if has_link.as_bool() && !link_uri.is_empty() {
                 let app_l1 = Rc::clone(&app_c);
                 let u1 = link_uri.clone();
-                add_cmd("새 탭에서 링크 열기", Box::new(move || {
+                if let Some(it) = make_cmd("새 탭에서 링크 열기", Box::new(move || {
                     create_tab(&app_l1, &u1, "", false, true, false);
-                }));
+                })) {
+                    unsafe { let _ = items.InsertValueAtIndex(top_idx, &it); }
+                    top_idx += 1;
+                    added_top = true;
+                }
                 let app_l2 = Rc::clone(&app_c);
                 let u2 = link_uri.clone();
-                add_cmd("분할 화면에서 링크 열기", Box::new(move || {
+                if let Some(it) = make_cmd("분할 화면에서 링크 열기", Box::new(move || {
                     create_tab(&app_l2, &u2, "", false, true, true);
-                }));
+                })) {
+                    unsafe { let _ = items.InsertValueAtIndex(top_idx, &it); }
+                    top_idx += 1;
+                    added_top = true;
+                }
             }
 
             if has_sel.as_bool() && !sel_text.trim().is_empty() {
                 let app_s = Rc::clone(&app_c);
                 let q = sel_text.trim().to_string();
+                let preview: String = q.chars().take(18).collect();
+                let ellipsis = if q.chars().count() > 18 { "…" } else { "" };
                 let engine_name = app_c
                     .state
                     .borrow()
@@ -1615,34 +1791,89 @@ fn configure_content_webview(
                     .settings
                     .search_engine_display()
                     .to_string();
-                add_cmd(
-                    &format!("'{engine_name}'(으)로 선택 텍스트 검색"),
+                if let Some(it) = make_cmd(
+                    &format!("{engine_name}에서 \"{preview}{ellipsis}\" 검색"),
                     Box::new(move || {
                         let url = app_s.state.borrow().storage.settings.search_url_for(&q);
                         create_tab(&app_s, &url, "", false, true, false);
                     }),
-                );
+                ) {
+                    unsafe { let _ = items.InsertValueAtIndex(top_idx, &it); }
+                    top_idx += 1;
+                    added_top = true;
+                }
             }
 
-            let app_tr = Rc::clone(&app_c);
-            add_cmd("현재 페이지 한글로 번역 (새 탭)", Box::new(move || {
-                translate_tab(&app_tr, tab_id);
-            }));
+            if added_top {
+                if let Some(sep) = make_sep() {
+                    unsafe { let _ = items.InsertValueAtIndex(top_idx, &sep); }
+                }
+            }
 
-            let app_rc = Rc::clone(&app_c);
-            add_cmd("우클릭 · 드래그 방지 해제", Box::new(move || {
-                unlock_right_click(&app_rc, tab_id);
-            }));
+            // 3. Group all CrBrowser power tools neatly inside ONE submenu!
+            if let Ok(sub) = unsafe {
+                env9.CreateContextMenuItem(
+                    w!("CrBrowser 도구"),
+                    None,
+                    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
+                )
+            } {
+                if let Ok(children) = unsafe { sub.Children() } {
+                    let push_sub = |label: &str, cb: Box<dyn FnMut()>| {
+                        if let Some(it) = make_cmd(label, cb) {
+                            unsafe {
+                                let mut c = 0u32;
+                                let _ = children.Count(&mut c);
+                                let _ = children.InsertValueAtIndex(c, &it);
+                            }
+                        }
+                    };
+                    let app_tr = Rc::clone(&app_c);
+                    push_sub("현재 페이지 한글로 번역 (새 탭)", Box::new(move || {
+                        translate_tab(&app_tr, tab_id);
+                    }));
+                    let app_rc = Rc::clone(&app_c);
+                    push_sub("우클릭 · 드래그 방지 해제", Box::new(move || {
+                        unlock_right_click(&app_rc, tab_id);
+                    }));
+                    let app_pip = Rc::clone(&app_c);
+                    push_sub("영상 PiP 모드 (화면 속 화면)", Box::new(move || {
+                        trigger_pip(&app_pip, tab_id);
+                    }));
+                    let app_mob = Rc::clone(&app_c);
+                    push_sub("모바일 뷰 전환 / 해제", Box::new(move || {
+                        toggle_mobile_view(&app_mob, tab_id);
+                    }));
+                    if let Some(sep) = make_sep() {
+                        unsafe {
+                            let mut c = 0u32;
+                            let _ = children.Count(&mut c);
+                            let _ = children.InsertValueAtIndex(c, &sep);
+                        }
+                    }
+                    let app_sc1 = Rc::clone(&app_c);
+                    push_sub("현재 화면 스크린샷 저장", Box::new(move || {
+                        capture_tab_screenshot(&app_sc1, tab_id, false);
+                    }));
+                    let app_sc2 = Rc::clone(&app_c);
+                    push_sub("전체 페이지 스크린샷 저장", Box::new(move || {
+                        capture_tab_screenshot(&app_sc2, tab_id, true);
+                    }));
 
-            let app_pip = Rc::clone(&app_c);
-            add_cmd("영상 PiP 모드 (화면 속 화면)", Box::new(move || {
-                trigger_pip(&app_pip, tab_id);
-            }));
-
-            let app_mob = Rc::clone(&app_c);
-            add_cmd("모바일 뷰 전환 / 해제", Box::new(move || {
-                toggle_mobile_view(&app_mob, tab_id);
-            }));
+                    unsafe {
+                        let mut cnt = 0u32;
+                        let _ = items.Count(&mut cnt);
+                        // Insert right before "Inspect" if present, else at end
+                        let insert_at = if cnt >= 1 { cnt - 1 } else { cnt };
+                        if let Some(sep) = make_sep() {
+                            let _ = items.InsertValueAtIndex(insert_at, &sep);
+                            let _ = items.InsertValueAtIndex(insert_at + 1, &sub);
+                        } else {
+                            let _ = items.InsertValueAtIndex(insert_at, &sub);
+                        }
+                    }
+                }
+            }
 
             Ok(())
         }));
@@ -1651,7 +1882,7 @@ fn configure_content_webview(
         }
     }
 
-    // 15. Internal page WebMessage bridge (only accepted from https://cbrowser.local/*)
+    // 15. Internal page WebMessage bridge + safe inline-translate bridge for content pages
     {
         let app_c = Rc::clone(app);
         let mut token = EventRegistrationToken::default();
@@ -1665,14 +1896,32 @@ fn configure_content_webview(
                     String::new()
                 }
             };
-            if !src.starts_with(pages::INTERNAL_HOST) {
-                return Ok(());
-            }
             let mut msg_raw = PWSTR::null();
-            unsafe {
+            let json_str = unsafe {
                 if args.WebMessageAsJson(&mut msg_raw).is_ok() {
-                    let json_str = take_pwstr(msg_raw);
-                    handle_internal_page_message(&app_c, tab_id, &json_str);
+                    take_pwstr(msg_raw)
+                } else {
+                    return Ok(());
+                }
+            };
+            if src.starts_with(pages::INTERNAL_HOST) {
+                handle_internal_page_message(&app_c, tab_id, &json_str);
+            } else if app_c.state.borrow().storage.settings.ext_inline_translate {
+                if let Ok(v) = serde_json::from_str::<Value>(&json_str) {
+                    if v["__cr_ext"].as_str() == Some("inline_translate") {
+                        if let (Some(req_id), Some(text)) = (v["req_id"].as_u64(), v["text"].as_str()) {
+                            let t = text.trim();
+                            if !t.is_empty() && t.chars().count() <= 600 {
+                                extensions::spawn_inline_translate(
+                                    app_c.hwnd.get(),
+                                    crate::window::WM_APP_TRANSLATE_RESULT,
+                                    tab_id,
+                                    req_id,
+                                    t.to_string(),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Ok(())
@@ -2052,6 +2301,9 @@ fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2) {
             "history": st.storage.history,
             "speed_dial": st.storage.speed_dial,
             "downloads": st.storage.downloads,
+            "userscripts": st.storage.userscripts,
+            "workspace_files": st.storage.list_workspace_files(),
+            "workspace_dir": st.storage.workspace_dir().to_string_lossy().to_string(),
             "incognito": st.storage.incognito,
             "version": crate::updater::APP_VERSION,
         })
@@ -3377,8 +3629,20 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         "open_bookmarks" => open_or_focus_internal(app, "crbrowser://bookmarks"),
         "open_history" => open_or_focus_internal(app, "crbrowser://history"),
         "open_downloads" => open_or_focus_internal(app, "crbrowser://downloads"),
+        "open_extensions" => open_or_focus_internal(app, "crbrowser://extensions"),
+        "open_code" => open_or_focus_internal(app, "crbrowser://code"),
         "open_settings" => open_or_focus_internal(app, "crbrowser://settings"),
         "open_changelog" => open_or_focus_internal(app, "crbrowser://changelog"),
+        "screenshot_visible" => {
+            if let Some(id) = target_tab {
+                capture_tab_screenshot(app, id, false);
+            }
+        }
+        "screenshot_full" => {
+            if let Some(id) = target_tab {
+                capture_tab_screenshot(app, id, true);
+            }
+        }
         "check_update" => {
             app.state
                 .borrow_mut()
@@ -3813,6 +4077,21 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 if let Some(m) = v["auto_sleep_minutes"].as_u64() {
                     s.auto_sleep_minutes = m as u32;
                 }
+                if let Some(b) = v["ext_youtube_enhancer"].as_bool() {
+                    s.ext_youtube_enhancer = b;
+                }
+                if let Some(b) = v["ext_youtube_hide_shorts"].as_bool() {
+                    s.ext_youtube_hide_shorts = b;
+                }
+                if let Some(b) = v["ext_cookie_blocker"].as_bool() {
+                    s.ext_cookie_blocker = b;
+                }
+                if let Some(b) = v["ext_clear_urls"].as_bool() {
+                    s.ext_clear_urls = b;
+                }
+                if let Some(b) = v["ext_inline_translate"].as_bool() {
+                    s.ext_inline_translate = b;
+                }
                 let bm_changed = prev_bm != s.show_bookmark_bar;
                 let th_changed = prev_theme != s.theme
                     || prev_accent != s.accent_color
@@ -3870,7 +4149,224 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 0,
             );
         }
+        "save_userscript" => {
+            let id = v["id"].as_str().unwrap_or("").trim().to_string();
+            let name = v["name"].as_str().unwrap_or("새 스크립트").trim().to_string();
+            let pattern = v["pattern"].as_str().unwrap_or("*").trim().to_string();
+            let kind = match v["kind"].as_str().unwrap_or("js") {
+                "css" => "css".to_string(),
+                _ => "js".to_string(),
+            };
+            let code = v["code"].as_str().unwrap_or("").to_string();
+            if !code.trim().is_empty() {
+                let mut st = app.state.borrow_mut();
+                if let Some(existing) = st.storage.userscripts.iter_mut().find(|u| !id.is_empty() && u.id == id) {
+                    existing.name = name;
+                    existing.pattern = if pattern.is_empty() { "*".into() } else { pattern };
+                    existing.kind = kind;
+                    existing.code = code;
+                } else {
+                    st.storage.userscripts.push(extensions::UserScript {
+                        id: new_id(),
+                        name: if name.is_empty() { "사용자 스크립트".into() } else { name },
+                        pattern: if pattern.is_empty() { "*".into() } else { pattern },
+                        kind,
+                        code,
+                        enabled: true,
+                    });
+                }
+                st.storage.save_userscripts();
+                st.set_toast("사용자 스크립트가 저장되었습니다", "success");
+            }
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+        }
+        "toggle_userscript" => {
+            if let Some(id) = v["id"].as_str() {
+                let mut st = app.state.borrow_mut();
+                if let Some(u) = st.storage.userscripts.iter_mut().find(|x| x.id == id) {
+                    u.enabled = !u.enabled;
+                    st.storage.save_userscripts();
+                }
+            }
+            broadcast_internal_pages(app);
+        }
+        "delete_userscript" => {
+            if let Some(id) = v["id"].as_str() {
+                let mut st = app.state.borrow_mut();
+                st.storage.userscripts.retain(|x| x.id != id);
+                st.storage.save_userscripts();
+                st.set_toast("사용자 스크립트가 삭제되었습니다", "info");
+            }
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+        }
+        "workspace_save" => {
+            if let (Some(name), Some(content)) = (v["name"].as_str(), v["content"].as_str()) {
+                let ok = app.state.borrow().storage.save_workspace_file(name, content);
+                let silent = v["silent"].as_bool().unwrap_or(false);
+                if ok && !silent {
+                    app.state
+                        .borrow_mut()
+                        .set_toast(format!("'{name}' 저장됨"), "success");
+                    push_ui_state(app);
+                }
+                if !silent {
+                    broadcast_internal_pages(app);
+                }
+            }
+        }
+        "workspace_delete" => {
+            if let Some(name) = v["name"].as_str() {
+                let ok = app.state.borrow().storage.delete_workspace_file(name);
+                if ok {
+                    app.state
+                        .borrow_mut()
+                        .set_toast(format!("'{name}' 삭제됨"), "info");
+                    push_ui_state(app);
+                    broadcast_internal_pages(app);
+                }
+            }
+        }
+        "workspace_open_folder" => {
+            let dir = app
+                .state
+                .borrow()
+                .storage
+                .workspace_dir()
+                .to_string_lossy()
+                .to_string();
+            app.open_path_in_shell(&dir, false);
+        }
+        "screenshot_visible" => {
+            if let Some(id) = app.state.borrow().focused_tab_id() {
+                capture_tab_screenshot(app, id, false);
+            }
+        }
+        "screenshot_full" => {
+            if let Some(id) = app.state.borrow().focused_tab_id() {
+                capture_tab_screenshot(app, id, true);
+            }
+        }
         _ => {}
+    }
+}
+
+fn capture_tab_screenshot(app: &Rc<BrowserApp>, tab_id: u64, full_page: bool) {
+    let wv_opt = app
+        .state
+        .borrow()
+        .tab_by_id(tab_id)
+        .and_then(|t| t.webview.clone());
+    let Some(wv) = wv_opt else {
+        return;
+    };
+    app.state.borrow_mut().set_toast(
+        if full_page {
+            "전체 페이지 스크린샷 캡처 중..."
+        } else {
+            "현재 화면 스크린샷 캡처 중..."
+        },
+        "info",
+    );
+    push_ui_state(app);
+
+    let app_c = Rc::clone(app);
+    let params = if full_page {
+        w!(r#"{"format":"png","captureBeyondViewport":true}"#)
+    } else {
+        w!(r#"{"format":"png"}"#)
+    };
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json_res| {
+        if hr.is_err() {
+            app_c
+                .state
+                .borrow_mut()
+                .set_toast("스크린샷 캡처에 실패했습니다", "warn");
+            push_ui_state(&app_c);
+            return Ok(());
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&json_res) else {
+            return Ok(());
+        };
+        let Some(b64) = v["data"].as_str() else {
+            return Ok(());
+        };
+        let bytes = extensions::decode_base64(b64);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let dl_dir = std::env::var("USERPROFILE")
+            .map(|p| std::path::PathBuf::from(p).join("Downloads"))
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let _ = std::fs::create_dir_all(&dl_dir);
+        let ts = now_millis();
+        let kind_tag = if full_page { "full" } else { "screen" };
+        let filename = format!("CrBrowser_{kind_tag}_{ts}.png");
+        let save_path = dl_dir.join(&filename);
+        let save_str = save_path.to_string_lossy().to_string();
+        if std::fs::write(&save_path, &bytes).is_ok() {
+            let len = bytes.len() as u64;
+            {
+                let mut st = app_c.state.borrow_mut();
+                st.storage.downloads.insert(
+                    0,
+                    DownloadRecord {
+                        id: new_id(),
+                        filename: filename.clone(),
+                        url: "screenshot://capture".to_string(),
+                        save_path: save_str.clone(),
+                        total_bytes: len,
+                        received_bytes: len,
+                        state: "completed".to_string(),
+                        started_at: ts,
+                    },
+                );
+                st.storage.save_downloads();
+                st.set_toast(format!("스크린샷 저장 완료: {filename}"), "success");
+            }
+            push_ui_state(&app_c);
+            broadcast_internal_pages(&app_c);
+        } else {
+            app_c
+                .state
+                .borrow_mut()
+                .set_toast("스크린샷 파일 저장 실패", "warn");
+            push_ui_state(&app_c);
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = wv.CallDevToolsProtocolMethod(w!("Page.captureScreenshot"), params, &handler);
+    }
+}
+
+pub fn handle_translate_outcome(app: &Rc<BrowserApp>, outcome: extensions::TranslateOutcome) {
+    let wv_opt = app
+        .state
+        .borrow()
+        .tab_by_id(outcome.tab_id)
+        .and_then(|t| t.webview.clone());
+    let Some(wv) = wv_opt else {
+        return;
+    };
+    let (tr_json, err_json) = match outcome.translated {
+        Ok(text) => (
+            serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into()),
+            "null".to_string(),
+        ),
+        Err(e) => (
+            "null".to_string(),
+            serde_json::to_string(&e).unwrap_or_else(|_| "\"오류\"".into()),
+        ),
+    };
+    let js = format!(
+        "window.__crTranslateResult && window.__crTranslateResult({}, {}, {});",
+        outcome.req_id, tr_json, err_json
+    );
+    let w = to_wide(&js);
+    unsafe {
+        let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
     }
 }
 

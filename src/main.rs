@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod adblock;
+mod extensions;
 mod pages;
 mod state;
 mod storage;

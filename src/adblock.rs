@@ -477,12 +477,15 @@ pub const BLOCKED_URL_FRAGMENTS: &[&str] = &[
     "/ad-banner",
     "/popunder",
     "/ads.js",
+    "/pagead.js",
     "/advertising.js",
     "/adframe.js",
     "/adsbygoogle.js",
     "/show_ads.js",
     "/prebid.js",
     "/fbevents.js",
+    "/adscript",
+    "/ads-banner",
     "googlesyndication.com/pagead",
     "youtube.com/api/stats/ads",
     "youtube.com/pagead/",
@@ -582,11 +585,10 @@ pub fn should_block(request_url: &str, page_host: Option<&str>, whitelist: &[Str
     false
 }
 
-/// Cosmetic ad-hiding script injected when Adblock is enabled for a site.
+/// Cosmetic ad-hiding script injected at document_start & DOMContentLoaded when Adblock is enabled.
 pub const COSMETIC_ADBLOCK_SCRIPT: &str = r#"
 (function() {
-  if (window.__cbrowserAdblockApplied) return;
-  window.__cbrowserAdblockApplied = true;
+  if (document.getElementById('__cbrowser_adblock_css')) return;
   const css = `
     ins.adsbygoogle,
     iframe[src*="doubleclick.net"],
@@ -602,6 +604,10 @@ pub const COSMETIC_ADBLOCK_SCRIPT: &str = r#"
     div[id^="div-gpt-ad"],
     div[data-google-query-id],
     .adsbygoogle,
+    .adsbox,
+    .ad-banner,
+    .ad_banner,
+    .banner_ad,
     .adfit_ad_container,
     .kakao_ad_area,
     #player-ads,
@@ -618,9 +624,14 @@ pub const COSMETIC_ADBLOCK_SCRIPT: &str = r#"
       min-height: 0 !important;
     }
   `;
-  const style = document.createElement('style');
-  style.id = '__cbrowser_adblock_css';
-  style.textContent = css;
-  (document.head || document.documentElement).appendChild(style);
+  const inject = () => {
+    if (document.getElementById('__cbrowser_adblock_css')) return;
+    const style = document.createElement('style');
+    style.id = '__cbrowser_adblock_css';
+    style.textContent = css;
+    (document.head || document.documentElement).appendChild(style);
+  };
+  if (document.documentElement) inject();
+  else document.addEventListener('DOMContentLoaded', inject, { once: true });
 })();
 "#;

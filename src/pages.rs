@@ -54,6 +54,8 @@ pub fn internal_route_title(url: &str) -> Option<&'static str> {
         "bookmarks" => "북마크",
         "history" => "방문 기록",
         "downloads" => "다운로드",
+        "extensions" => "확장 기능",
+        "code" => "코드 에디터",
         "settings" => "설정",
         "changelog" => "업데이트 로그",
         _ => "CrBrowser",

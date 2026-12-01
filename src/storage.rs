@@ -1,3 +1,4 @@
+use crate::extensions::UserScript;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,11 @@ pub struct Settings {
     pub auto_sleep_minutes: u32,
     pub ads_blocked_total: u64,
     pub window_bounds: Option<WindowBounds>,
+    pub ext_youtube_enhancer: bool,
+    pub ext_youtube_hide_shorts: bool,
+    pub ext_cookie_blocker: bool,
+    pub ext_clear_urls: bool,
+    pub ext_inline_translate: bool,
 }
 
 impl Default for Settings {
@@ -66,6 +72,11 @@ impl Default for Settings {
             auto_sleep_minutes: 15,
             ads_blocked_total: 0,
             window_bounds: None,
+            ext_youtube_enhancer: true,
+            ext_youtube_hide_shorts: false,
+            ext_cookie_blocker: true,
+            ext_clear_urls: true,
+            ext_inline_translate: true,
         }
     }
 }
@@ -147,6 +158,12 @@ pub struct DownloadRecord {
     pub started_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFile {
+    pub name: String,
+    pub content: String,
+}
+
 pub struct Storage {
     pub webview_data_dir: PathBuf,
     pub v2_dir: PathBuf,
@@ -156,6 +173,7 @@ pub struct Storage {
     pub history: Vec<HistoryEntry>,
     pub speed_dial: Vec<SpeedDialItem>,
     pub downloads: Vec<DownloadRecord>,
+    pub userscripts: Vec<UserScript>,
 }
 
 impl Storage {
@@ -230,6 +248,9 @@ impl Storage {
             read_json(&v2_dir.join("downloads.json")).unwrap_or_default()
         };
 
+        let userscripts: Vec<UserScript> =
+            read_json(&v2_dir.join("userscripts.json")).unwrap_or_default();
+
         let storage = Self {
             webview_data_dir,
             v2_dir,
@@ -239,6 +260,7 @@ impl Storage {
             history,
             speed_dial,
             downloads,
+            userscripts,
         };
         if !incognito {
             storage.save_settings();
@@ -246,6 +268,89 @@ impl Storage {
             storage.save_speed_dial();
         }
         storage
+    }
+
+    pub fn save_userscripts(&self) {
+        write_json(&self.v2_dir.join("userscripts.json"), &self.userscripts);
+    }
+
+    pub fn workspace_dir(&self) -> PathBuf {
+        let dir = self.v2_dir.join("workspace");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn safe_workspace_path(&self, filename: &str) -> Option<PathBuf> {
+        let clean = filename.trim().replace('\\', "/");
+        if clean.is_empty()
+            || clean.contains("..")
+            || clean.starts_with('/')
+            || clean.contains(':')
+            || clean.contains('/')
+        {
+            return None;
+        }
+        Some(self.workspace_dir().join(clean))
+    }
+
+    pub fn list_workspace_files(&self) -> Vec<WorkspaceFile> {
+        let dir = self.workspace_dir();
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for ent in entries.flatten() {
+                let path = ent.path();
+                if path.is_file() {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        let content = fs::read_to_string(&path).unwrap_or_default();
+                        out.push(WorkspaceFile {
+                            name: name.to_string(),
+                            content,
+                        });
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            let defaults = vec![
+                (
+                    "index.html",
+                    "<!DOCTYPE html>\n<html lang=\"ko\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>CrBrowser Code</title>\n  <link rel=\"stylesheet\" href=\"style.css\">\n</head>\n<body>\n  <main class=\"card\">\n    <h1>Hello, CrBrowser Code!</h1>\n    <p>왼쪽에서 HTML/CSS/JS를 수정하면 오른쪽 미리보기가 실시간으로 반영됩니다.</p>\n    <button id=\"btn\">클릭 카운트: 0</button>\n  </main>\n  <script src=\"app.js\"></script>\n</body>\n</html>\n",
+                ),
+                (
+                    "style.css",
+                    "body {\n  margin: 0;\n  min-height: 100vh;\n  display: grid;\n  place-items: center;\n  background: #0f172a;\n  color: #f8fafc;\n  font-family: 'Segoe UI', 'Malgun Gothic', sans-serif;\n}\n.card {\n  padding: 28px 32px;\n  border-radius: 16px;\n  background: #1e293b;\n  border: 1px solid rgba(255,255,255,0.1);\n  text-align: center;\n}\nbutton {\n  margin-top: 12px;\n  padding: 10px 18px;\n  border: 0;\n  border-radius: 10px;\n  background: #4f8cff;\n  color: #fff;\n  font-weight: 600;\n  cursor: pointer;\n}\n",
+                ),
+                (
+                    "app.js",
+                    "let count = 0;\nconst btn = document.getElementById('btn');\nif (btn) {\n  btn.addEventListener('click', () => {\n    count += 1;\n    btn.textContent = `클릭 카운트: ${count}`;\n    console.log('Button clicked:', count);\n  });\n}\n",
+                ),
+            ];
+            for (name, content) in defaults {
+                let _ = fs::write(dir.join(name), content);
+                out.push(WorkspaceFile {
+                    name: name.to_string(),
+                    content: content.to_string(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn save_workspace_file(&self, filename: &str, content: &str) -> bool {
+        if let Some(p) = self.safe_workspace_path(filename) {
+            fs::write(p, content).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub fn delete_workspace_file(&self, filename: &str) -> bool {
+        if let Some(p) = self.safe_workspace_path(filename) {
+            fs::remove_file(p).is_ok()
+        } else {
+            false
+        }
     }
 
     pub fn save_settings(&self) {

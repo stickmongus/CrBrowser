@@ -43,6 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const TIMER_SLEEP_CHECK: usize = 1001;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
 pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 2;
+pub const WM_APP_TRANSLATE_RESULT: u32 = WM_APP + 3;
 const SPLIT_DIVIDER_LOGICAL: i32 = 6;
 const RESIZE_BORDER_LOGICAL: i32 = 5;
 
@@ -1121,6 +1122,15 @@ unsafe extern "system" fn main_wnd_proc(
             if !ptr.is_null() {
                 let outcome = unsafe { Box::from_raw(ptr) };
                 webview::handle_update_outcome(&app, *outcome);
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_TRANSLATE_RESULT => {
+            let ptr = lparam.0 as *mut crate::extensions::TranslateOutcome;
+            if !ptr.is_null() {
+                let outcome = unsafe { Box::from_raw(ptr) };
+                webview::handle_translate_outcome(&app, *outcome);
             }
             LRESULT(0)
         }

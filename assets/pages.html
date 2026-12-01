@@ -212,6 +212,150 @@
     border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0;
     display: inline-flex; align-items: center; justify-content: center;
   }
+
+  /* Extensions & VS Code Workspace */
+  .badge {
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; background: rgba(79,140,255,0.16); color: #8ec0ff;
+  }
+  [data-theme="light"] .badge { color: var(--accent); }
+  .badge-css { background: rgba(168,85,247,0.18); color: #d8b4fe; }
+  .code-area {
+    width: 100%; min-height: 150px; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--border); background: #0f1117; color: #e2e8f0;
+    font-family: Consolas, 'Cascadia Code', monospace; font-size: 12.5px; line-height: 1.55;
+    resize: vertical; outline: none;
+  }
+  .code-area:focus { border-color: var(--accent); }
+
+  /* VS Code-style IDE Workspace (crbrowser://code) */
+  .ide-shell {
+    height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+    background: #1e1e1e; color: #d4d4d4;
+  }
+  [data-theme="light"] .ide-shell { background: #f3f4f6; color: #1f2937; }
+  .ide-top {
+    height: 40px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between;
+    background: #181818; border-bottom: 1px solid rgba(255,255,255,0.08); gap: 10px; flex-shrink: 0;
+  }
+  [data-theme="light"] .ide-top { background: #e5e7eb; border-bottom-color: rgba(15,23,42,0.1); }
+  .ide-brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13px; }
+  .ide-top-actions { display: flex; align-items: center; gap: 6px; }
+  .ide-btn {
+    height: 26px; padding: 0 10px; border: 1px solid rgba(255,255,255,0.1); border-radius: 6px;
+    background: rgba(255,255,255,0.06); color: inherit; font-size: 12px; font-weight: 500;
+    cursor: pointer; font-family: inherit; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .ide-btn:hover { background: rgba(255,255,255,0.12); }
+  .ide-btn-primary { background: var(--accent); color: #fff; border-color: transparent; }
+  .ide-btn-primary:hover { filter: brightness(1.1); }
+  .ide-main { flex: 1; display: flex; min-height: 0; }
+  .ide-side {
+    width: 215px; flex-shrink: 0; background: #181818; border-right: 1px solid rgba(255,255,255,0.08);
+    display: flex; flex-direction: column;
+  }
+  [data-theme="light"] .ide-side { background: #eceef2; border-right-color: rgba(15,23,42,0.1); }
+  .ide-side-head {
+    padding: 8px 10px; font-size: 11px; font-weight: 700; letter-spacing: .5px;
+    color: var(--muted); display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+  }
+  .ide-files { flex: 1; overflow-y: auto; padding: 4px; }
+  .ide-file {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 12.5px;
+  }
+  .ide-file:hover { background: rgba(255,255,255,0.06); }
+  .ide-file.active { background: rgba(79,140,255,0.18); color: #fff; }
+  [data-theme="light"] .ide-file.active { color: #0f172a; }
+  .ide-file-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+  .ide-ext-tag {
+    font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 4px;
+    background: rgba(255,255,255,0.08); color: #93c5fd; flex-shrink: 0;
+  }
+  .ide-file-del {
+    border: 0; background: transparent; color: var(--muted); cursor: pointer; opacity: 0;
+    padding: 2px; display: inline-flex; align-items: center;
+  }
+  .ide-file:hover .ide-file-del { opacity: 1; }
+  .ide-file-del:hover { color: var(--danger); }
+
+  .ide-center { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .ide-tabs {
+    height: 34px; display: flex; align-items: stretch; background: #181818;
+    border-bottom: 1px solid rgba(255,255,255,0.08); overflow-x: auto; flex-shrink: 0;
+  }
+  [data-theme="light"] .ide-tabs { background: #e5e7eb; }
+  .ide-tab {
+    padding: 0 12px; border: 0; border-right: 1px solid rgba(255,255,255,0.06);
+    background: transparent; color: var(--muted); font-size: 12px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; font-family: inherit;
+  }
+  .ide-tab.active { background: #1e1e1e; color: #fff; border-top: 2px solid var(--accent); }
+  [data-theme="light"] .ide-tab.active { background: #ffffff; color: #111827; }
+  .ide-dirty { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+
+  .ide-editor-wrap {
+    flex: 1; position: relative; display: flex; min-height: 0; overflow: hidden;
+    background: #1e1e1e; font-family: Consolas, 'Cascadia Code', monospace; font-size: 13.5px; line-height: 1.6;
+  }
+  [data-theme="light"] .ide-editor-wrap { background: #ffffff; }
+  .ide-gutter {
+    width: 46px; padding: 12px 8px 12px 0; text-align: right; color: #6e7681;
+    background: #1e1e1e; border-right: 1px solid rgba(255,255,255,0.06);
+    user-select: none; overflow: hidden; flex-shrink: 0; white-space: pre;
+  }
+  [data-theme="light"] .ide-gutter { background: #f8fafc; border-right-color: rgba(15,23,42,0.08); }
+  .ide-code-host { position: relative; flex: 1; overflow: hidden; }
+  .ide-hl, .ide-ta {
+    position: absolute; inset: 0; margin: 0; padding: 12px 14px;
+    font: inherit; line-height: 1.6; tab-size: 2; white-space: pre;
+    overflow: auto; border: 0; outline: 0;
+  }
+  .ide-hl { pointer-events: none; color: #d4d4d4; }
+  [data-theme="light"] .ide-hl { color: #1f2937; }
+  .ide-ta {
+    background: transparent; color: transparent; caret-color: #60a5fa;
+    resize: none; -webkit-text-fill-color: transparent;
+  }
+  [data-theme="light"] .ide-ta { caret-color: #2563eb; }
+  .tok-kw { color: #c586c0; }
+  .tok-str { color: #ce9178; }
+  .tok-cmt { color: #6a9955; font-style: italic; }
+  .tok-num { color: #b5cea8; }
+  .tok-tag { color: #569cd6; }
+  .tok-attr { color: #9cdcfe; }
+  [data-theme="light"] .tok-kw { color: #9333ea; }
+  [data-theme="light"] .tok-str { color: #b45309; }
+  [data-theme="light"] .tok-cmt { color: #15803d; }
+  [data-theme="light"] .tok-tag { color: #1d4ed8; }
+  [data-theme="light"] .tok-attr { color: #0369a1; }
+
+  .ide-right {
+    width: 42%; min-width: 280px; border-left: 1px solid rgba(255,255,255,0.08);
+    display: flex; flex-direction: column; background: #181818;
+  }
+  .ide-right.hidden { display: none; }
+  .ide-preview-frame { flex: 1; width: 100%; border: 0; background: #ffffff; }
+  .ide-console {
+    height: 135px; border-top: 1px solid rgba(255,255,255,0.08);
+    background: #141414; display: flex; flex-direction: column;
+  }
+  .ide-console-head {
+    padding: 4px 10px; font-size: 11px; color: var(--muted);
+    display: flex; justify-content: space-between; align-items: center;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+  }
+  .ide-console-body {
+    flex: 1; overflow-y: auto; padding: 6px 10px;
+    font-family: Consolas, monospace; font-size: 12px; color: #cbd5e1;
+  }
+  .ide-log-err { color: #f87171; }
+  .ide-log-warn { color: #fbbf24; }
+  .ide-status {
+    height: 24px; padding: 0 12px; background: var(--accent); color: #fff;
+    font-size: 11.5px; display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;
+  }
 </style>
 </head>
 <body>
@@ -277,7 +421,15 @@ const ICONS = {
   palette: '<circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10.5" r="1"/><circle cx="12" cy="8" r="1"/><circle cx="15.5" cy="10.5" r="1"/><path d="M15.5 15a2 2 0 0 1-2 2h-1"/>',
   search: '<circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
   plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
-  x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>'
+  x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+  puzzle: '<path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02z"/>',
+  terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+  camera: '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>',
+  play: '<polygon points="5 3 19 12 5 21 5 3"/>',
+  folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+  save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
+  trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>',
+  code: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>'
 };
 function ic(name, cls = '') {
   return `<svg class="ic ${cls}" viewBox="0 0 24 24">${ICONS[name] || ''}</svg>`;
@@ -289,6 +441,8 @@ function navBar(active) {
     ['bookmarks', 'star', '북마크'],
     ['history', 'clock', '방문 기록'],
     ['downloads', 'download', '다운로드'],
+    ['extensions', 'puzzle', '확장 기능'],
+    ['code', 'terminal', '코드 에디터'],
     ['settings', 'settings', '설정'],
     ['changelog', 'list', '업데이트 로그'],
   ];
@@ -335,6 +489,8 @@ function renderNewTab() {
         <button onclick="post('navigate',{input:'crbrowser://bookmarks'})">${ic('star', 'ic-sm')}<span>북마크 (${data.bookmarks.length})</span></button>
         <button onclick="post('navigate',{input:'crbrowser://history'})">${ic('clock', 'ic-sm')}<span>방문 기록</span></button>
         <button onclick="post('navigate',{input:'crbrowser://downloads'})">${ic('download', 'ic-sm')}<span>다운로드</span></button>
+        <button onclick="post('navigate',{input:'crbrowser://extensions'})">${ic('puzzle', 'ic-sm')}<span>확장 기능</span></button>
+        <button onclick="post('navigate',{input:'crbrowser://code'})">${ic('terminal', 'ic-sm')}<span>코드 에디터</span></button>
         <button onclick="post('navigate',{input:'crbrowser://settings'})">${ic('settings', 'ic-sm')}<span>설정</span></button>
       </div>
     </div>
@@ -742,6 +898,516 @@ function renderSettings() {
   }
 }
 
+function renderExtensions() {
+  document.title = '확장 기능';
+  const s = data.settings;
+  const scripts = data.userscripts || [];
+  document.getElementById('app').innerHTML = `
+    <div class="page">
+      ${navBar('extensions')}
+      <div class="page-header">
+        <h1 class="page-title">${ic('puzzle', 'ic-lg')}<span>CrBrowser 내장 확장 기능</span></h1>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-ghost" onclick="post('navigate',{input:'crbrowser://code'})">${ic('terminal', 'ic-sm')}<span>코드 에디터</span></button>
+          <button class="btn btn-primary" id="us-add">${ic('plus', 'ic-sm')}<span>새 스크립트 / CSS</span></button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>${ic('shield', 'ic-md')}<span>기본 내장 확장 기능</span></h2>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">광고 · 트래커 차단기 (CDP 네이티브)</div>
+            <div class="row-sub">글로벌·국내 350+ 광고/트래커 네트워크 차단 및 조기 코스메틱 숨김 (누적 ${(s.ads_blocked_total||0).toLocaleString()}개)</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="ext-ad" ${s.adblock_enabled?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">YouTube 강화 (광고 자동 스킵 · 배속 단축키)</div>
+            <div class="row-sub">유튜브 광고 자동 건너뛰기/음소거 고속 스킵 + <code>[</code> / <code>]</code> / <code>\\</code> 키로 재생 속도 조절</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="ext-yt" ${s.ext_youtube_enhancer?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">YouTube Shorts 숨기기</div>
+            <div class="row-sub">YouTube 홈 피드 및 사이드바의 Shorts 영역을 깔끔하게 숨깁니다</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="ext-yts" ${s.ext_youtube_hide_shorts?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">쿠키 동의 배너 자동 차단</div>
+            <div class="row-sub">해외 사이트의 GDPR / Accept Cookies 팝업을 자동으로 숨기고 스크롤 잠금을 해제합니다</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="ext-ck" ${s.ext_cookie_blocker?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">URL 추적 파라미터 자동 제거 (ClearURLs)</div>
+            <div class="row-sub">링크 이동 시 <code>utm_*</code>, <code>fbclid</code>, <code>gclid</code>, <code>si</code> 등 추적 꼬리표를 자동 제거합니다</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="ext-cu" ${s.ext_clear_urls?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">선택 텍스트 인라인 번역 팝업</div>
+            <div class="row-sub">웹페이지에서 영어/일본어 등 텍스트를 드래그하면 새 탭 없이 바로 위에 번역 말풍선이 뜹니다</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="ext-tr" ${s.ext_inline_translate?'checked':''}><span class="slider"></span></label>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>${ic('code', 'ic-md')}<span>사용자 스크립트 · CSS (Tampermonkey · Stylus 내장) (${scripts.length})</span></h2>
+        <div id="us-list"></div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('ext-ad').onchange = (e) => post('update_settings', { adblock_enabled: e.target.checked });
+  document.getElementById('ext-yt').onchange = (e) => post('update_settings', { ext_youtube_enhancer: e.target.checked });
+  document.getElementById('ext-yts').onchange = (e) => post('update_settings', { ext_youtube_hide_shorts: e.target.checked });
+  document.getElementById('ext-ck').onchange = (e) => post('update_settings', { ext_cookie_blocker: e.target.checked });
+  document.getElementById('ext-cu').onchange = (e) => post('update_settings', { ext_clear_urls: e.target.checked });
+  document.getElementById('ext-tr').onchange = (e) => post('update_settings', { ext_inline_translate: e.target.checked });
+
+  const openUsModal = (existing = null) => {
+    openModal(`
+      <h3 style="margin:0">${existing ? '스크립트 / CSS 수정' : '새 사용자 스크립트 / CSS'}</h3>
+      <input class="input" id="us-name" placeholder="이름 (예: 네이버 폰트 키우기)" value="${esc(existing?.name || '')}">
+      <div style="display:flex;gap:8px;">
+        <input class="input" id="us-pat" style="flex:1" placeholder="적용 도메인 (예: *, *.naver.com, youtube.com)" value="${esc(existing?.pattern || '*')}">
+        <select class="input" id="us-kind">
+          <option value="js" ${(existing?.kind||'js')==='js'?'selected':''}>JavaScript</option>
+          <option value="css" ${existing?.kind==='css'?'selected':''}>CSS</option>
+        </select>
+      </div>
+      <textarea class="code-area" id="us-code" placeholder="여기에 JS 또는 CSS 코드를 입력하세요...">${esc(existing?.code || '')}</textarea>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn btn-ghost" onclick="closeModal()">취소</button>
+        <button class="btn btn-primary" id="us-save">저장</button>
+      </div>
+    `);
+    document.getElementById('us-save').onclick = () => {
+      const code = document.getElementById('us-code').value;
+      if (!code.trim()) return;
+      post('save_userscript', {
+        id: existing?.id || '',
+        name: document.getElementById('us-name').value.trim() || '사용자 스크립트',
+        pattern: document.getElementById('us-pat').value.trim() || '*',
+        kind: document.getElementById('us-kind').value,
+        code
+      });
+      closeModal();
+    };
+  };
+
+  document.getElementById('us-add').onclick = () => openUsModal(null);
+
+  const listEl = document.getElementById('us-list');
+  if (!scripts.length) {
+    listEl.innerHTML = '<div style="text-align:center;color:var(--muted);padding:20px;font-size:13px;">등록된 사용자 스크립트가 없습니다. 우측 상단 <b>새 스크립트 / CSS</b>로 원하는 사이트를 커스터마이징해 보세요.</div>';
+  } else {
+    for (const u of scripts) {
+      const r = document.createElement('div');
+      r.className = 'row';
+      r.innerHTML = `
+        <div class="row-info">
+          <div class="row-title" style="display:flex;align-items:center;gap:8px;">
+            <span class="badge ${u.kind==='css'?'badge-css':''}">${u.kind.toUpperCase()}</span>
+            <span>${esc(u.name)}</span>
+          </div>
+          <div class="row-sub">적용 대상: <code>${esc(u.pattern)}</code> · ${u.code.split('\n').length}줄</div>
+        </div>
+        <div class="row-actions" style="align-items:center;">
+          <label class="switch"><input type="checkbox" class="us-tog" ${u.enabled?'checked':''}><span class="slider"></span></label>
+          <button class="btn btn-ghost us-edit">편집</button>
+          <button class="btn btn-danger us-del">삭제</button>
+        </div>
+      `;
+      r.querySelector('.us-tog').onchange = () => post('toggle_userscript', { id: u.id });
+      r.querySelector('.us-edit').onclick = () => openUsModal(u);
+      r.querySelector('.us-del').onclick = () => post('delete_userscript', { id: u.id });
+      listEl.appendChild(r);
+    }
+  }
+}
+
+/* VS Code-style Built-in Code Workspace (crbrowser://code) */
+let ideState = {
+  files: new Map(),
+  dirty: new Set(),
+  openTabs: [],
+  activeFile: null,
+  showPreview: true,
+  logs: [],
+  mounted: false
+};
+
+function highlightCode(src, filename) {
+  const ext = (filename.split('.').pop() || '').toLowerCase();
+  let s = esc(src);
+  if (ext === 'html' || ext === 'htm' || ext === 'xml' || ext === 'svg') {
+    const ph = [];
+    const hold = (h) => { ph.push(h); return `\u0000${ph.length - 1}\u0000`; };
+    s = s.replace(/(&lt;!--[\s\S]*?--&gt;)/g, m => hold(`<span class="tok-cmt">${m}</span>`));
+    s = s.replace(/&lt;(\/?)([a-zA-Z0-9-]+)([\s\S]*?)&gt;/g, (_, slash, tag, attrs) => {
+      const styledAttrs = attrs.replace(
+        /(\s+)([a-zA-Z0-9:-]+)(=)(&quot;[^&]*?&quot;|&#39;[^&]*?&#39;)/g,
+        (_, sp, k, eq, v) => `${sp}<span class="tok-attr">${k}</span>${eq}<span class="tok-str">${v}</span>`
+      );
+      return hold(`&lt;${slash}<span class="tok-tag">${tag}</span>${styledAttrs}&gt;`);
+    });
+    s = s.replace(/\u0000(\d+)\u0000/g, (_, idx) => ph[Number(idx)]);
+    return s + '\n';
+  }
+  const placeholders = [];
+  const hold = (html) => { placeholders.push(html); return `\u0000${placeholders.length - 1}\u0000`; };
+  // Comments & strings first
+  s = s.replace(/(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g, m => hold(`<span class="tok-cmt">${m}</span>`));
+  if (ext === 'py') s = s.replace(/(#[^\n]*)/g, m => hold(`<span class="tok-cmt">${m}</span>`));
+  s = s.replace(/(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&\\]|&(?!#39;))*?&#39;|`[^`]*`)/g, m => hold(`<span class="tok-str">${m}</span>`));
+  // Numbers & keywords
+  s = s.replace(/\b(\d+(?:\.\d+)?)\b/g, m => hold(`<span class="tok-num">${m}</span>`));
+  const kws = ext === 'css'
+    ? /\b(display|position|flex|grid|margin|padding|background|color|border|border-radius|font-family|font-size|width|height|min-height|max-width|align-items|justify-content|gap|cursor|transition|transform|important)\b/g
+    : /\b(const|let|var|function|return|if|else|for|while|switch|case|break|continue|async|await|try|catch|throw|new|class|extends|import|export|from|default|true|false|null|undefined|fn|pub|struct|enum|impl|match|use|mod|mut|def|elif|in|not|and|or|None|True|False)\b/g;
+  s = s.replace(kws, '<span class="tok-kw">$1</span>');
+  s = s.replace(/\u0000(\d+)\u0000/g, (_, idx) => placeholders[Number(idx)]);
+  return s + '\n';
+}
+
+function buildIdePreviewDoc() {
+  let html = ideState.files.get('index.html');
+  if (html == null) {
+    const firstHtml = [...ideState.files.keys()].find(n => n.endsWith('.html'));
+    html = firstHtml ? ideState.files.get(firstHtml) : '<!DOCTYPE html><html><body style="font-family:sans-serif;padding:24px;"><h3>index.html 파일이 없습니다</h3></body></html>';
+  }
+  // Inline local workspace CSS & JS references into the preview document
+  html = html.replace(/<link[^>]+href=["']([^"']+\.css)["'][^>]*>/gi, (m, href) => {
+    const css = ideState.files.get(href.replace(/^\.\//, ''));
+    return css != null ? `<style>\n${css}\n</style>` : m;
+  });
+  html = html.replace(/<script[^>]+src=["']([^"']+\.js)["'][^>]*><\/script>/gi, (m, src) => {
+    const js = ideState.files.get(src.replace(/^\.\//, ''));
+    return js != null ? `<script>\n${js}\n<\/script>` : m;
+  });
+  const hook = `<script>
+    (function(){
+      const sendLog = (lvl, args) => {
+        try { parent.postMessage({ __ide_log: true, level: lvl, text: args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ') }, '*'); } catch {}
+      };
+      ['log','warn','error'].forEach(l => {
+        const orig = console[l];
+        console[l] = (...a) => { sendLog(l, a); orig && orig.apply(console, a); };
+      });
+      window.addEventListener('error', e => sendLog('error', [e.message + ' (Ln ' + e.lineno + ')']));
+    })();
+  <\/script>`;
+  return html.includes('</head>') ? html.replace('</head>', hook + '</head>') : hook + html;
+}
+
+window.addEventListener('message', (ev) => {
+  if (ev.data && ev.data.__ide_log) {
+    ideState.logs.push({ level: ev.data.level, text: ev.data.text });
+    if (ideState.logs.length > 80) ideState.logs.shift();
+    const body = document.getElementById('ide-console-body');
+    if (body) {
+      const div = document.createElement('div');
+      div.className = ev.data.level === 'error' ? 'ide-log-err' : ev.data.level === 'warn' ? 'ide-log-warn' : '';
+      div.textContent = `[${ev.data.level}] ${ev.data.text}`;
+      body.appendChild(div);
+      body.scrollTop = body.scrollHeight;
+    }
+  }
+});
+
+function renderCodeEditor() {
+  document.title = '코드 에디터 (VS Code)';
+  const incoming = data.workspace_files || [];
+  // Sync files from disk without clobbering dirty edits
+  const diskNames = new Set(incoming.map(f => f.name));
+  for (const f of incoming) {
+    if (!ideState.dirty.has(f.name)) {
+      ideState.files.set(f.name, f.content);
+    }
+  }
+  for (const existing of [...ideState.files.keys()]) {
+    if (!diskNames.has(existing) && !ideState.dirty.has(existing)) {
+      ideState.files.delete(existing);
+    }
+  }
+  if (!ideState.activeFile || !ideState.files.has(ideState.activeFile)) {
+    ideState.activeFile = ideState.files.has('index.html') ? 'index.html' : [...ideState.files.keys()][0] || null;
+  }
+  if (ideState.activeFile && !ideState.openTabs.includes(ideState.activeFile)) {
+    ideState.openTabs.push(ideState.activeFile);
+  }
+  ideState.openTabs = ideState.openTabs.filter(n => ideState.files.has(n));
+
+  const activeName = ideState.activeFile || '';
+  const activeContent = ideState.files.get(activeName) || '';
+  const extTag = (n) => (n.split('.').pop() || 'TXT').toUpperCase().slice(0, 4);
+
+  document.getElementById('app').innerHTML = `
+    <div class="ide-shell">
+      <div class="ide-top">
+        <div class="ide-brand">
+          ${ic('terminal', 'ic-md')}
+          <span>CrBrowser Code</span>
+          <button class="ide-btn" onclick="post('navigate',{input:'crbrowser://newtab'})">${ic('home', 'ic-sm')}<span>홈</span></button>
+          <button class="ide-btn" onclick="post('navigate',{input:'crbrowser://extensions'})">${ic('puzzle', 'ic-sm')}<span>확장 기능</span></button>
+        </div>
+        <div class="ide-top-actions">
+          <button class="ide-btn" id="ide-save">${ic('save', 'ic-sm')}<span>저장 (Ctrl+S)</span></button>
+          <button class="ide-btn" id="ide-to-us">${ic('puzzle', 'ic-sm')}<span>사용자 스크립트로 등록</span></button>
+          <button class="ide-btn" id="ide-folder">${ic('folder', 'ic-sm')}<span>폴더 열기</span></button>
+          <button class="ide-btn ide-btn-primary" id="ide-run">${ic('play', 'ic-sm')}<span>미리보기 실행</span></button>
+          <button class="ide-btn" id="ide-toggle-pv">${ideState.showPreview ? '미리보기 숨김' : '미리보기 표시'}</button>
+        </div>
+      </div>
+
+      <div class="ide-main">
+        <aside class="ide-side">
+          <div class="ide-side-head">
+            <span>EXPLORER</span>
+            <button class="ide-btn" id="ide-new-file" style="height:22px;padding:0 7px;" title="새 파일">${ic('plus', 'ic-sm')}</button>
+          </div>
+          <div class="ide-files" id="ide-files">
+            ${[...ideState.files.keys()].sort().map(n => `
+              <div class="ide-file ${n===activeName?'active':''}" data-file="${esc(n)}">
+                <span class="ide-file-left">
+                  <span class="ide-ext-tag">${esc(extTag(n))}</span>
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(n)}</span>
+                </span>
+                <button class="ide-file-del" data-del="${esc(n)}" title="삭제">${ic('trash', 'ic-sm')}</button>
+              </div>
+            `).join('')}
+          </div>
+        </aside>
+
+        <section class="ide-center">
+          <div class="ide-tabs">
+            ${ideState.openTabs.map(n => `
+              <button class="ide-tab ${n===activeName?'active':''}" data-tab="${esc(n)}">
+                <span>${esc(n)}</span>
+                ${ideState.dirty.has(n) ? '<span class="ide-dirty"></span>' : ''}
+              </button>
+            `).join('')}
+          </div>
+          <div class="ide-editor-wrap">
+            <div class="ide-gutter" id="ide-gutter"></div>
+            <div class="ide-code-host">
+              <pre class="ide-hl" id="ide-hl"></pre>
+              <textarea class="ide-ta" id="ide-ta" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+            </div>
+          </div>
+        </section>
+
+        <aside class="ide-right ${ideState.showPreview?'':'hidden'}" id="ide-right">
+          <div class="ide-side-head">
+            <span>LIVE PREVIEW</span>
+            <span style="font-weight:400;font-size:11px;">실시간 HTML/CSS/JS</span>
+          </div>
+          <iframe class="ide-preview-frame" id="ide-pv" sandbox="allow-scripts allow-modals"></iframe>
+          <div class="ide-console">
+            <div class="ide-console-head">
+              <span>OUTPUT / CONSOLE</span>
+              <button class="ide-btn" id="ide-clear-log" style="height:20px;padding:0 6px;font-size:10.5px;">지우기</button>
+            </div>
+            <div class="ide-console-body" id="ide-console-body"></div>
+          </div>
+        </aside>
+      </div>
+
+      <div class="ide-status">
+        <span id="ide-st-left">${esc(activeName || '파일 없음')} ${ideState.dirty.has(activeName) ? '● 수정됨' : '· 저장됨'}</span>
+        <span id="ide-st-right">Ln 1, Col 1 · UTF-8 · Spaces: 2 · ${esc(extTag(activeName || 'TXT'))}</span>
+      </div>
+    </div>
+  `;
+
+  const ta = document.getElementById('ide-ta');
+  const hl = document.getElementById('ide-hl');
+  const gut = document.getElementById('ide-gutter');
+  const pv = document.getElementById('ide-pv');
+  const stRight = document.getElementById('ide-st-right');
+  const stLeft = document.getElementById('ide-st-left');
+
+  let pvTimer = null;
+  const refreshPreview = () => {
+    if (!pv || !ideState.showPreview) return;
+    ideState.logs = [];
+    const cb = document.getElementById('ide-console-body');
+    if (cb) cb.innerHTML = '';
+    pv.srcdoc = buildIdePreviewDoc();
+  };
+
+  const syncEditorView = () => {
+    const val = ta.value;
+    hl.innerHTML = highlightCode(val, activeName);
+    const lines = val.split('\n').length;
+    let nums = '';
+    for (let i = 1; i <= lines; i++) nums += i + '\n';
+    gut.textContent = nums;
+  };
+
+  const updateCursorStatus = () => {
+    const pos = ta.selectionStart || 0;
+    const before = ta.value.slice(0, pos);
+    const lines = before.split('\n');
+    const ln = lines.length;
+    const col = lines[lines.length - 1].length + 1;
+    stRight.textContent = `Ln ${ln}, Col ${col} · UTF-8 · Spaces: 2 · ${extTag(activeName || 'TXT')}`;
+  };
+
+  ta.value = activeContent;
+  syncEditorView();
+  refreshPreview();
+
+  ta.addEventListener('scroll', () => {
+    hl.scrollTop = ta.scrollTop;
+    hl.scrollLeft = ta.scrollLeft;
+    gut.scrollTop = ta.scrollTop;
+  });
+
+  ta.addEventListener('input', () => {
+    if (!activeName) return;
+    ideState.files.set(activeName, ta.value);
+    ideState.dirty.add(activeName);
+    stLeft.textContent = `${activeName} ● 수정됨`;
+    syncEditorView();
+    updateCursorStatus();
+    clearTimeout(pvTimer);
+    pvTimer = setTimeout(refreshPreview, 420);
+  });
+
+  ta.addEventListener('click', updateCursorStatus);
+  ta.addEventListener('keyup', updateCursorStatus);
+
+  const saveActive = (silent = false) => {
+    if (!activeName) return;
+    ideState.files.set(activeName, ta.value);
+    ideState.dirty.delete(activeName);
+    post('workspace_save', { name: activeName, content: ta.value, silent });
+    stLeft.textContent = `${activeName} · 저장됨`;
+    refreshPreview();
+  };
+
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const s = ta.selectionStart, end = ta.selectionEnd;
+      ta.value = ta.value.slice(0, s) + '  ' + ta.value.slice(end);
+      ta.selectionStart = ta.selectionEnd = s + 2;
+      ta.dispatchEvent(new Event('input'));
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      saveActive(false);
+    } else if ((e.ctrlKey || e.metaKey) && e.key === '/') {
+      e.preventDefault();
+      const s = ta.selectionStart;
+      const ls = ta.value.lastIndexOf('\n', s - 1) + 1;
+      const isCmt = ta.value.slice(ls, ls + 3) === '// ';
+      if (isCmt) {
+        ta.value = ta.value.slice(0, ls) + ta.value.slice(ls + 3);
+        ta.selectionStart = ta.selectionEnd = Math.max(ls, s - 3);
+      } else {
+        ta.value = ta.value.slice(0, ls) + '// ' + ta.value.slice(ls);
+        ta.selectionStart = ta.selectionEnd = s + 3;
+      }
+      ta.dispatchEvent(new Event('input'));
+    }
+  });
+
+  document.getElementById('ide-save').onclick = () => saveActive(false);
+  document.getElementById('ide-run').onclick = () => { saveActive(true); refreshPreview(); };
+  document.getElementById('ide-folder').onclick = () => post('workspace_open_folder');
+  document.getElementById('ide-clear-log').onclick = () => {
+    ideState.logs = [];
+    document.getElementById('ide-console-body').innerHTML = '';
+  };
+  document.getElementById('ide-toggle-pv').onclick = () => {
+    ideState.showPreview = !ideState.showPreview;
+    renderCodeEditor();
+  };
+  document.getElementById('ide-to-us').onclick = () => {
+    if (!activeName) return;
+    const isCss = activeName.toLowerCase().endsWith('.css');
+    openModal(`
+      <h3 style="margin:0">사용자 스크립트로 등록</h3>
+      <input class="input" id="ius-name" value="${esc(activeName)}">
+      <input class="input" id="ius-pat" placeholder="적용 도메인 (예: *, *.naver.com)" value="*">
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn btn-ghost" onclick="closeModal()">취소</button>
+        <button class="btn btn-primary" id="ius-go">등록</button>
+      </div>
+    `);
+    document.getElementById('ius-go').onclick = () => {
+      post('save_userscript', {
+        id: '',
+        name: document.getElementById('ius-name').value.trim() || activeName,
+        pattern: document.getElementById('ius-pat').value.trim() || '*',
+        kind: isCss ? 'css' : 'js',
+        code: ta.value
+      });
+      closeModal();
+    };
+  };
+
+  document.getElementById('ide-new-file').onclick = () => {
+    openModal(`
+      <h3 style="margin:0">새 파일 만들기</h3>
+      <input class="input" id="nf-name" placeholder="파일 이름 (예: script.js, notes.md, test.html)">
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn btn-ghost" onclick="closeModal()">취소</button>
+        <button class="btn btn-primary" id="nf-ok">생성</button>
+      </div>
+    `);
+    document.getElementById('nf-ok').onclick = () => {
+      const name = document.getElementById('nf-name').value.trim();
+      if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) return;
+      ideState.files.set(name, '');
+      if (!ideState.openTabs.includes(name)) ideState.openTabs.push(name);
+      ideState.activeFile = name;
+      post('workspace_save', { name, content: '', silent: true });
+      closeModal();
+      renderCodeEditor();
+    };
+  };
+
+  document.querySelectorAll('.ide-file').forEach(el => {
+    el.onclick = (e) => {
+      if (e.target.closest('.ide-file-del')) return;
+      const fn = el.dataset.file;
+      if (!ideState.openTabs.includes(fn)) ideState.openTabs.push(fn);
+      ideState.activeFile = fn;
+      renderCodeEditor();
+    };
+  });
+  document.querySelectorAll('.ide-file-del').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const fn = btn.dataset.del;
+      if (!confirm(`'${fn}' 파일을 삭제하시겠습니까?`)) return;
+      ideState.files.delete(fn);
+      ideState.dirty.delete(fn);
+      ideState.openTabs = ideState.openTabs.filter(x => x !== fn);
+      if (ideState.activeFile === fn) ideState.activeFile = ideState.openTabs[0] || null;
+      post('workspace_delete', { name: fn });
+      renderCodeEditor();
+    };
+  });
+  document.querySelectorAll('.ide-tab').forEach(tab => {
+    tab.onclick = () => {
+      ideState.activeFile = tab.dataset.tab;
+      renderCodeEditor();
+    };
+  });
+}
+
 function renderChangelog() {
   document.title = '업데이트 로그';
   document.getElementById('app').innerHTML = `
@@ -749,7 +1415,16 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.0.3 (최신)</h2>
+        <h2>v2.0.4 (최신)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>우클릭 메뉴 전면 정리</b>: Edge 기본 잡동사니·중복 항목 제거 + 링크/검색 항목을 Chrome식 상단 위치로 이동 + <code>CrBrowser 도구 ▸</code> 서브메뉴로 깔끔하게 통합<br>
+          • <b>AdBlock 100% 보강</b>: <code>document_start</code> 조기 코스메틱 주입(깜빡임 제거) + <code>/pagead.js</code> 등 추가 패턴 차단<br>
+          • <b>내장 확장 기능 6종 + <code>crbrowser://extensions</code></b>: YouTube 강화(광고 자동 스킵·Shorts 숨김·배속 HUD), 쿠키 배너 자동 차단, URL 추적 파라미터 제거(ClearURLs), 선택 텍스트 인라인 번역 팝업, 사용자 스크립트/CSS(Tampermonkey·Stylus 내장), 현재/전체 페이지 스크린샷 캡처<br>
+          • <b>VS Code 스타일 코드 워크스페이스 (<code>crbrowser://code</code>)</b>: 파일 탐색기, 멀티 탭, 실시간 구문 강조 에디터, 라이브 HTML/CSS/JS 미리보기, 콘솔 출력, 원클릭 사용자 스크립트 등록
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.0.3</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>광고 · 트래커 차단 엔진 대폭 강화</b>: Chromium 네이티브 CDP 차단(<code>net::ERR_BLOCKED_BY_CLIENT</code>) 도입으로 <code>no-cors fetch</code>·스크립트·트래커까지 완벽 차단 + 350여 개 글로벌·국내 광고/트래커/OEM 텔레메트리 필터셋 확장<br>
           • <b>모던 인앱 업데이트 카드 도입</b>: 구식 Windows 알림창 제거 → 브라우저 테마에 맞춘 업데이트 카드(마크다운 렌더링 + 실시간 다운로드 진행률 바 + 툴바 <code>업데이트</code> 배지)
@@ -794,6 +1469,8 @@ function render() {
   if (route === 'bookmarks') renderBookmarks();
   else if (route === 'history') renderHistory();
   else if (route === 'downloads') renderDownloads();
+  else if (route === 'extensions') renderExtensions();
+  else if (route === 'code') renderCodeEditor();
   else if (route === 'settings') renderSettings();
   else if (route === 'changelog') renderChangelog();
   else renderNewTab();

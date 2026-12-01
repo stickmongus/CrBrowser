@@ -1,0 +1,588 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::Url;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
+};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserScript {
+    pub id: String,
+    pub name: String,
+    pub pattern: String, // e.g. "*", "*.naver.com", "youtube.com"
+    pub kind: String,    // "js" | "css"
+    pub code: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug)]
+pub struct TranslateOutcome {
+    pub tab_id: u64,
+    pub req_id: u64,
+    pub translated: Result<String, String>,
+}
+
+/// Checks if a user script's pattern matches the given URL.
+pub fn matches_pattern(pattern: &str, url_str: &str) -> bool {
+    let p = pattern.trim().to_lowercase();
+    if p.is_empty() || p == "*" || p == "*://*/*" {
+        return true;
+    }
+    let lower_url = url_str.to_lowercase();
+    let host = Url::parse(url_str)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+        .unwrap_or_default();
+
+    for token in p.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+        if token == "*" {
+            return true;
+        }
+        if let Some(suffix) = token.strip_prefix("*.") {
+            if host == suffix || host.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if token.contains('/') {
+            if lower_url.contains(token) {
+                return true;
+            }
+        } else if host == token || host.ends_with(&format!(".{token}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Known tracking query parameters stripped by ClearURLs.
+const TRACKING_PARAMS: &[&str] = &[
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "utm_id",
+    "utm_name",
+    "utm_reader",
+    "utm_referrer",
+    "utm_social",
+    "utm_social-type",
+    "fbclid",
+    "gclid",
+    "gclsrc",
+    "dclid",
+    "gbraid",
+    "wbraid",
+    "msclkid",
+    "yclid",
+    "twclid",
+    "ttclid",
+    "li_fat_id",
+    "mc_cid",
+    "mc_eid",
+    "igshid",
+    "igsh",
+    "si",
+    "ref_src",
+    "ref_url",
+    "spm",
+    "na_nclick",
+    "napm",
+    "n_media",
+    "n_query",
+    "n_rank",
+    "n_ad_group",
+    "n_ad",
+    "n_campaign_type",
+    "n_keyword_id",
+    "n_keyword",
+    "n_mall_pid",
+    "_hsenc",
+    "_hsmi",
+    "hsctatracking",
+    "mkt_tok",
+    "vero_id",
+    "oly_anon_id",
+    "oly_enc_id",
+    "wickedid",
+    "rb_clickid",
+    "s_cid",
+];
+
+/// Returns `Some(cleaned_url)` if any tracking query parameter was removed.
+pub fn clean_tracking_url(raw_url: &str) -> Option<String> {
+    if !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+        return None;
+    }
+    let mut parsed = Url::parse(raw_url).ok()?;
+    if parsed.query().is_none() {
+        return None;
+    }
+    // Keep `si` on Google auth / OAuth URLs where `si` may be session state
+    let host = parsed.host_str().unwrap_or("").to_lowercase();
+    let is_auth_host = host.contains("accounts.")
+        || host.contains("login.")
+        || host.contains("auth.")
+        || host.contains("oauth.");
+
+    let mut kept: Vec<(String, String)> = Vec::new();
+    let mut removed_any = false;
+    for (k, v) in parsed.query_pairs() {
+        let kl = k.to_lowercase();
+        let is_tracker = if kl == "si" && is_auth_host {
+            false
+        } else {
+            kl.starts_with("utm_") || TRACKING_PARAMS.contains(&kl.as_str())
+        };
+        if is_tracker {
+            removed_any = true;
+        } else {
+            kept.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    if !removed_any {
+        return None;
+    }
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in kept {
+            ser.append_pair(&k, &v);
+        }
+        let q = ser.finish();
+        parsed.set_query(Some(&q));
+    }
+    Some(parsed.to_string())
+}
+
+/// Pure-Rust standard Base64 decoder (for CDP `Page.captureScreenshot` PNG bytes).
+pub fn decode_base64(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut val: u32 = 0;
+    let mut bits: i32 = -8;
+    for b in input.bytes() {
+        let d = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        val = (val << 6) | (d as u32);
+        bits += 6;
+        if bits >= 0 {
+            out.push(((val >> bits) & 0xFF) as u8);
+            bits -= 8;
+        }
+    }
+    out
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Translates selected text to Korean via Google Translate's lightweight public endpoint
+/// using WinHTTP on a background thread (bypasses all webpage CORS/CSP restrictions!).
+pub fn spawn_inline_translate(hwnd: HWND, msg_id: u32, tab_id: u64, req_id: u64, text: String) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let translated = translate_to_korean(&text);
+        let boxed = Box::new(TranslateOutcome {
+            tab_id,
+            req_id,
+            translated,
+        });
+        let ptr = Box::into_raw(boxed) as isize;
+        unsafe {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut std::ffi::c_void),
+                msg_id,
+                WPARAM(0),
+                LPARAM(ptr),
+            );
+        }
+    });
+}
+
+fn translate_to_korean(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("빈 텍스트입니다".to_string());
+    }
+    let truncated: String = trimmed.chars().take(600).collect();
+    let encoded: String = url::form_urlencoded::byte_serialize(truncated.as_bytes()).collect();
+    let path = format!("/translate_a/single?client=gtx&sl=auto&tl=ko&dt=t&q={encoded}");
+    let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) CrBrowser");
+    let host_w = to_wide("translate.googleapis.com");
+    let path_w = to_wide(&path);
+
+    let bytes = unsafe {
+        let h_session = WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if h_session.is_null() {
+            return Err("네트워크 초기화 실패".to_string());
+        }
+        let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), 443, 0);
+        if h_connect.is_null() {
+            let _ = WinHttpCloseHandle(h_session);
+            return Err("번역 서버 연결 실패".to_string());
+        }
+        let h_request = WinHttpOpenRequest(
+            h_connect,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if h_request.is_null() {
+            let _ = WinHttpCloseHandle(h_connect);
+            let _ = WinHttpCloseHandle(h_session);
+            return Err("요청 생성 실패".to_string());
+        }
+
+        let sent = WinHttpSendRequest(h_request, None, None, 0, 0, 0);
+        if sent.is_err() || WinHttpReceiveResponse(h_request, std::ptr::null_mut()).is_err() {
+            let _ = WinHttpCloseHandle(h_request);
+            let _ = WinHttpCloseHandle(h_connect);
+            let _ = WinHttpCloseHandle(h_session);
+            return Err("번역 요청 실패".to_string());
+        }
+
+        let mut status: u32 = 0;
+        let mut slen = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            h_request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut std::ffi::c_void),
+            &mut slen,
+            std::ptr::null_mut(),
+        );
+
+        let mut out = Vec::new();
+        loop {
+            let mut avail: u32 = 0;
+            if WinHttpQueryDataAvailable(h_request, &mut avail).is_err() || avail == 0 {
+                break;
+            }
+            let mut buf = vec![0u8; avail.min(32768) as usize];
+            let mut read: u32 = 0;
+            if WinHttpReadData(
+                h_request,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                buf.len() as u32,
+                &mut read,
+            )
+            .is_err()
+                || read == 0
+            {
+                break;
+            }
+            buf.truncate(read as usize);
+            out.extend_from_slice(&buf);
+        }
+        let _ = WinHttpCloseHandle(h_request);
+        let _ = WinHttpCloseHandle(h_connect);
+        let _ = WinHttpCloseHandle(h_session);
+
+        if status >= 400 {
+            return Err(format!("HTTP {status}"));
+        }
+        out
+    };
+
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "응답 파싱 실패".to_string())?;
+    let mut result = String::new();
+    if let Some(arr) = v.get(0).and_then(|x| x.as_array()) {
+        for seg in arr {
+            if let Some(piece) = seg.get(0).and_then(|x| x.as_str()) {
+                result.push_str(piece);
+            }
+        }
+    }
+    if result.trim().is_empty() {
+        Err("번역 결과 없음".to_string())
+    } else {
+        Ok(result)
+    }
+}
+
+/// YouTube Enhancer: auto-skips video ads + mutes/fast-forwards unskippable ads + speed hotkeys ([ / ] / \).
+pub const YOUTUBE_ENHANCER_JS: &str = r#"
+(function() {
+  if (!location.hostname.includes('youtube.com')) return;
+  if (window.__crYtEnhancer) return;
+  window.__crYtEnhancer = true;
+
+  let savedRate = 1;
+  let wasMuted = false;
+  let inAd = false;
+
+  function showHud(msg) {
+    let hud = document.getElementById('__cr_yt_hud');
+    if (!hud) {
+      hud = document.createElement('div');
+      hud.id = '__cr_yt_hud';
+      hud.style.cssText = 'position:fixed;top:72px;right:24px;z-index:2147483647;padding:7px 14px;border-radius:10px;background:rgba(20,22,29,0.88);color:#eef1f7;border:1px solid rgba(255,255,255,0.14);font:600 13px "Segoe UI",sans-serif;pointer-events:none;transition:opacity .2s;box-shadow:0 8px 24px rgba(0,0,0,0.4);';
+      document.documentElement.appendChild(hud);
+    }
+    hud.textContent = msg;
+    hud.style.opacity = '1';
+    clearTimeout(hud.__t);
+    hud.__t = setTimeout(() => { hud.style.opacity = '0'; }, 1300);
+  }
+
+  function tickAds() {
+    const player = document.getElementById('movie_player');
+    const video = document.querySelector('video.html5-main-video');
+    const skipBtn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-container button');
+    if (skipBtn) {
+      try { skipBtn.click(); } catch {}
+    }
+    const adShowing = player && (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting'));
+    if (adShowing && video) {
+      if (!inAd) {
+        inAd = true;
+        wasMuted = video.muted;
+        savedRate = video.playbackRate || 1;
+      }
+      video.muted = true;
+      if (isFinite(video.duration) && video.duration > 0) {
+        try { video.currentTime = Math.max(video.currentTime, video.duration - 0.15); } catch {}
+      }
+      try { video.playbackRate = 16; } catch {}
+    } else if (inAd && video) {
+      inAd = false;
+      video.muted = wasMuted;
+      try { video.playbackRate = savedRate; } catch {}
+    }
+  }
+
+  setInterval(tickAds, 350);
+
+  window.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || (e.target && e.target.isContentEditable)) return;
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    const video = document.querySelector('video.html5-main-video');
+    if (!video) return;
+    if (e.key === ']') {
+      const r = Math.min(4, Math.round((video.playbackRate + 0.25) * 100) / 100);
+      video.playbackRate = r; savedRate = r; showHud('재생 속도 ' + r + 'x');
+    } else if (e.key === '[') {
+      const r = Math.max(0.25, Math.round((video.playbackRate - 0.25) * 100) / 100);
+      video.playbackRate = r; savedRate = r; showHud('재생 속도 ' + r + 'x');
+    } else if (e.key === '\\') {
+      video.playbackRate = 1; savedRate = 1; showHud('재생 속도 1.0x');
+    }
+  }, true);
+})();
+"#;
+
+pub const YOUTUBE_HIDE_SHORTS_JS: &str = r#"
+(function() {
+  if (!location.hostname.includes('youtube.com')) return;
+  if (document.getElementById('__cr_yt_shorts_css')) return;
+  const st = document.createElement('style');
+  st.id = '__cr_yt_shorts_css';
+  st.textContent = `
+    ytd-reel-shelf-renderer,
+    ytd-rich-shelf-renderer[is-shorts],
+    ytd-guide-entry-renderer a[title="Shorts"],
+    ytd-mini-guide-entry-renderer[aria-label="Shorts"],
+    ytd-rich-section-renderer:has(ytd-rich-shelf-renderer[is-shorts]) {
+      display: none !important;
+    }
+  `;
+  (document.head || document.documentElement).appendChild(st);
+})();
+"#;
+
+/// Cookie / GDPR Consent Banner Auto-Blocker
+pub const COOKIE_BLOCKER_JS: &str = r#"
+(function() {
+  if (window.__crCookieBlocker) return;
+  window.__crCookieBlocker = true;
+  const st = document.createElement('style');
+  st.id = '__cr_cookie_css';
+  st.textContent = `
+    #onetrust-consent-sdk, #onetrust-banner-sdk, .onetrust-pc-dark-filter,
+    #CybotCookiebotDialog, #CybotCookiebotDialogBodyUnderlay,
+    .qc-cmp2-container, #didomi-host, .didomi-popup-backdrop,
+    #truste-consent-track, .truste_overlay, .truste_box_overlay,
+    #klaro, .osano-cm-window, .fc-consent-root,
+    #cookie-law-info-bar, .cc-window, .cookie-consent-banner,
+    [id*="cookie-banner"], [id*="cookieBanner"], [class*="cookie-banner"],
+    [class*="CookieBanner"], [aria-label*="cookie" i][role="dialog"] {
+      display: none !important;
+      visibility: hidden !important;
+      pointer-events: none !important;
+    }
+  `;
+  (document.head || document.documentElement).appendChild(st);
+
+  const unlockScroll = () => {
+    if (document.body && getComputedStyle(document.body).overflow === 'hidden') {
+      const hasConsent = document.querySelector('#onetrust-consent-sdk, #CybotCookiebotDialog, .qc-cmp2-container, #didomi-host, .fc-consent-root');
+      if (hasConsent) {
+        document.body.style.overflow = 'auto';
+        document.documentElement.style.overflow = 'auto';
+      }
+    }
+  };
+  setTimeout(unlockScroll, 900);
+  setTimeout(unlockScroll, 2200);
+})();
+"#;
+
+/// Inline Selection Translator (floating tooltip directly above selected text, powered by Rust WinHTTP proxy)
+pub const INLINE_TRANSLATE_JS: &str = r##"
+(function() {
+  if (window.__crInlineTrInstalled) return;
+  window.__crInlineTrInstalled = true;
+
+  let reqSeq = 1;
+  const pending = new Map();
+  let box = null;
+  let activeText = '';
+  let lastRect = null;
+
+  function ensureBox() {
+    if (box && document.documentElement.contains(box)) return box;
+    box = document.createElement('div');
+    box.id = '__cr_tr_pop';
+    box.style.cssText = [
+      'position:fixed', 'z-index:2147483647', 'display:none',
+      'max-width:360px', 'min-width:60px',
+      'background:#1c1f28', 'color:#eef1f7',
+      'border:1px solid rgba(255,255,255,0.16)', 'border-radius:10px',
+      'box-shadow:0 12px 32px rgba(0,0,0,0.48)',
+      'font:12.5px/1.5 "Segoe UI Variable","Segoe UI","Malgun Gothic",sans-serif',
+      'padding:0', 'overflow:hidden', 'user-select:text'
+    ].join(';');
+    box.addEventListener('mousedown', (e) => e.stopPropagation());
+    document.documentElement.appendChild(box);
+    return box;
+  }
+
+  function hideBox() {
+    if (box) box.style.display = 'none';
+  }
+
+  function placeBox(rect, wGuess) {
+    const b = ensureBox();
+    const x = Math.max(10, Math.min(window.innerWidth - wGuess - 12, rect.left));
+    const above = rect.top > 90;
+    const y = above ? Math.max(10, rect.top - 42) : Math.min(window.innerHeight - 60, rect.bottom + 8);
+    b.style.left = Math.round(x) + 'px';
+    b.style.top = Math.round(y) + 'px';
+    b.style.display = 'block';
+  }
+
+  window.__crTranslateResult = function(reqId, translated, err) {
+    const fn = pending.get(reqId);
+    if (!fn) return;
+    pending.delete(reqId);
+    fn(translated, err);
+  };
+
+  function requestTranslate(text, rect) {
+    const b = ensureBox();
+    b.innerHTML = '<div style="padding:9px 12px;color:#9aa4b6;">번역 중...</div>';
+    placeBox(rect, 320);
+    const id = reqSeq++;
+    pending.set(id, (tr, err) => {
+      if (err) {
+        b.innerHTML = '<div style="padding:9px 12px;color:#ff8589;">번역 실패: ' + String(err).replace(/</g,'&lt;') + '</div>';
+        return;
+      }
+      b.innerHTML = '';
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid rgba(255,255,255,0.08);font-size:11px;color:#94a0b4;';
+      head.innerHTML = '<span>CrBrowser 인라인 번역</span>';
+      const btns = document.createElement('div');
+      btns.style.cssText = 'display:flex;gap:6px;';
+      const cp = document.createElement('button');
+      cp.textContent = '복사';
+      cp.style.cssText = 'border:0;border-radius:5px;padding:2px 8px;background:rgba(79,140,255,0.22);color:#9cc4ff;cursor:pointer;font-size:11px;';
+      cp.onclick = () => { try { navigator.clipboard.writeText(tr); cp.textContent = '복사됨'; } catch {} };
+      const cl = document.createElement('button');
+      cl.textContent = '닫기';
+      cl.style.cssText = 'border:0;border-radius:5px;padding:2px 7px;background:rgba(255,255,255,0.08);color:#cbd5e1;cursor:pointer;font-size:11px;';
+      cl.onclick = hideBox;
+      btns.append(cp, cl);
+      head.appendChild(btns);
+      const body = document.createElement('div');
+      body.style.cssText = 'padding:9px 12px;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow-y:auto;';
+      body.textContent = tr;
+      b.append(head, body);
+      // Re-clamp top if tall
+      const br = b.getBoundingClientRect();
+      if (br.bottom > window.innerHeight - 10) {
+        b.style.top = Math.max(10, window.innerHeight - br.height - 12) + 'px';
+      }
+      if (br.right > window.innerWidth - 10) {
+        b.style.left = Math.max(10, window.innerWidth - br.width - 12) + 'px';
+      }
+    });
+    window.chrome?.webview?.postMessage({ __cr_ext: 'inline_translate', req_id: id, text });
+  }
+
+  document.addEventListener('mouseup', (e) => {
+    if (box && box.contains(e.target)) return;
+    setTimeout(() => {
+      const sel = window.getSelection();
+      const text = (sel ? sel.toString() : '').trim();
+      if (!text || text.length < 2 || text.length > 500) {
+        hideBox();
+        return;
+      }
+      // Show floating translate chip when selection contains non-Korean letters
+      if (!/[A-Za-z\u3040-\u30ff\u4e00-\u9fff]/.test(text)) {
+        hideBox();
+        return;
+      }
+      if (!sel.rangeCount) return;
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+      activeText = text;
+      lastRect = rect;
+      const b = ensureBox();
+      b.innerHTML = '';
+      const btn = document.createElement('button');
+      btn.style.cssText = 'display:flex;align-items:center;gap:6px;border:0;background:transparent;color:#eef1f7;padding:6px 11px;cursor:pointer;font:600 12px "Segoe UI","Malgun Gothic",sans-serif;';
+      btn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#4f8cff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg><span>번역</span>';
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        requestTranslate(activeText, lastRect);
+      };
+      b.appendChild(btn);
+      placeBox(rect, 78);
+    }, 30);
+  });
+
+  document.addEventListener('mousedown', (e) => {
+    if (box && !box.contains(e.target)) hideBox();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') hideBox();
+  });
+  window.addEventListener('scroll', hideBox, { passive: true });
+})();
+"##;
