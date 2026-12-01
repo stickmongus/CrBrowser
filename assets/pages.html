@@ -48,7 +48,16 @@
     margin-top: 14px; padding: 6px 14px; border-radius: 999px;
     background: rgba(91,63,214,0.22); border: 1px solid rgba(139,92,246,0.4);
     color: #c4b5fd; font-size: 12.5px;
+    display: inline-flex; align-items: center; gap: 7px;
   }
+  .ic {
+    width: 15px; height: 15px; stroke: currentColor; fill: none;
+    stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round;
+    flex-shrink: 0; display: inline-block;
+  }
+  .ic-lg { width: 20px; height: 20px; stroke-width: 1.9; color: var(--accent); }
+  .ic-md { width: 16px; height: 16px; color: var(--accent); }
+  .ic-sm { width: 13px; height: 13px; }
   .nt-search {
     width: 100%; max-width: 600px; margin: 34px 0 38px;
     display: flex; align-items: center; gap: 10px;
@@ -69,6 +78,7 @@
   .btn {
     border: 0; border-radius: 10px; padding: 9px 16px; font-size: 13px; font-weight: 600;
     cursor: pointer; font-family: inherit; transition: opacity .15s, background .15s;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   }
   .btn:hover { opacity: 0.9; }
   .btn-primary { background: var(--accent); color: #fff; }
@@ -97,7 +107,8 @@
   .dial-del {
     position: absolute; top: 6px; right: 6px; width: 22px; height: 22px;
     border: 0; border-radius: 50%; background: rgba(0,0,0,0.45); color: #fff;
-    font-size: 11px; cursor: pointer; opacity: 0; transition: opacity .15s;
+    cursor: pointer; opacity: 0; transition: opacity .15s;
+    display: inline-flex; align-items: center; justify-content: center; padding: 0;
   }
   .dial-card:hover .dial-del { opacity: 1; }
 
@@ -107,9 +118,11 @@
     display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
     font-size: 12.5px; color: var(--muted);
   }
+  .nt-stat { display: inline-flex; align-items: center; gap: 6px; }
   .nt-footer button {
     border: 0; background: transparent; color: var(--text); cursor: pointer;
-    font-size: 12.5px; font-family: inherit; padding: 2px 6px; border-radius: 6px;
+    font-size: 12.5px; font-family: inherit; padding: 3px 8px; border-radius: 6px;
+    display: inline-flex; align-items: center; gap: 5px;
   }
   .nt-footer button:hover { background: rgba(255,255,255,0.08); }
 
@@ -119,12 +132,15 @@
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
     gap: 14px; margin-bottom: 24px;
   }
-  .page-title { margin: 0; font-size: 24px; font-weight: 700; }
+  .page-title {
+    margin: 0; font-size: 23px; font-weight: 700;
+    display: inline-flex; align-items: center; gap: 10px;
+  }
   .nav-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 22px; }
   .nav-pill {
     padding: 7px 14px; border-radius: 999px; border: 1px solid var(--border);
     background: var(--card); color: var(--muted); font-size: 13px; cursor: pointer;
-    font-family: inherit;
+    font-family: inherit; display: inline-flex; align-items: center; gap: 6px;
   }
   .nav-pill.active { background: var(--accent); color: #fff; border-color: transparent; }
 
@@ -138,7 +154,10 @@
     background: var(--card); border: 1px solid var(--border);
     border-radius: 16px; padding: 18px 20px; margin-bottom: 16px;
   }
-  .panel h2 { margin: 0 0 14px; font-size: 15.5px; font-weight: 600; }
+  .panel h2 {
+    margin: 0 0 14px; font-size: 15.5px; font-weight: 600;
+    display: flex; align-items: center; gap: 8px;
+  }
   .row {
     display: flex; align-items: center; justify-content: space-between; gap: 14px;
     padding: 11px 4px; border-bottom: 1px solid var(--border);
@@ -189,7 +208,10 @@
     display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
     border-radius: 999px; background: rgba(255,255,255,0.07); font-size: 12px;
   }
-  .tag button { border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0; }
+  .tag button {
+    border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
 </style>
 </head>
 <body>
@@ -240,17 +262,38 @@ function favUrl(u) {
   return '';
 }
 
+const ICONS = {
+  home: '<path d="M3 10.5 12 3l9 7.5V21a1 1 0 0 1-1 1h-5v-7h-6v7H4a1 1 0 0 1-1-1z"/>',
+  star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  list: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>',
+  incognito: '<path d="M3 11h18"/><path d="M5 11l1.5-5.5A2 2 0 0 1 8.4 4h7.2a2 2 0 0 1 1.9 1.5L19 11"/><circle cx="8" cy="16.5" r="2.5"/><circle cx="16" cy="16.5" r="2.5"/><path d="M10.5 16.5h3"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+  update: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
+  zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+  keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="9" x2="6.01" y2="9"/><line x1="10" y1="9" x2="10.01" y2="9"/><line x1="14" y1="9" x2="14.01" y2="9"/><line x1="18" y1="9" x2="18.01" y2="9"/><line x1="7" y1="15" x2="17" y2="15"/>',
+  palette: '<circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10.5" r="1"/><circle cx="12" cy="8" r="1"/><circle cx="15.5" cy="10.5" r="1"/><path d="M15.5 15a2 2 0 0 1-2 2h-1"/>',
+  search: '<circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>'
+};
+function ic(name, cls = '') {
+  return `<svg class="ic ${cls}" viewBox="0 0 24 24">${ICONS[name] || ''}</svg>`;
+}
+
 function navBar(active) {
   const pages = [
-    ['newtab', '🏠 새 탭'],
-    ['bookmarks', '★ 북마크'],
-    ['history', '🕒 방문 기록'],
-    ['downloads', '⬇ 다운로드'],
-    ['settings', '⚙ 설정'],
-    ['changelog', '🚀 업데이트 로그'],
+    ['newtab', 'home', '새 탭'],
+    ['bookmarks', 'star', '북마크'],
+    ['history', 'clock', '방문 기록'],
+    ['downloads', 'download', '다운로드'],
+    ['settings', 'settings', '설정'],
+    ['changelog', 'list', '업데이트 로그'],
   ];
-  return `<div class="nav-pills">${pages.map(([r, lbl]) =>
-    `<button class="nav-pill ${r === active ? 'active' : ''}" onclick="post('navigate',{input:'crbrowser://${r}'})">${lbl}</button>`
+  return `<div class="nav-pills">${pages.map(([r, iconName, lbl]) =>
+    `<button class="nav-pill ${r === active ? 'active' : ''}" onclick="post('navigate',{input:'crbrowser://${r}'})">${ic(iconName, 'ic-sm')}<span>${lbl}</span></button>`
   ).join('')}</div>`;
 }
 
@@ -273,7 +316,7 @@ function renderNewTab() {
     <div class="nt-wrap">
       <div class="nt-clock" id="nt-clock">--:--</div>
       <div class="nt-date" id="nt-date"></div>
-      ${data.incognito ? '<div class="nt-incognito">🕶 시크릿 모드 — 방문 기록과 쿠키가 종료 시 삭제됩니다</div>' : ''}
+      ${data.incognito ? `<div class="nt-incognito">${ic('incognito', 'ic-sm')}<span>시크릿 모드 — 방문 기록과 쿠키가 종료 시 삭제됩니다</span></div>` : ''}
       <form class="nt-search" id="nt-form">
         <select id="nt-engine">
           <option value="google" ${s.search_engine==='google'?'selected':''}>Google</option>
@@ -287,12 +330,12 @@ function renderNewTab() {
       </form>
       <div class="dial-grid" id="dial-grid"></div>
       <div class="nt-footer">
-        <span>🛡 누적 차단 <strong>${(s.ads_blocked_total||0).toLocaleString()}</strong>개</span>
+        <span class="nt-stat">${ic('shield', 'ic-sm')}<span>누적 차단 <strong>${(s.ads_blocked_total||0).toLocaleString()}</strong>개</span></span>
         <span>·</span>
-        <button onclick="post('navigate',{input:'crbrowser://bookmarks'})">★ 북마크 (${data.bookmarks.length})</button>
-        <button onclick="post('navigate',{input:'crbrowser://history'})">🕒 방문 기록</button>
-        <button onclick="post('navigate',{input:'crbrowser://downloads'})">⬇ 다운로드</button>
-        <button onclick="post('navigate',{input:'crbrowser://settings'})">⚙ 설정</button>
+        <button onclick="post('navigate',{input:'crbrowser://bookmarks'})">${ic('star', 'ic-sm')}<span>북마크 (${data.bookmarks.length})</span></button>
+        <button onclick="post('navigate',{input:'crbrowser://history'})">${ic('clock', 'ic-sm')}<span>방문 기록</span></button>
+        <button onclick="post('navigate',{input:'crbrowser://downloads'})">${ic('download', 'ic-sm')}<span>다운로드</span></button>
+        <button onclick="post('navigate',{input:'crbrowser://settings'})">${ic('settings', 'ic-sm')}<span>설정</span></button>
       </div>
     </div>
   `;
@@ -326,7 +369,7 @@ function renderNewTab() {
     c.className = 'dial-card';
     const fav = favUrl(item.url);
     c.innerHTML = `
-      <button class="dial-del" title="삭제">✕</button>
+      <button class="dial-del" title="삭제">${ic('x', 'ic-sm')}</button>
       <div class="dial-icon" style="background:${esc(item.color||'#4f8cff')}">
         ${fav ? `<img src="${fav}" onerror="this.remove()">` : esc((item.title||'?')[0].toUpperCase())}
       </div>
@@ -342,7 +385,7 @@ function renderNewTab() {
 
   const add = document.createElement('div');
   add.className = 'dial-card';
-  add.innerHTML = `<div class="dial-icon" style="background:rgba(255,255,255,0.08);color:var(--muted);">+</div><div class="dial-name" style="color:var(--muted)">바로가기 추가</div>`;
+  add.innerHTML = `<div class="dial-icon" style="background:rgba(255,255,255,0.08);color:var(--muted);">${ic('plus')}</div><div class="dial-name" style="color:var(--muted)">바로가기 추가</div>`;
   add.onclick = () => openModal(`
     <h3 style="margin:0">바로가기 추가</h3>
     <input class="input" id="sd-t" placeholder="이름 (예: 네이버)">
@@ -365,10 +408,10 @@ function renderBookmarks() {
     <div class="page">
       ${navBar('bookmarks')}
       <div class="page-header">
-        <h1 class="page-title">★ 북마크 (${data.bookmarks.length})</h1>
+        <h1 class="page-title">${ic('star', 'ic-lg')}<span>북마크 (${data.bookmarks.length})</span></h1>
         <div style="display:flex;gap:8px;">
           <input class="input" id="bm-search" placeholder="북마크 검색..." value="${esc(searchFilter)}">
-          <button class="btn btn-primary" id="bm-add">+ 북마크 추가</button>
+          <button class="btn btn-primary" id="bm-add">${ic('plus', 'ic-sm')}<span>북마크 추가</span></button>
         </div>
       </div>
       <div class="panel" id="bm-list"></div>
@@ -426,7 +469,7 @@ function renderHistory() {
     <div class="page">
       ${navBar('history')}
       <div class="page-header">
-        <h1 class="page-title">🕒 방문 기록 (${data.history.length})</h1>
+        <h1 class="page-title">${ic('clock', 'ic-lg')}<span>방문 기록 (${data.history.length})</span></h1>
         <div style="display:flex;gap:8px;">
           <input class="input" id="h-search" placeholder="기록 검색..." value="${esc(searchFilter)}">
           <button class="btn btn-danger" onclick="post('clear_history')">전체 삭제</button>
@@ -474,7 +517,7 @@ function renderDownloads() {
     <div class="page">
       ${navBar('downloads')}
       <div class="page-header">
-        <h1 class="page-title">⬇ 다운로드 (${data.downloads.length})</h1>
+        <h1 class="page-title">${ic('download', 'ic-lg')}<span>다운로드 (${data.downloads.length})</span></h1>
         <button class="btn btn-ghost" onclick="post('clear_downloads')">완료 항목 정리</button>
       </div>
       <div class="panel" id="d-list"></div>
@@ -525,15 +568,15 @@ function renderSettings() {
     <div class="page">
       ${navBar('settings')}
       <div class="page-header">
-        <h1 class="page-title">⚙ CrBrowser 설정</h1>
+        <h1 class="page-title">${ic('settings', 'ic-lg')}<span>CrBrowser 설정</span></h1>
         <div style="display:flex;align-items:center;gap:10px;">
           <span style="color:var(--muted);font-size:13px;">Rust + WebView2 · v${esc(data.version)}</span>
-          <button class="btn btn-primary" onclick="post('check_update')">🔄 업데이트 확인</button>
+          <button class="btn btn-primary" onclick="post('check_update')">${ic('update', 'ic-sm')}<span>업데이트 확인</span></button>
         </div>
       </div>
 
       <div class="panel">
-        <h2>검색 및 시작</h2>
+        <h2>${ic('search', 'ic-md')}<span>검색 및 시작</span></h2>
         <div class="row">
           <div class="row-info"><div class="row-title">기본 검색 엔진</div><div class="row-sub">Alt+S 로 Google ↔ Naver 빠른 전환 가능</div></div>
           <select class="input" id="s-engine">
@@ -569,7 +612,7 @@ function renderSettings() {
       </div>
 
       <div class="panel">
-        <h2>외관 · 테마</h2>
+        <h2>${ic('palette', 'ic-md')}<span>외관 · 테마</span></h2>
         <div class="row">
           <div class="row-info"><div class="row-title">테마</div></div>
           <select class="input" id="s-theme">
@@ -595,7 +638,7 @@ function renderSettings() {
       </div>
 
       <div class="panel">
-        <h2>🛡 광고 · 트래커 · 팝업 차단</h2>
+        <h2>${ic('shield', 'ic-md')}<span>광고 · 트래커 · 팝업 차단</span></h2>
         <div class="row">
           <div class="row-info"><div class="row-title">내장 광고 및 트래커 차단기</div><div class="row-sub">네트워크 요청 단계 + 화면 광고 요소 숨김 (누적 ${(s.ads_blocked_total||0).toLocaleString()}개 차단)</div></div>
           <label class="switch"><input type="checkbox" id="s-adblock" ${s.adblock_enabled?'checked':''}><span class="slider"></span></label>
@@ -609,7 +652,7 @@ function renderSettings() {
       </div>
 
       <div class="panel">
-        <h2>⚡ 성능 · 메모리 · 개인정보</h2>
+        <h2>${ic('zap', 'ic-md')}<span>성능 · 메모리 · 개인정보</span></h2>
         <div class="row">
           <div class="row-info"><div class="row-title">백그라운드 탭 자동 절전</div><div class="row-sub">사용하지 않는 탭의 RAM/CPU를 자동으로 절약합니다</div></div>
           <select class="input" id="s-sleep">
@@ -630,7 +673,7 @@ function renderSettings() {
       </div>
 
       <div class="panel">
-        <h2>⌨ 단축키 안내</h2>
+        <h2>${ic('keyboard', 'ic-md')}<span>단축키 안내</span></h2>
         <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px;font-size:12.5px;">
           <div><span class="kbd">Ctrl+T</span> 새 탭</div>
           <div><span class="kbd">Ctrl+W</span> 탭 닫기</div>
@@ -678,7 +721,7 @@ function renderSettings() {
       sp.className = 'tag';
       sp.textContent = h;
       const btn = document.createElement('button');
-      btn.textContent = '✕';
+      btn.innerHTML = ic('x', 'ic-sm');
       btn.onclick = () => post('remove_adblock_whitelist', { host: h });
       sp.appendChild(btn);
       wlAd.appendChild(sp);
@@ -691,7 +734,7 @@ function renderSettings() {
       sp.className = 'tag';
       sp.textContent = h;
       const btn = document.createElement('button');
-      btn.textContent = '✕';
+      btn.innerHTML = ic('x', 'ic-sm');
       btn.onclick = () => post('remove_popup_whitelist', { host: h });
       sp.appendChild(btn);
       wlPop.appendChild(sp);
@@ -704,9 +747,15 @@ function renderChangelog() {
   document.getElementById('app').innerHTML = `
     <div class="page">
       ${navBar('changelog')}
-      <h1 class="page-title" style="margin-bottom:20px;">🚀 CrBrowser 업데이트 로그</h1>
+      <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.0.1 (최신)</h2>
+        <h2>v2.0.2 (최신)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>전체 UI 아이콘 벡터(SVG) 전면 교체</b>: 메뉴(⋮), 탭 우클릭 메뉴, 주소창 자동완성, 탭 음소거/닫기/모바일 배지, 페이지 찾기, 새 탭·북마크·방문기록·다운로드·설정·업데이트 로그의 이모지를 깔끔한 선형 SVG 아이콘으로 통일
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.0.1</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>CrBrowser</b> 정식 리브랜딩 및 2.5 MB 경량 한국어 설치파일(Inno Setup) 패키징<br>
           • <b>GitHub Releases 자동 업데이트</b> 탑재 (시작 시 백그라운드 체크 + 설정/메뉴 수동 확인 + 원클릭 자동 다운로드·설치)<br>

@@ -149,29 +149,38 @@
     font-size: 12px;
     font-weight: 500;
   }
+  .tab-mobile {
+    width: 14px; height: 14px; flex-shrink: 0;
+    display: none; align-items: center; justify-content: center;
+    color: var(--accent);
+  }
+  .tab-mobile svg { width: 12px; height: 12px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .tab-audio {
     width: 18px; height: 18px; border-radius: 50%;
     border: 0; background: transparent; color: var(--accent);
     display: flex; align-items: center; justify-content: center;
-    cursor: pointer; padding: 0; flex-shrink: 0; font-size: 11px;
+    cursor: pointer; padding: 0; flex-shrink: 0;
   }
+  .tab-audio svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .tab-audio:hover { background: rgba(255,255,255,0.12); }
   .tab-close {
     width: 18px; height: 18px; border-radius: 50%;
     border: 0; background: transparent; color: var(--text-muted);
     display: flex; align-items: center; justify-content: center;
-    cursor: pointer; padding: 0; flex-shrink: 0; font-size: 11px;
-    opacity: 0.7;
+    cursor: pointer; padding: 0; flex-shrink: 0;
+    opacity: 0.72;
   }
+  .tab-close svg { width: 11px; height: 11px; stroke: currentColor; fill: none; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
   .tab-close:hover { background: rgba(255,255,255,0.14); color: var(--text); opacity: 1; }
 
   #btn-new-tab {
     align-self: center;
     width: 28px; height: 28px; margin-left: 4px;
     border: 0; border-radius: 8px; background: transparent; color: var(--text-muted);
-    font-size: 17px; line-height: 1; cursor: pointer; flex-shrink: 0;
+    cursor: pointer; flex-shrink: 0;
     display: flex; align-items: center; justify-content: center;
   }
+  #btn-new-tab svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   #btn-new-tab:hover { background: var(--bg-tab-hover); color: var(--text); }
 
   #drag-region {
@@ -336,7 +345,9 @@
     height: 28px; padding: 0 9px; border-radius: 7px; border: 0;
     background: rgba(255,255,255,0.08); color: var(--text);
     font-size: 12px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   }
+  .find-btn svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .find-btn:hover { background: rgba(255,255,255,0.16); }
 
   /* Toast */
@@ -367,7 +378,9 @@
   <div id="tabstrip">
     <div id="incognito-badge" class="incognito-pill" style="display:none">시크릿</div>
     <div id="tabs-wrap"></div>
-    <button id="btn-new-tab" title="새 탭 (Ctrl+T)">+</button>
+    <button id="btn-new-tab" title="새 탭 (Ctrl+T)">
+      <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    </button>
     <div id="drag-region"></div>
     <div id="win-controls">
       <button id="btn-pin-top" class="win-btn" title="창 항상 위 (Alt+T)">
@@ -434,9 +447,9 @@
   <div id="find-bar" class="hidden">
     <span style="color:var(--text-muted);font-size:12px;">페이지에서 찾기</span>
     <input id="find-input" type="text" placeholder="검색어 입력 (Enter / Shift+Enter)">
-    <button id="find-prev" class="find-btn">▲ 이전</button>
-    <button id="find-next" class="find-btn">▼ 다음</button>
-    <button id="find-close" class="find-btn">✕</button>
+    <button id="find-prev" class="find-btn"><svg viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>이전</button>
+    <button id="find-next" class="find-btn"><svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>다음</button>
+    <button id="find-close" class="find-btn" title="닫기"><svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
   </div>
 
   <div id="toast"></div>
@@ -462,7 +475,11 @@ function faviconForUrl(url) {
   return '';
 }
 
-const GLOBE_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/></svg>';
+const GLOBE_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18"/><path d="M12 3a15 15 0 0 0 0 18"/></svg>';
+const CLOSE_SVG = '<svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+const VOL_ON_SVG = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+const VOL_OFF_SVG = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+const MOBILE_SVG = '<svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>';
 const tabNodes = new Map();
 let lastFocusedTabId = null;
 let lastBookmarksJson = '';
@@ -477,6 +494,12 @@ function createTabElement(id) {
   icon.className = 'tab-icon';
   icon.innerHTML = GLOBE_SVG;
   el.appendChild(icon);
+
+  const mobileBadge = document.createElement('span');
+  mobileBadge.className = 'tab-mobile';
+  mobileBadge.title = '모바일 뷰';
+  mobileBadge.innerHTML = MOBILE_SVG;
+  el.appendChild(mobileBadge);
 
   const title = document.createElement('span');
   title.className = 'tab-title';
@@ -496,7 +519,7 @@ function createTabElement(id) {
   const closeBtn = document.createElement('button');
   closeBtn.className = 'tab-close';
   closeBtn.draggable = false;
-  closeBtn.textContent = '✕';
+  closeBtn.innerHTML = CLOSE_SVG;
   closeBtn.title = '탭 닫기 (Ctrl+W)';
   closeBtn.addEventListener('mousedown', (e) => {
     if (e.button === 0) {
@@ -554,7 +577,7 @@ function createTabElement(id) {
     }
   });
 
-  el._refs = { icon, title, audioBtn, closeBtn, iconKey: '' };
+  el._refs = { icon, mobileBadge, title, audioBtn, closeBtn, iconKey: '', audioKey: '' };
   return el;
 }
 
@@ -598,14 +621,19 @@ function updateTabElement(el, t, splitActive) {
     }
   }
 
+  r.mobileBadge.style.display = (!t.pinned && t.mobile_view) ? 'inline-flex' : 'none';
   r.title.style.display = t.pinned ? 'none' : '';
-  const displayTitle = (t.mobile_view ? '📱 ' : '') + (t.title || '새 탭');
+  const displayTitle = t.title || '새 탭';
   if (r.title.textContent !== displayTitle) r.title.textContent = displayTitle;
 
   const showAudio = !t.pinned && (t.audible || t.muted);
   r.audioBtn.style.display = showAudio ? 'flex' : 'none';
   if (showAudio) {
-    r.audioBtn.textContent = t.muted ? '🔇' : '🔊';
+    const audioKey = t.muted ? 'muted' : 'audible';
+    if (r.audioKey !== audioKey) {
+      r.audioKey = audioKey;
+      r.audioBtn.innerHTML = t.muted ? VOL_OFF_SVG : VOL_ON_SVG;
+    }
     r.audioBtn.title = t.muted ? '음소거 해제' : '음소거';
   }
   r.closeBtn.style.display = t.pinned ? 'none' : 'flex';
