@@ -1415,7 +1415,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.0.4 (최신)</h2>
+        <h2>v2.0.5 (최신)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>중간 멈춤(프리징/스터터) 근본 해결</b>: 모든 리소스 요청마다 UI 스레드를 멈추던 <code>WebResourceRequested("*")</code> 동기 IPC 훅 제거 (100% Chromium 네이티브 CDP 차단 유지)<br>
+          • <b>비동기 백그라운드 디스크 쓰기</b>: 방문 기록·세션·설정 JSON 저장을 전용 백그라운드 스레드로 분리해 페이지 이동 시 NTFS/Defender I/O 지연 제거<br>
+          • <b>UI 상태 IPC 병합(Coalescing) 및 CDP 캐싱</b>: 다량 광고 차단·로딩 버스트 시 UI 갱신 병합(24ms) + 페이지 이동마다 25KB CDP 규칙 중복 전송 제거
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.0.4</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>우클릭 메뉴 전면 정리</b>: Edge 기본 잡동사니·중복 항목 제거 + 링크/검색 항목을 Chrome식 상단 위치로 이동 + <code>CrBrowser 도구 ▸</code> 서브메뉴로 깔끔하게 통합<br>
           • <b>AdBlock 100% 보강</b>: <code>document_start</code> 조기 코스메틱 주입(깜빡임 제거) + <code>/pagead.js</code> 등 추가 패턴 차단<br>

@@ -31,7 +31,6 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
     COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE, COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
@@ -46,14 +45,12 @@ use webview2_com::{
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
     StateChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
-    WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
-    ZoomFactorChangedEventHandler,
+    WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
 use windows::core::{s, w, Interface, PCWSTR, PWSTR};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::WinRT::EventRegistrationToken;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONWARNING, MB_YESNO};
 
 const MOBILE_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36";
@@ -92,22 +89,6 @@ const VIDEO_PIP_JS: &str = r#"
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn make_mem_response(
-    env: &ICoreWebView2Environment,
-    body: &[u8],
-    status: i32,
-    reason: &str,
-    headers: &str,
-) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2WebResourceResponse> {
-    unsafe {
-        let stream = SHCreateMemStream(Some(body))?;
-        let r_w = to_wide(reason);
-        let h_w = to_wide(headers);
-        env.CreateWebResourceResponse(&stream, status, PCWSTR(r_w.as_ptr()), PCWSTR(h_w.as_ptr()))
-            .ok()
-    }
 }
 
 fn theme_bg_color(app: &BrowserApp) -> COREWEBVIEW2_COLOR {
@@ -239,8 +220,27 @@ fn should_enable_adblock_for_url(app: &BrowserApp, url: &str) -> bool {
     true
 }
 
+fn sync_tab_adblock_if_changed(app: &BrowserApp, tab_id: u64, wv: &ICoreWebView2, desired: bool) {
+    let changed = {
+        let mut st = app.state.borrow_mut();
+        if let Some(tab) = st.tab_by_id_mut(tab_id) {
+            if tab.cdp_adblock_active == Some(desired) {
+                false
+            } else {
+                tab.cdp_adblock_active = Some(desired);
+                true
+            }
+        } else {
+            false
+        }
+    };
+    if changed {
+        sync_tab_adblock_cdp(wv, desired);
+    }
+}
+
 fn sync_adblock_to_all_tabs(app: &BrowserApp) {
-    let items: Vec<(ICoreWebView2, bool)> = {
+    let items: Vec<(u64, ICoreWebView2, bool)> = {
         let st = app.state.borrow();
         let enabled_global = st.storage.settings.adblock_enabled;
         let wl = st.storage.settings.adblock_whitelist.clone();
@@ -254,12 +254,12 @@ fn sync_adblock_to_all_tabs(app: &BrowserApp) {
                     && adblock::extract_host(&t.url)
                         .map(|h| !adblock::is_host_whitelisted(&h, &wl))
                         .unwrap_or(true);
-                Some((wv, en))
+                Some((t.id, wv, en))
             })
             .collect()
     };
-    for (wv, en) in items {
-        sync_tab_adblock_cdp(&wv, en);
+    for (id, wv, en) in items {
+        sync_tab_adblock_if_changed(app, id, &wv, en);
     }
 }
 
@@ -788,9 +788,6 @@ fn configure_content_webview(
             );
         }
 
-        // Intercept ALL resource requests for ad/tracker blocking!
-        let _ = wv.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-
         // Early document_start cosmetic adblock CSS injection (prevents ad flicker before DOMContentLoaded)
         let early_css_js = format!(
             "if (location.hostname !== 'cbrowser.example') {{ {} }}",
@@ -800,9 +797,8 @@ fn configure_content_webview(
         let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(early_w.as_ptr()), None);
     }
 
-    // 0. Native Chromium CDP Network Blocker (`net::ERR_BLOCKED_BY_CLIENT`)
-    //    Aborts ad/tracker requests at the Chromium network layer so no-cors fetch(),
-    //    <script>, <img>, XHR, and sendBeacon are genuinely blocked (not 204 success).
+    // 1. Native Chromium CDP Network Blocker (`net::ERR_BLOCKED_BY_CLIENT`)
+    //    Runs 100% inside Chromium's network process with ZERO per-request UI-thread IPC stalls!
     {
         let initial_url = app
             .state
@@ -811,7 +807,7 @@ fn configure_content_webview(
             .map(|t| t.url.clone())
             .unwrap_or_default();
         let init_en = should_enable_adblock_for_url(app, &initial_url);
-        sync_tab_adblock_cdp(&wv, init_en);
+        sync_tab_adblock_if_changed(app, tab_id, &wv, init_en);
 
         if let Ok(receiver) = unsafe { wv.GetDevToolsProtocolEventReceiver(w!("Network.loadingFailed")) } {
             let app_c = Rc::clone(app);
@@ -849,80 +845,6 @@ fn configure_content_webview(
             unsafe {
                 let _ = receiver.add_DevToolsProtocolEventReceived(&handler, &mut token);
             }
-        }
-    }
-
-    // 1. WebResourceRequested (Second-layer Network Ad/Tracker Blocker)
-    {
-        let app_c = Rc::clone(app);
-        let mut token = EventRegistrationToken::default();
-        let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-            let Some(args) = args else { return Ok(()) };
-            let req = unsafe { args.Request()? };
-            let mut uri_raw = PWSTR::null();
-            unsafe {
-                req.Uri(&mut uri_raw)?;
-            }
-            let uri = take_pwstr(uri_raw);
-
-            // Never intercept internal virtual host pages
-            if uri.starts_with(pages::INTERNAL_HOST) {
-                return Ok(());
-            }
-
-            // Network-level Ad & Tracker Blocker
-            let should_blk = {
-                let st = app_c.state.borrow();
-                if !st.storage.settings.adblock_enabled {
-                    false
-                } else {
-                    let page_url = st
-                        .tab_by_id(tab_id)
-                        .map(|t| t.url.clone())
-                        .unwrap_or_default();
-                    let page_host = adblock::extract_host(&page_url);
-                    adblock::should_block(
-                        &uri,
-                        page_host.as_deref(),
-                        &st.storage.settings.adblock_whitelist,
-                    )
-                }
-            };
-
-            if should_blk {
-                let env_opt = app_c.env.borrow().clone();
-                if let Some(env) = env_opt {
-                    if let Some(resp) = make_mem_response(
-                        &env,
-                        b"",
-                        403,
-                        "Blocked by CrBrowser Adblock",
-                        "Content-Type: text/plain",
-                    ) {
-                        unsafe {
-                            let _ = args.SetResponse(&resp);
-                        }
-                    }
-                }
-                let updated = {
-                    let mut st = app_c.state.borrow_mut();
-                    st.storage.settings.ads_blocked_total =
-                        st.storage.settings.ads_blocked_total.saturating_add(1);
-                    if let Some(tab) = st.tab_by_id_mut(tab_id) {
-                        tab.ads_blocked = tab.ads_blocked.saturating_add(1);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if updated {
-                    push_ui_state(&app_c);
-                }
-            }
-            Ok(())
-        }));
-        unsafe {
-            let _ = wv.add_WebResourceRequested(&handler, &mut token);
         }
     }
 
@@ -976,7 +898,7 @@ fn configure_content_webview(
             if let Some(is_int) = next_internal {
                 apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, is_int);
                 let ad_en = should_enable_adblock_for_url(&app_c, &uri);
-                sync_tab_adblock_cdp(&wv_c, ad_en);
+                sync_tab_adblock_if_changed(&app_c, tab_id, &wv_c, ad_en);
             }
             push_ui_state(&app_c);
             Ok(())
@@ -1034,7 +956,13 @@ fn configure_content_webview(
             };
 
             if is_internal {
-                push_internal_page_data(&app_c, &wv_c);
+                let is_code = app_c
+                    .state
+                    .borrow()
+                    .tab_by_id(tab_id)
+                    .map(|t| t.url.contains("crbrowser://code"))
+                    .unwrap_or(false);
+                push_internal_page_data(&app_c, &wv_c, is_code);
             } else {
                 unsafe {
                     if apply_adblock {
@@ -1152,7 +1080,7 @@ fn configure_content_webview(
             }
 
             if pages::is_internal_url(&display_url) {
-                push_internal_page_data(&app_c, &wv_c);
+                push_internal_page_data(&app_c, &wv_c, display_url.contains("crbrowser://code"));
             }
 
             app_c.update_window_title();
@@ -1191,7 +1119,7 @@ fn configure_content_webview(
                     st.save_session();
                 }
                 if pages::is_internal_url(&display) {
-                    push_internal_page_data(&app_c, &wv_c);
+                    push_internal_page_data(&app_c, &wv_c, display.contains("crbrowser://code"));
                 }
                 app_c.update_window_title();
                 push_ui_state(&app_c);
@@ -1514,11 +1442,12 @@ fn configure_content_webview(
             push_ui_state(&app_c);
             broadcast_internal_pages(&app_c);
 
-            // Progress listener
+            // Progress listener (throttled so fast downloads never saturate UI IPC)
             {
                 let app_p = Rc::clone(&app_c);
                 let id_p = dl_id.clone();
                 let mut tok_p = EventRegistrationToken::default();
+                let last_bcast = std::cell::Cell::new(0u64);
                 let h_bytes = BytesReceivedChangedEventHandler::create(Box::new(move |op_opt, _| {
                     if let Some(op) = op_opt {
                         let mut rec: i64 = 0;
@@ -1537,7 +1466,11 @@ fn configure_content_webview(
                             }
                         }
                         push_ui_state(&app_p);
-                        broadcast_internal_pages(&app_p);
+                        let now = now_millis();
+                        if now.saturating_sub(last_bcast.get()) >= 250 {
+                            last_bcast.set(now);
+                            broadcast_internal_pages(&app_p);
+                        }
                     }
                     Ok(())
                 }));
@@ -2275,10 +2208,33 @@ fn handle_shortcut(
     false
 }
 
+/// Coalesced UI state push: sends immediately when idle (0ms latency on clicks),
+/// and coalesces rapid bursts (e.g. 130 blocked ads / rapid page load events) into 24ms ticks.
 pub fn push_ui_state(app: &BrowserApp) {
+    let now = now_millis();
+    if !app.ui_push_pending.get() && now.saturating_sub(app.ui_last_push_ms.get()) >= 24 {
+        flush_ui_state_now(app);
+    } else if !app.ui_push_pending.get() {
+        app.ui_push_pending.set(true);
+        let hwnd = app.hwnd.get();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    hwnd,
+                    crate::window::TIMER_UI_PUSH,
+                    24,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+pub fn flush_ui_state_now(app: &BrowserApp) {
     let Some(wv) = app.chrome_wv.borrow().clone() else {
         return;
     };
+    app.ui_last_push_ms.set(now_millis());
     let snapshot = app.state.borrow().ui_snapshot();
     if let Ok(json_str) = serde_json::to_string(&json!({
         "type": "state",
@@ -2291,9 +2247,14 @@ pub fn push_ui_state(app: &BrowserApp) {
     }
 }
 
-fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2) {
+fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2, include_workspace: bool) {
     let payload = {
         let st = app.state.borrow();
+        let ws_files = if include_workspace {
+            st.storage.list_workspace_files()
+        } else {
+            Vec::new()
+        };
         json!({
             "type": "page_data",
             "settings": st.storage.settings,
@@ -2302,7 +2263,7 @@ fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2) {
             "speed_dial": st.storage.speed_dial,
             "downloads": st.storage.downloads,
             "userscripts": st.storage.userscripts,
-            "workspace_files": st.storage.list_workspace_files(),
+            "workspace_files": ws_files,
             "workspace_dir": st.storage.workspace_dir().to_string_lossy().to_string(),
             "incognito": st.storage.incognito,
             "version": crate::updater::APP_VERSION,
@@ -2317,16 +2278,19 @@ fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2) {
 }
 
 fn broadcast_internal_pages(app: &BrowserApp) {
-    let wvs: Vec<ICoreWebView2> = {
+    let targets: Vec<(ICoreWebView2, bool)> = {
         let st = app.state.borrow();
         st.tabs
             .iter()
             .filter(|t| pages::is_internal_url(&t.url))
-            .filter_map(|t| t.webview.clone())
+            .filter_map(|t| {
+                let wv = t.webview.clone()?;
+                Some((wv, t.url.contains("crbrowser://code")))
+            })
             .collect()
     };
-    for wv in wvs {
-        push_internal_page_data(app, &wv);
+    for (wv, is_code) in targets {
+        push_internal_page_data(app, &wv, is_code);
     }
 }
 
@@ -3887,13 +3851,11 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
     let action = v["action"].as_str().unwrap_or("");
     match action {
         "request_data" => {
-            let wv_opt = app
-                .state
-                .borrow()
-                .tab_by_id(tab_id)
-                .and_then(|t| t.webview.clone());
-            if let Some(wv) = wv_opt {
-                push_internal_page_data(app, &wv);
+            let target = app.state.borrow().tab_by_id(tab_id).and_then(|t| {
+                Some((t.webview.clone()?, t.url.contains("crbrowser://code")))
+            });
+            if let Some((wv, is_code)) = target {
+                push_internal_page_data(app, &wv, is_code);
             }
         }
         "navigate" => {

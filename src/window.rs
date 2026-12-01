@@ -41,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const TIMER_SLEEP_CHECK: usize = 1001;
+pub const TIMER_UI_PUSH: usize = 1002;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
 pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 2;
 pub const WM_APP_TRANSLATE_RESULT: u32 = WM_APP + 3;
@@ -68,6 +69,8 @@ pub struct BrowserApp {
     pub saved_placement: RefCell<Option<SavedPlacement>>,
     pub popup_no_activate: Cell<bool>,
     pub pending_close: RefCell<Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)>>,
+    pub ui_push_pending: Cell<bool>,
+    pub ui_last_push_ms: Cell<u64>,
 }
 
 impl BrowserApp {
@@ -87,6 +90,8 @@ impl BrowserApp {
             saved_placement: RefCell::new(None),
             popup_no_activate: Cell::new(false),
             pending_close: RefCell::new(Vec::new()),
+            ui_push_pending: Cell::new(false),
+            ui_last_push_ms: Cell::new(0),
         })
     }
 
@@ -1155,6 +1160,10 @@ unsafe extern "system" fn main_wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_SLEEP_CHECK {
                 webview::suspend_idle_tabs(&app);
+            } else if wparam.0 == TIMER_UI_PUSH {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_UI_PUSH);
+                app.ui_push_pending.set(false);
+                webview::flush_ui_state_now(&app);
             }
             LRESULT(0)
         }
@@ -1165,6 +1174,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
 
         WM_DESTROY => {
+            crate::storage::flush_disk_writes();
             app.state.borrow().storage.cleanup_incognito();
             // Drop the Rc stored in GWLP_USERDATA
             let ptr = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(

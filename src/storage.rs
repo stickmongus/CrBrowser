@@ -365,7 +365,7 @@ impl Storage {
 
     pub fn save_history(&self) {
         if !self.incognito {
-            write_json(&self.v2_dir.join("history.json"), &self.history);
+            write_json_compact(&self.v2_dir.join("history.json"), &self.history);
         }
     }
 
@@ -377,7 +377,7 @@ impl Storage {
 
     pub fn save_downloads(&self) {
         if !self.incognito {
-            write_json(&self.v2_dir.join("downloads.json"), &self.downloads);
+            write_json_compact(&self.v2_dir.join("downloads.json"), &self.downloads);
         }
     }
 
@@ -395,7 +395,7 @@ impl Storage {
 
     pub fn save_session(&self, session: &SessionData) {
         if !self.incognito {
-            write_json(&self.v2_dir.join("session.json"), session);
+            write_json_compact(&self.v2_dir.join("session.json"), session);
         }
     }
 
@@ -500,13 +500,68 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_str(&text).ok()
 }
 
+enum DiskJob {
+    Write(PathBuf, String),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+fn disk_writer() -> &'static std::sync::mpsc::Sender<DiskJob> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<DiskJob>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DiskJob>();
+        std::thread::spawn(move || {
+            use std::collections::HashMap;
+            while let Ok(first) = rx.recv() {
+                let mut pending: HashMap<PathBuf, String> = HashMap::new();
+                let mut flushers = Vec::new();
+                match first {
+                    DiskJob::Write(p, s) => {
+                        pending.insert(p, s);
+                    }
+                    DiskJob::Flush(ack) => flushers.push(ack),
+                }
+                // Coalesce any back-to-back writes to the same file before touching NTFS
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        DiskJob::Write(p, s) => {
+                            pending.insert(p, s);
+                        }
+                        DiskJob::Flush(ack) => flushers.push(ack),
+                    }
+                }
+                for (path, json) in pending {
+                    let tmp = path.with_extension("json.tmp");
+                    if fs::write(&tmp, &json).is_ok() {
+                        let _ = fs::rename(&tmp, &path);
+                    } else {
+                        let _ = fs::write(&path, &json);
+                    }
+                }
+                for ack in flushers {
+                    let _ = ack.send(());
+                }
+            }
+        });
+        tx
+    })
+}
+
+/// Blocks briefly on app exit until all background JSON writes have completed cleanly.
+pub fn flush_disk_writes() {
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+    if disk_writer().send(DiskJob::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_millis(1500));
+    }
+}
+
 fn write_json<T: Serialize>(path: &Path, val: &T) {
     if let Ok(json) = serde_json::to_string_pretty(val) {
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, &json).is_ok() {
-            let _ = fs::rename(&tmp, path);
-        } else {
-            let _ = fs::write(path, &json);
-        }
+        let _ = disk_writer().send(DiskJob::Write(path.to_path_buf(), json));
+    }
+}
+
+fn write_json_compact<T: Serialize>(path: &Path, val: &T) {
+    if let Ok(json) = serde_json::to_string(val) {
+        let _ = disk_writer().send(DiskJob::Write(path.to_path_buf(), json));
     }
 }

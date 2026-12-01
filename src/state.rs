@@ -44,6 +44,7 @@ pub struct Tab {
     pub last_active_ms: u64,
     pub suspended: bool,
     pub webview_creating: bool,
+    pub cdp_adblock_active: Option<bool>,
     pub controller: Option<ICoreWebView2Controller>,
     pub webview: Option<ICoreWebView2>,
 }
@@ -244,6 +245,7 @@ impl BrowserState {
             last_active_ms: now_millis(),
             suspended: false,
             webview_creating: false,
+            cdp_adblock_active: None,
             controller: None,
             webview: None,
         };
