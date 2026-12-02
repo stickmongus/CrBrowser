@@ -428,11 +428,11 @@ impl BrowserState {
                 .fold((0u64, 0u64), |(r, t), d| {
                     (r.saturating_add(d.received_bytes), t.saturating_add(d.total_bytes))
                 });
-            if tot > 0 {
-                Some(((rec.saturating_mul(100) / tot).min(100)) as u8)
-            } else {
-                Some(35)
-            }
+            Some(
+                rec.saturating_mul(100)
+                    .checked_div(tot)
+                    .map_or(35, |p| p.min(100) as u8),
+            )
         } else {
             None
         };

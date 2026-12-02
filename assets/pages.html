@@ -1636,7 +1636,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.1.4 (최신 · 5종 버그 수정 &amp; 안정성 폴리싱)</h2>
+        <h2>v2.1.5 (최신 · UTF-8 패닉 방지 &amp; 읽기 모드·QR·Clippy 무경고 정리)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>HTML 북마크 가져오기 UTF-8 패닉 수정</b>: 유니코드 대소문자 변환 시 바이트 길이 변화로 슬라이싱 패닉이 발생할 수 있던 문제를 <code>to_ascii_lowercase()</code>로 근본 해결<br>
+          • <b>읽기 모드(Reader Mode) 토글 정리 &amp; 원본 스크롤 복원</b>: 툴바 버튼 재클릭 종료 시에도 <code>Esc</code> 리스너와 원본 페이지의 <code>overflow</code> 스타일을 정확히 복원<br>
+          • <b>QR 코드 ISO 표준 4모듈 여백(Quiet Zone) 적용 &amp; <code>cargo clippy</code> 무경고 달성</b>: 스마트폰 카메라 인식률 개선 및 Rust 정적 분석 경고 0건 정리
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.1.4</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>사이드 패널 메모장 유실 방지</b>: 창 바깥 클릭·닫기(✕)·Esc·탭 전환 시 대기 중인 메모를 즉시 플러시해 마지막 타이핑까지 100% 보존<br>
           • <b>코드 에디터 단축키 &amp; 파일 관리 수정</b>: <code>crbrowser://code</code>에서 <code>Ctrl+F</code> 시 브라우저 검색 대신 에디터 찾기 바가 열리도록 수정, PC 로컬 파일 열기 시 워크스페이스 동일 파일명 덮어쓰기 방지 및 목록 제거 안전화, 마지막 에디터 탭 닫기 지원<br>

@@ -660,6 +660,7 @@ impl BrowserApp {
         webview::push_ui_state(self);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show_popup(
         &self,
         kind: PopupKind,
@@ -1021,6 +1022,8 @@ fn parse_hex_colorref(hex: &str) -> Option<COLORREF> {
 pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND)> {
     unsafe {
         let hinstance = GetModuleHandleW(None)?;
+        // Win32 MAKEINTRESOURCEW(1): integer resource ID for ICON 1 in assets/app.rc
+        #[allow(clippy::manual_dangling_ptr)]
         let hicon = LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default();
         let bg_brush = CreateSolidBrush(COLORREF(0x001E1918)); // #18191e (BGR)
 

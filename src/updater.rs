@@ -291,11 +291,10 @@ pub fn spawn_download_installer(
     std::thread::spawn(move || {
         let mut last_pct: u8 = 255;
         let outcome = match http_get_bytes(&download_url, false, |rec, tot| {
-            let pct = if tot > 0 {
-                ((rec.saturating_mul(100) / tot).min(99)) as u8
-            } else {
-                35
-            };
+            let pct = rec
+                .saturating_mul(100)
+                .checked_div(tot)
+                .map_or(35, |p| p.min(99) as u8);
             if pct != last_pct && (last_pct == 255 || pct >= last_pct.saturating_add(4)) {
                 last_pct = pct;
                 post_outcome(

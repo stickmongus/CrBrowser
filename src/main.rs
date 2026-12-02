@@ -35,10 +35,11 @@ fn main() {
 
     // Single-instance handoff: external links (Discord/Kakao/Default Browser) open as a new tab
     // in the already-running CrBrowser window instead of spawning duplicate windows!
-    if !incognito && !force_new_window {
-        if window::try_forward_to_existing_instance(initial_url.as_deref()) {
-            return;
-        }
+    if !incognito
+        && !force_new_window
+        && window::try_forward_to_existing_instance(initial_url.as_deref())
+    {
+        return;
     }
 
     unsafe {

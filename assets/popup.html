@@ -935,8 +935,8 @@ function renderQr(d) {
     const cv = wrap.querySelector('#qr-cv');
     const ctx = cv.getContext('2d');
     const n = mat.length;
-    const quiet = 2;
-    const cell = Math.floor(200 / (n + quiet * 2));
+    const quiet = 4;
+    const cell = Math.max(2, Math.floor(200 / (n + quiet * 2)));
     const total = cell * (n + quiet * 2);
     cv.width = total;
     cv.height = total;

@@ -120,9 +120,7 @@ pub fn clean_tracking_url(raw_url: &str) -> Option<String> {
         return None;
     }
     let mut parsed = Url::parse(raw_url).ok()?;
-    if parsed.query().is_none() {
-        return None;
-    }
+    parsed.query()?;
     // Keep `si` on Google auth / OAuth URLs where `si` may be session state
     let host = parsed.host_str().unwrap_or("").to_lowercase();
     let is_auth_host = host.contains("accounts.")
@@ -596,10 +594,13 @@ pub const INLINE_TRANSLATE_JS: &str = r##"
 /// Clean Reader Mode overlay script (toggles distraction-free article view with font/theme controls).
 pub const READER_MODE_JS: &str = r##"
 (function() {
+  if (typeof window.__crReaderClose === 'function') {
+    window.__crReaderClose();
+    return;
+  }
   const existing = document.getElementById('__cr_reader_root');
   if (existing) {
     existing.remove();
-    document.documentElement.style.overflow = '';
     return;
   }
 
@@ -709,6 +710,7 @@ pub const READER_MODE_JS: &str = r##"
   }
 
   root.append(bar, body);
+  const prevOverflow = document.documentElement.style.overflow;
   document.documentElement.appendChild(root);
   document.documentElement.style.overflow = 'hidden';
 
@@ -726,9 +728,11 @@ pub const READER_MODE_JS: &str = r##"
 
   const close = () => {
     root.remove();
-    document.documentElement.style.overflow = '';
+    document.documentElement.style.overflow = prevOverflow;
     window.removeEventListener('keydown', onKey, true);
+    delete window.__crReaderClose;
   };
+  window.__crReaderClose = close;
   const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
   window.addEventListener('keydown', onKey, true);
   bar.querySelector('#__cr_rd_close').onclick = close;

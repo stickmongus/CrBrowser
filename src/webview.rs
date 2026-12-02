@@ -808,7 +808,7 @@ fn configure_content_webview(
             .map(|t| t.url.clone())
             .unwrap_or_default();
         let init_en = should_enable_adblock_for_url(app, &initial_url);
-        sync_tab_adblock_if_changed(app, tab_id, &wv, init_en);
+        sync_tab_adblock_if_changed(app, tab_id, wv, init_en);
 
         if let Ok(receiver) = unsafe { wv.GetDevToolsProtocolEventReceiver(w!("Network.loadingFailed")) } {
             let app_c = Rc::clone(app);

@@ -362,7 +362,8 @@ impl Storage {
 
     pub fn import_bookmarks_html(&mut self, path: &Path) -> Result<usize, String> {
         let html = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let lower = html.to_lowercase();
+        // ASCII-only lowercasing preserves exact UTF-8 byte indices so slicing `html` never panics!
+        let lower = html.to_ascii_lowercase();
         let mut added = 0usize;
         let mut idx = 0usize;
         let now = now_millis();
@@ -609,7 +610,7 @@ impl Storage {
                 },
             );
         }
-        self.history.sort_by(|a, b| b.visited_at.cmp(&a.visited_at));
+        self.history.sort_by_key(|a| std::cmp::Reverse(a.visited_at));
         if self.history.len() > 2000 {
             self.history.truncate(2000);
         }
