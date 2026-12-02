@@ -865,16 +865,30 @@ fn configure_content_webview(
                 }
             };
             // ClearURLs: strip tracking query parameters (utm_*, fbclid, gclid, si, etc.) before loading
-            let clear_urls_on = app_c.state.borrow().storage.settings.ext_clear_urls;
+            // Guard against servers that redirect back with tracking params to prevent infinite loops!
+            let (clear_urls_on, prev_cleaned) = {
+                let st = app_c.state.borrow();
+                (
+                    st.storage.settings.ext_clear_urls,
+                    st.tab_by_id(tab_id).and_then(|t| t.last_cleaned_url.clone()),
+                )
+            };
             if clear_urls_on {
                 if let Some(cleaned) = extensions::clean_tracking_url(&uri) {
-                    if cleaned != uri {
+                    if cleaned != uri && prev_cleaned.as_deref() != Some(cleaned.as_str()) {
+                        if let Some(tab) = app_c.state.borrow_mut().tab_by_id_mut(tab_id) {
+                            tab.last_cleaned_url = Some(cleaned.clone());
+                        }
                         unsafe {
                             let _ = args.SetCancel(true);
                             let cw = to_wide(&cleaned);
                             let _ = wv_c.Navigate(PCWSTR(cw.as_ptr()));
                         }
                         return Ok(());
+                    }
+                } else if prev_cleaned.is_some() && prev_cleaned.as_deref() != Some(uri.as_str()) {
+                    if let Some(tab) = app_c.state.borrow_mut().tab_by_id_mut(tab_id) {
+                        tab.last_cleaned_url = None;
                     }
                 }
             }
@@ -4201,12 +4215,14 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             app.open_path_in_shell(&dir, false);
         }
         "screenshot_visible" => {
-            if let Some(id) = app.state.borrow().focused_tab_id() {
+            let focused = app.state.borrow().focused_tab_id();
+            if let Some(id) = focused {
                 capture_tab_screenshot(app, id, false);
             }
         }
         "screenshot_full" => {
-            if let Some(id) = app.state.borrow().focused_tab_id() {
+            let focused = app.state.borrow().focused_tab_id();
+            if let Some(id) = focused {
                 capture_tab_screenshot(app, id, true);
             }
         }

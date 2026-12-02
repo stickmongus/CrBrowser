@@ -8,8 +8,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -86,6 +86,7 @@ where
         if h_session.is_null() {
             return Err("WinHttpOpen 실패".to_string());
         }
+        let _ = WinHttpSetTimeouts(h_session, 10_000, 10_000, 15_000, 30_000);
 
         let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), port, 0);
         if h_connect.is_null() {
@@ -137,17 +138,27 @@ where
             std::ptr::null_mut(),
         );
 
-        let mut total_bytes: u32 = 0;
-        let mut cl_len = std::mem::size_of::<u32>() as u32;
-        let _ = WinHttpQueryHeaders(
+        let mut cl_buf = [0u16; 32];
+        let mut cl_bytes = (cl_buf.len() * 2) as u32;
+        let total = if WinHttpQueryHeaders(
             h_request,
-            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_QUERY_CONTENT_LENGTH,
             PCWSTR::null(),
-            Some(&mut total_bytes as *mut u32 as *mut std::ffi::c_void),
-            &mut cl_len,
+            Some(cl_buf.as_mut_ptr() as *mut std::ffi::c_void),
+            &mut cl_bytes,
             std::ptr::null_mut(),
-        );
-        let total = total_bytes as u64;
+        )
+        .is_ok()
+        {
+            let chars = (cl_bytes as usize / 2).min(cl_buf.len());
+            String::from_utf16_lossy(&cl_buf[..chars])
+                .trim_matches('\0')
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         let mut out = Vec::new();
         loop {
@@ -228,6 +239,23 @@ pub fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
+fn post_outcome(hwnd_raw: isize, msg_id: u32, outcome: UpdateCheckOutcome) {
+    let boxed = Box::new(outcome);
+    let ptr = Box::into_raw(boxed);
+    unsafe {
+        if PostMessageW(
+            HWND(hwnd_raw as *mut std::ffi::c_void),
+            msg_id,
+            WPARAM(0),
+            LPARAM(ptr as isize),
+        )
+        .is_err()
+        {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
 pub fn spawn_update_check(hwnd: HWND, msg_id: u32, manual: bool, delay_ms: u64) {
     let hwnd_raw = hwnd.0 as isize;
     std::thread::spawn(move || {
@@ -239,16 +267,7 @@ pub fn spawn_update_check(hwnd: HWND, msg_id: u32, manual: bool, delay_ms: u64) 
             Ok(None) => UpdateCheckOutcome::UpToDate { manual },
             Err(reason) => UpdateCheckOutcome::Failed { manual, reason },
         };
-        let boxed = Box::new(outcome);
-        let ptr = Box::into_raw(boxed) as isize;
-        unsafe {
-            let _ = PostMessageW(
-                HWND(hwnd_raw as *mut std::ffi::c_void),
-                msg_id,
-                WPARAM(0),
-                LPARAM(ptr),
-            );
-        }
+        post_outcome(hwnd_raw, msg_id, outcome);
     });
 }
 
@@ -270,20 +289,15 @@ pub fn spawn_download_installer(
             };
             if pct != last_pct && (last_pct == 255 || pct >= last_pct.saturating_add(4)) {
                 last_pct = pct;
-                let boxed = Box::new(UpdateCheckOutcome::DownloadProgress {
-                    percent: pct,
-                    received: rec,
-                    total: tot,
-                });
-                let ptr = Box::into_raw(boxed) as isize;
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(hwnd_raw as *mut std::ffi::c_void),
-                        msg_id,
-                        WPARAM(0),
-                        LPARAM(ptr),
-                    );
-                }
+                post_outcome(
+                    hwnd_raw,
+                    msg_id,
+                    UpdateCheckOutcome::DownloadProgress {
+                        percent: pct,
+                        received: rec,
+                        total: tot,
+                    },
+                );
             }
         }) {
             Ok(bytes) if bytes.len() > 100_000 => {
@@ -307,15 +321,6 @@ pub fn spawn_download_installer(
                 fallback_url,
             },
         };
-        let boxed = Box::new(outcome);
-        let ptr = Box::into_raw(boxed) as isize;
-        unsafe {
-            let _ = PostMessageW(
-                HWND(hwnd_raw as *mut std::ffi::c_void),
-                msg_id,
-                WPARAM(0),
-                LPARAM(ptr),
-            );
-        }
+        post_outcome(hwnd_raw, msg_id, outcome);
     });
 }

@@ -293,7 +293,20 @@
   }
   .ide-tab.active { background: #1e1e1e; color: #fff; border-top: 2px solid var(--accent); }
   [data-theme="light"] .ide-tab.active { background: #ffffff; color: #111827; }
+  .ide-tab-x {
+    width: 16px; height: 16px; border: 0; border-radius: 4px; background: transparent;
+    color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    padding: 0; opacity: 0.65;
+  }
+  .ide-tab-x:hover { background: rgba(255,255,255,0.14); color: var(--text); opacity: 1; }
   .ide-dirty { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+  .cmd-list { display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; }
+  .cmd-item {
+    width: 100%; border: 0; border-radius: 8px; padding: 8px 10px;
+    background: transparent; color: var(--text); cursor: pointer; font-family: inherit;
+    font-size: 13px; display: flex; align-items: center; justify-content: space-between; text-align: left;
+  }
+  .cmd-item:hover { background: rgba(79,140,255,0.18); }
 
   .ide-editor-wrap {
     flex: 1; position: relative; display: flex; min-height: 0; overflow: hidden;
@@ -1124,21 +1137,29 @@ window.addEventListener('message', (ev) => {
   }
 });
 
-function renderCodeEditor() {
+function renderCodeEditor(forceRebuild = false) {
   document.title = '코드 에디터 (VS Code)';
   const incoming = data.workspace_files || [];
-  // Sync files from disk without clobbering dirty edits
-  const diskNames = new Set(incoming.map(f => f.name));
-  for (const f of incoming) {
-    if (!ideState.dirty.has(f.name)) {
-      ideState.files.set(f.name, f.content);
+  // Sync clean files from disk without clobbering dirty edits
+  if (incoming.length > 0) {
+    const diskNames = new Set(incoming.map(f => f.name));
+    for (const f of incoming) {
+      if (!ideState.dirty.has(f.name)) {
+        ideState.files.set(f.name, f.content);
+      }
+    }
+    for (const existing of [...ideState.files.keys()]) {
+      if (!diskNames.has(existing) && !ideState.dirty.has(existing)) {
+        ideState.files.delete(existing);
+      }
     }
   }
-  for (const existing of [...ideState.files.keys()]) {
-    if (!diskNames.has(existing) && !ideState.dirty.has(existing)) {
-      ideState.files.delete(existing);
-    }
+  // Never wipe the live editor DOM (preserves cursor, selection & scroll!) when background broadcasts arrive
+  if (ideState.mounted && !forceRebuild && document.getElementById('ide-ta')) {
+    return;
   }
+  ideState.mounted = true;
+
   if (!ideState.activeFile || !ideState.files.has(ideState.activeFile)) {
     ideState.activeFile = ideState.files.has('index.html') ? 'index.html' : [...ideState.files.keys()][0] || null;
   }
@@ -1161,6 +1182,7 @@ function renderCodeEditor() {
           <button class="ide-btn" onclick="post('navigate',{input:'crbrowser://extensions'})">${ic('puzzle', 'ic-sm')}<span>확장 기능</span></button>
         </div>
         <div class="ide-top-actions">
+          <button class="ide-btn" id="ide-cmd" title="명령 팔레트 (Ctrl+Shift+P)">${ic('search', 'ic-sm')}<span>명령 팔레트</span></button>
           <button class="ide-btn" id="ide-save">${ic('save', 'ic-sm')}<span>저장 (Ctrl+S)</span></button>
           <button class="ide-btn" id="ide-to-us">${ic('puzzle', 'ic-sm')}<span>사용자 스크립트로 등록</span></button>
           <button class="ide-btn" id="ide-folder">${ic('folder', 'ic-sm')}<span>폴더 열기</span></button>
@@ -1191,10 +1213,11 @@ function renderCodeEditor() {
         <section class="ide-center">
           <div class="ide-tabs">
             ${ideState.openTabs.map(n => `
-              <button class="ide-tab ${n===activeName?'active':''}" data-tab="${esc(n)}">
+              <div class="ide-tab ${n===activeName?'active':''}" data-tab="${esc(n)}">
                 <span>${esc(n)}</span>
                 ${ideState.dirty.has(n) ? '<span class="ide-dirty"></span>' : ''}
-              </button>
+                <button class="ide-tab-x" data-close-tab="${esc(n)}" title="탭 닫기">${ic('x', 'ic-sm')}</button>
+              </div>
             `).join('')}
           </div>
           <div class="ide-editor-wrap">
@@ -1306,6 +1329,9 @@ function renderCodeEditor() {
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       saveActive(false);
+    } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
+      e.preventDefault();
+      openCommandPalette();
     } else if ((e.ctrlKey || e.metaKey) && e.key === '/') {
       e.preventDefault();
       const s = ta.selectionStart;
@@ -1322,6 +1348,40 @@ function renderCodeEditor() {
     }
   });
 
+  const openCommandPalette = () => {
+    const cmds = [
+      { label: '파일 저장', key: 'Ctrl+S', run: () => saveActive(false) },
+      { label: '새 파일 만들기', key: '', run: () => document.getElementById('ide-new-file')?.click() },
+      { label: '미리보기 실행 / 새로고침', key: '', run: () => { saveActive(true); refreshPreview(); } },
+      { label: '미리보기 패널 표시/숨김', key: '', run: () => { ideState.showPreview = !ideState.showPreview; renderCodeEditor(true); } },
+      { label: '콘솔 출력 지우기', key: '', run: () => document.getElementById('ide-clear-log')?.click() },
+      { label: '현재 파일을 사용자 스크립트로 등록', key: '', run: () => document.getElementById('ide-to-us')?.click() },
+      { label: '워크스페이스 폴더 탐색기에서 열기', key: '', run: () => post('workspace_open_folder') },
+    ];
+    openModal(`
+      <h3 style="margin:0">명령 팔레트 (Command Palette)</h3>
+      <input class="input" id="cmd-q" placeholder="명령 검색..." autocomplete="off">
+      <div class="cmd-list" id="cmd-list"></div>
+    `);
+    const renderCmds = (q = '') => {
+      const box = document.getElementById('cmd-list');
+      box.innerHTML = '';
+      const ql = q.toLowerCase();
+      for (const c of cmds.filter(x => !ql || x.label.toLowerCase().includes(ql))) {
+        const b = document.createElement('button');
+        b.className = 'cmd-item';
+        b.innerHTML = `<span>${esc(c.label)}</span><span style="color:var(--muted);font-size:11px;">${esc(c.key)}</span>`;
+        b.onclick = () => { closeModal(); c.run(); };
+        box.appendChild(b);
+      }
+    };
+    const cq = document.getElementById('cmd-q');
+    cq.oninput = () => renderCmds(cq.value);
+    renderCmds('');
+    setTimeout(() => cq.focus(), 10);
+  };
+
+  document.getElementById('ide-cmd').onclick = openCommandPalette;
   document.getElementById('ide-save').onclick = () => saveActive(false);
   document.getElementById('ide-run').onclick = () => { saveActive(true); refreshPreview(); };
   document.getElementById('ide-folder').onclick = () => post('workspace_open_folder');
@@ -1331,7 +1391,7 @@ function renderCodeEditor() {
   };
   document.getElementById('ide-toggle-pv').onclick = () => {
     ideState.showPreview = !ideState.showPreview;
-    renderCodeEditor();
+    renderCodeEditor(true);
   };
   document.getElementById('ide-to-us').onclick = () => {
     if (!activeName) return;
@@ -1374,7 +1434,7 @@ function renderCodeEditor() {
       ideState.activeFile = name;
       post('workspace_save', { name, content: '', silent: true });
       closeModal();
-      renderCodeEditor();
+      renderCodeEditor(true);
     };
   };
 
@@ -1384,7 +1444,7 @@ function renderCodeEditor() {
       const fn = el.dataset.file;
       if (!ideState.openTabs.includes(fn)) ideState.openTabs.push(fn);
       ideState.activeFile = fn;
-      renderCodeEditor();
+      renderCodeEditor(true);
     };
   });
   document.querySelectorAll('.ide-file-del').forEach(btn => {
@@ -1397,13 +1457,23 @@ function renderCodeEditor() {
       ideState.openTabs = ideState.openTabs.filter(x => x !== fn);
       if (ideState.activeFile === fn) ideState.activeFile = ideState.openTabs[0] || null;
       post('workspace_delete', { name: fn });
-      renderCodeEditor();
+      renderCodeEditor(true);
     };
   });
   document.querySelectorAll('.ide-tab').forEach(tab => {
-    tab.onclick = () => {
+    tab.onclick = (e) => {
+      if (e.target.closest('.ide-tab-x')) return;
       ideState.activeFile = tab.dataset.tab;
-      renderCodeEditor();
+      renderCodeEditor(true);
+    };
+  });
+  document.querySelectorAll('.ide-tab-x').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const fn = btn.dataset.closeTab;
+      ideState.openTabs = ideState.openTabs.filter(x => x !== fn);
+      if (ideState.activeFile === fn) ideState.activeFile = ideState.openTabs[0] || null;
+      renderCodeEditor(true);
     };
   });
 }
@@ -1415,7 +1485,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.0.5 (최신)</h2>
+        <h2>v2.0.6 (최신)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>크래시 및 안정성 전면 수정</b>: 내부 페이지 스크린샷 호출 시 <code>RefCell</code> 크래시 수정, ClearURLs 리다이렉트 루프 방지 가드 추가, 전체화면 종료 시 누적 광고 차단 통계 보존 및 <code>TIMER_UI_PUSH</code> 정리<br>
+          • <b>네트워크 · 메모리 안전성 강화</b>: 업데이터/번역 WinHTTP 타임아웃 설정, GitHub 리다이렉트 시 <code>Content-Length</code> 문자열 파싱으로 다운로드 진행률 정확도 개선, 창 종료 시 백그라운드 메시지 포인터 안전 회수<br>
+          • <b>코드 에디터 & UI 폴리싱</b>: <code>crbrowser://code</code> 작성 중 백그라운드 브로드캐스트에도 커서·스크롤 100% 유지, 에디터 탭 닫기(✕) 및 명령 팔레트(<code>Ctrl+Shift+P</code>) 추가, 백그라운드 YouTube 탭 CPU 절약(<code>document.hidden</code>), 상단 툴바 SVG DOM 메모이제이션 및 찾기 바 한글 IME 안정화
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.0.5</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>중간 멈춤(프리징/스터터) 근본 해결</b>: 모든 리소스 요청마다 UI 스레드를 멈추던 <code>WebResourceRequested("*")</code> 동기 IPC 훅 제거 (100% Chromium 네이티브 CDP 차단 유지)<br>
           • <b>비동기 백그라운드 디스크 쓰기</b>: 방문 기록·세션·설정 JSON 저장을 전용 백그라운드 스레드로 분리해 페이지 이동 시 NTFS/Defender I/O 지연 제거<br>
@@ -1474,6 +1552,7 @@ function render() {
   if (!data) return;
   document.documentElement.dataset.theme = data.settings.theme || 'dark';
   document.documentElement.style.setProperty('--accent', data.settings.accent_color || '#4f8cff');
+  if (route !== 'code') ideState.mounted = false;
   if (route === 'bookmarks') renderBookmarks();
   else if (route === 'history') renderHistory();
   else if (route === 'downloads') renderDownloads();

@@ -680,10 +680,15 @@ impl BrowserApp {
             }
         }
         self.save_window_bounds();
-        self.state.borrow().save_session();
+        {
+            let st = self.state.borrow();
+            st.storage.save_settings();
+            st.save_session();
+        }
         self.hide_popup();
         unsafe {
             let _ = KillTimer(self.hwnd.get(), TIMER_SLEEP_CHECK);
+            let _ = KillTimer(self.hwnd.get(), TIMER_UI_PUSH);
             let _ = DestroyWindow(self.hwnd.get());
         }
     }

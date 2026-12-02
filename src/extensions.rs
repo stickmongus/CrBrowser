@@ -6,8 +6,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -201,14 +201,18 @@ pub fn spawn_inline_translate(hwnd: HWND, msg_id: u32, tab_id: u64, req_id: u64,
             req_id,
             translated,
         });
-        let ptr = Box::into_raw(boxed) as isize;
+        let ptr = Box::into_raw(boxed);
         unsafe {
-            let _ = PostMessageW(
+            if PostMessageW(
                 HWND(hwnd_raw as *mut std::ffi::c_void),
                 msg_id,
                 WPARAM(0),
-                LPARAM(ptr),
-            );
+                LPARAM(ptr as isize),
+            )
+            .is_err()
+            {
+                drop(Box::from_raw(ptr));
+            }
         }
     });
 }
@@ -236,6 +240,7 @@ fn translate_to_korean(text: &str) -> Result<String, String> {
         if h_session.is_null() {
             return Err("네트워크 초기화 실패".to_string());
         }
+        let _ = WinHttpSetTimeouts(h_session, 8_000, 8_000, 10_000, 12_000);
         let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), 443, 0);
         if h_connect.is_null() {
             let _ = WinHttpCloseHandle(h_session);
@@ -349,6 +354,7 @@ pub const YOUTUBE_ENHANCER_JS: &str = r#"
   }
 
   function tickAds() {
+    if (document.hidden) return;
     const player = document.getElementById('movie_player');
     const video = document.querySelector('video.html5-main-video');
     const skipBtn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-container button');

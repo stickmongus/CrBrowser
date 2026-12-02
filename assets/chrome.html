@@ -498,6 +498,9 @@ const MOBILE_SVG = '<svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height
 const tabNodes = new Map();
 let lastFocusedTabId = null;
 let lastBookmarksJson = '';
+let lastMaximized = null;
+let lastLoading = null;
+let lastHttps = null;
 
 function createTabElement(id) {
   const el = document.createElement('div');
@@ -661,9 +664,13 @@ function renderState(s) {
 
   $('incognito-badge').style.display = s.incognito ? 'inline-block' : 'none';
   $('btn-pin-top').classList.toggle('pin-active', !!s.always_on_top);
-  $('btn-max').innerHTML = s.maximized
-    ? '<svg viewBox="0 0 24 24"><rect x="7" y="4" width="13" height="13" rx="1.5"/><path d="M4 8v11a1.5 1.5 0 0 0 1.5 1.5H16"/></svg>'
-    : '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>';
+  const isMax = !!s.maximized;
+  if (lastMaximized !== isMax) {
+    lastMaximized = isMax;
+    $('btn-max').innerHTML = isMax
+      ? '<svg viewBox="0 0 24 24"><rect x="7" y="4" width="13" height="13" rx="1.5"/><path d="M4 8v11a1.5 1.5 0 0 0 1.5 1.5H16"/></svg>'
+      : '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>';
+  }
 
   // Reconcile Tabs IN-PLACE so clicks / close buttons / drags are NEVER interrupted!
   const wrap = $('tabs-wrap');
@@ -702,9 +709,13 @@ function renderState(s) {
   const act = s.active;
   $('btn-back').disabled = !act?.can_go_back;
   $('btn-fwd').disabled = !act?.can_go_forward;
-  $('btn-reload').innerHTML = act?.loading
-    ? '<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>'
-    : '<svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+  const isLoading = !!act?.loading;
+  if (lastLoading !== isLoading) {
+    lastLoading = isLoading;
+    $('btn-reload').innerHTML = isLoading
+      ? '<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>'
+      : '<svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+  }
 
   if (!omniboxFocused && act) {
     $('omnibox').value = act.display_url || '';
@@ -712,11 +723,15 @@ function renderState(s) {
   const engineLabel = (s.settings.search_engine || 'google').toUpperCase();
   $('omnibox').placeholder = `${engineLabel} 검색 또는 주소 입력 (Ctrl+L)`;
 
-  const siteIcon = $('site-icon');
-  siteIcon.className = act?.is_https ? 'https' : '';
-  siteIcon.innerHTML = act?.is_https
-    ? '<svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
-    : '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
+  const isHttps = !!act?.is_https;
+  if (lastHttps !== isHttps) {
+    lastHttps = isHttps;
+    const siteIcon = $('site-icon');
+    siteIcon.className = isHttps ? 'https' : '';
+    siteIcon.innerHTML = isHttps
+      ? '<svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
+      : '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
+  }
 
   const shieldBtn = $('btn-shield');
   shieldBtn.classList.toggle('shield-on', !!(act ? act.adblock_site_enabled : s.settings.adblock_enabled));
@@ -904,11 +919,19 @@ function sendOmniQuery() {
   });
 }
 
-// Find Bar
+// Find Bar (IME-safe)
 const findInput = $('find-input');
-findInput.addEventListener('input', () => post({ type: 'find_query', query: findInput.value, backward: false }));
+let findComposing = false;
+findInput.addEventListener('compositionstart', () => { findComposing = true; });
+findInput.addEventListener('compositionend', () => {
+  findComposing = false;
+  post({ type: 'find_query', query: findInput.value, backward: false });
+});
+findInput.addEventListener('input', () => {
+  if (!findComposing) post({ type: 'find_query', query: findInput.value, backward: false });
+});
 findInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') {
+  if (e.key === 'Enter' && !findComposing) {
     e.preventDefault();
     post({ type: 'find_query', query: findInput.value, backward: e.shiftKey });
   } else if (e.key === 'Escape') {

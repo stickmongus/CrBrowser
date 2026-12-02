@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::OnceLock;
 use url::Url;
 
@@ -493,11 +492,6 @@ pub const BLOCKED_URL_FRAGMENTS: &[&str] = &[
     "doubleclick.net/pagead",
 ];
 
-fn domain_set() -> &'static HashSet<&'static str> {
-    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    SET.get_or_init(|| BLOCKED_DOMAINS.iter().copied().collect())
-}
-
 /// Precomputed wide-string JSON payload for Chromium CDP `Network.setBlockedURLs`.
 /// Native CDP blocking aborts matching requests with `net::ERR_BLOCKED_BY_CLIENT`
 /// so `fetch(..., { mode: 'no-cors' })`, `<script>`, `<img>`, `XHR`, and `sendBeacon`
@@ -532,57 +526,6 @@ pub fn is_host_whitelisted(host: &str, whitelist: &[String]) -> bool {
         let wl = w.to_lowercase();
         h == wl || h.ends_with(&format!(".{wl}"))
     })
-}
-
-/// Returns true if the request URL should be blocked by the ad/tracker blocker.
-pub fn should_block(request_url: &str, page_host: Option<&str>, whitelist: &[String]) -> bool {
-    // Never block internal pages or data URLs
-    if request_url.starts_with("https://cbrowser.example")
-        || request_url.starts_with("crbrowser://")
-        || request_url.starts_with("cbrowser://")
-        || request_url.starts_with("data:")
-        || request_url.starts_with("blob:")
-        || request_url.starts_with("about:")
-    {
-        return false;
-    }
-
-    if let Some(ph) = page_host {
-        if is_host_whitelisted(ph, whitelist) {
-            return false;
-        }
-    }
-
-    let parsed = match Url::parse(request_url) {
-        Ok(u) => u,
-        Err(_) => return false,
-    };
-
-    let host = match parsed.host_str() {
-        Some(h) => h.to_lowercase(),
-        None => return false,
-    };
-
-    let set = domain_set();
-    let mut check = host.as_str();
-    loop {
-        if set.contains(check) {
-            return true;
-        }
-        match check.find('.') {
-            Some(dot) => check = &check[dot + 1..],
-            None => break,
-        }
-    }
-
-    let lower_url = request_url.to_lowercase();
-    for frag in BLOCKED_URL_FRAGMENTS {
-        if lower_url.contains(frag) {
-            return true;
-        }
-    }
-
-    false
 }
 
 /// Cosmetic ad-hiding script injected at document_start & DOMContentLoaded when Adblock is enabled.
