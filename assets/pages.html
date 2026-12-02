@@ -486,6 +486,7 @@ function navBar(active) {
     ['downloads', 'download', '다운로드'],
     ['extensions', 'puzzle', '확장 기능'],
     ['code', 'terminal', '코드 에디터'],
+    ['tasks', 'zap', '작업 관리자'],
     ['settings', 'settings', '설정'],
     ['changelog', 'list', '업데이트 로그'],
   ];
@@ -796,13 +797,24 @@ function renderDownloads() {
   }
   for (const d of data.downloads) {
     const pct = d.total_bytes > 0 ? Math.min(100, Math.round((d.received_bytes / d.total_bytes) * 100)) : 0;
-    const stText = d.state === 'completed' ? '완료됨' : d.state === 'in_progress' ? `${pct}% 진행 중` : d.state === 'cancelled' ? '취소됨' : '중단됨';
+    const fmtEta = (rem, bps) => {
+      if (!bps || bps < 1024 || !rem) return '';
+      const sec = Math.max(1, Math.round(rem / bps));
+      if (sec < 60) return `약 ${sec}초 남음`;
+      return `약 ${Math.floor(sec / 60)}분 ${sec % 60}초 남음`;
+    };
+    const spd = d.speed_bps > 0 ? `${fmtBytes(d.speed_bps)}/s` : '';
+    const eta = d.total_bytes > d.received_bytes ? fmtEta(d.total_bytes - d.received_bytes, d.speed_bps) : '';
+    const extra = d.paused ? '일시정지됨' : [spd, eta].filter(Boolean).join(' · ');
+    const stText = d.state === 'completed' ? '완료됨'
+      : d.state === 'in_progress' ? `${pct}%${extra ? ' · ' + extra : ' 진행 중'}`
+      : d.state === 'cancelled' ? '취소됨' : '중단됨';
     const r = document.createElement('div');
     r.className = 'row';
     r.innerHTML = `
       <div class="row-info">
         <div class="row-title">${esc(d.filename)}</div>
-        <div class="row-sub">${stText} · ${fmtBytes(d.received_bytes)} / ${fmtBytes(d.total_bytes)} · ${fmtTime(d.started_at)}</div>
+        <div class="row-sub">${stText} · ${fmtBytes(d.received_bytes)}${d.total_bytes ? ' / ' + fmtBytes(d.total_bytes) : ''} · ${fmtTime(d.started_at)}</div>
         ${d.state === 'in_progress' ? `<div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div>` : ''}
       </div>
       <div class="row-actions"></div>
@@ -817,10 +829,13 @@ function renderDownloads() {
       b2.onclick = () => post('download_reveal', { path: d.save_path });
       acts.append(b1, b2);
     } else if (d.state === 'in_progress') {
+      const bp = document.createElement('button');
+      bp.className = 'btn btn-ghost'; bp.textContent = d.paused ? '재개' : '일시정지';
+      bp.onclick = () => post(d.paused ? 'download_resume' : 'download_pause', { id: d.id });
       const b1 = document.createElement('button');
       b1.className = 'btn btn-danger'; b1.textContent = '취소';
       b1.onclick = () => post('download_cancel', { id: d.id });
-      acts.append(b1);
+      acts.append(bp, b1);
     }
     cont.appendChild(r);
   }
@@ -900,6 +915,10 @@ function renderSettings() {
         <div class="row">
           <div class="row-info"><div class="row-title">북마크바 표시</div><div class="row-sub">Ctrl+Shift+B</div></div>
           <label class="switch"><input type="checkbox" id="s-bmbar" ${s.show_bookmark_bar?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">세로 탭 모드 (Vertical Tabs)</div><div class="row-sub">탭이 많을 때 왼쪽 사이드바에 세로 탭 목록과 탭 검색을 표시합니다</div></div>
+          <label class="switch"><input type="checkbox" id="s-vtabs" ${s.vertical_tabs?'checked':''}><span class="slider"></span></label>
         </div>
       </div>
 
@@ -995,6 +1014,7 @@ function renderSettings() {
   document.getElementById('s-theme').onchange = (e) => post('update_settings', { theme: e.target.value });
   document.getElementById('s-force-dark').onchange = (e) => post('update_settings', { force_dark_web: e.target.checked });
   document.getElementById('s-bmbar').onchange = (e) => post('update_settings', { show_bookmark_bar: e.target.checked });
+  document.getElementById('s-vtabs').onchange = (e) => post('update_settings', { vertical_tabs: e.target.checked });
   document.getElementById('s-adblock').onchange = (e) => post('update_settings', { adblock_enabled: e.target.checked });
   document.getElementById('s-popup').onchange = (e) => post('update_settings', { popup_blocker_enabled: e.target.checked });
   document.getElementById('s-block-notif').onchange = (e) => post('update_settings', { block_notifications_by_default: e.target.checked });
@@ -1414,6 +1434,13 @@ function renderCodeEditor(forceRebuild = false) {
             <span style="font-weight:400;font-size:11px;">실시간 HTML/CSS/JS</span>
           </div>
           <iframe class="ide-preview-frame" id="ide-pv" sandbox="allow-scripts allow-modals"></iframe>
+          <div style="border-top:1px solid var(--border);background:var(--panel);padding:5px 8px;display:flex;flex-direction:column;gap:4px;flex-shrink:0;">
+            <div style="font-size:10.5px;font-weight:700;color:var(--muted);display:flex;justify-content:space-between;">
+              <span>STDIN (표준 입력)</span>
+              <span style="font-weight:400;">C scanf · Python input() · Rust stdin</span>
+            </div>
+            <textarea id="ide-stdin" rows="2" placeholder="실행 시 전달할 표준 입력값 (선택)..." style="width:100%;resize:vertical;max-height:90px;min-height:38px;border:1px solid var(--border);border-radius:6px;background:rgba(0,0,0,0.22);color:var(--text);font-family:Consolas,monospace;font-size:11.5px;padding:4px 7px;outline:none;">${esc(ideState.stdinText || '')}</textarea>
+          </div>
           <div class="ide-console">
             <div class="ide-console-head">
               <span>OUTPUT / CONSOLE</span>
@@ -1562,10 +1589,14 @@ function renderCodeEditor(forceRebuild = false) {
       if (cb) cb.innerHTML = '';
       appendConsoleLine(`▶ [${runner}] ${activeName} 컴파일 · 실행 중...`, 'ide-log-warn');
       ideState.running = true;
+      const stdinEl = document.getElementById('ide-stdin');
+      const stdinVal = stdinEl ? stdinEl.value : (ideState.stdinText || '');
+      ideState.stdinText = stdinVal;
       post('code_run_local', {
         name: activeName,
         content: ta.value,
-        path: ideState.localPaths.get(activeName) || ''
+        path: ideState.localPaths.get(activeName) || '',
+        stdin: stdinVal
       });
     } else {
       refreshPreview();
@@ -1723,17 +1754,24 @@ function renderCodeEditor(forceRebuild = false) {
   };
 
   document.getElementById('ide-new-file').onclick = () => {
+    const inLocal = Boolean(ideState.openFolder);
     openModal(`
-      <h3 style="margin:0">새 파일 만들기</h3>
-      <input class="input" id="nf-name" placeholder="파일 이름 (예: script.js, notes.md, test.html)">
+      <h3 style="margin:0">${inLocal ? '열린 로컬 폴더에 새 파일 만들기' : '새 워크스페이스 파일 만들기'}</h3>
+      <input class="input" id="nf-name" placeholder="${inLocal ? '파일 경로 (예: main.c, src/helper.rs, app.py)' : '파일 이름 (예: main.rs, test.c, app.py, index.html)'}">
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button class="btn btn-ghost" onclick="closeModal()">취소</button>
         <button class="btn btn-primary" id="nf-ok">생성</button>
       </div>
     `);
     document.getElementById('nf-ok').onclick = () => {
-      const name = document.getElementById('nf-name').value.trim();
-      if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) return;
+      const name = document.getElementById('nf-name').value.trim().replace(/\\/g, '/');
+      if (!name || name.startsWith('/') || name.includes('..') || name.includes(':')) return;
+      if (inLocal) {
+        post('code_create_local_file', { folder: ideState.openFolder, name });
+        closeModal();
+        return;
+      }
+      if (name.includes('/')) return;
       ideState.files.set(name, '');
       ideState.userClosedAllTabs = false;
       if (!ideState.openTabs.includes(name)) ideState.openTabs.push(name);
@@ -1806,7 +1844,18 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.3.1 (최신 · 북마크 폴더/편집/드래그 개편 &amp; 6가지 버그 수정)</h2>
+        <h2>v2.4.0 (최신 · 세로 탭 · 작업 관리자 · 다운로드 속도/일시정지 · 북마크/IDE 완성도 업그레이드)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>세로 탭(Vertical Tabs) &amp; 중복 탭 원클릭 정리</b>: 왼쪽 사이드 세로 탭 모드(접기/펼치기·실시간 탭 검색·탭 그룹·드래그 정렬) + 메뉴/우클릭/세로 탭에서 같은 URL 중복 탭 한 번에 정리<br>
+          • <b>브라우저 작업 관리자 &amp; 메모리 모니터 (<code>crbrowser://tasks</code>, <code>Shift+Esc</code>)</b>: 실시간 CrBrowser + WebView2 RAM 사용량, 탭별 활성/절전 상태 확인, 개별 탭 이동·절전·종료 및 비활성 탭 전체 절전<br>
+          • <b>다운로드 관리자 고도화</b>: 진행 중 다운로드에 실시간 속도(<code>MB/s</code>)·남은 시간(ETA) 표시 및 <b>일시정지 / 재개</b> 지원<br>
+          • <b>북마크 마무리 보완</b>: HTML 가져오기 시 폴더 구조 100% 복원, 북마크바 폴더 우클릭 관리(이름 변경/해제/삭제), 루트 북마크 → 폴더 드래그 이동, 북마크바 휠 스크롤 및 넘침(<code>»</code>) 전체 보기 버튼<br>
+          • <b>코드 에디터(<code>crbrowser://code</code>) 실전 보완</b>: C <code>scanf</code>·Python <code>input()</code>·Rust <code>stdin</code>용 <b>STDIN 표준 입력 칸</b> 추가 + 열린 로컬 폴더 안에 새 파일 직접 생성 지원<br>
+          • <b>프로필 창 합치기 격리 &amp; 단축키 치트시트 (<code>Ctrl+/</code>)</b>: 서로 다른 프로필 창 간 탭 합치기 차단 + 단축키 한눈에 보기 모달 추가
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.3.1 (북마크 폴더/편집/드래그 개편 &amp; 6가지 버그 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>크롬 스타일 북마크 전면 개편</b>: 북마크 폴더 지원(북마크바 폴더 드롭다운 + 폴더 전체 열기), 주소창 별표(★) 클릭 시 이름·URL·폴더 편집 팝오버, 북마크바 드래그 순서 변경 및 안전한 우클릭 컨텍스트 메뉴(실수 즉시 삭제 방지), <code>crbrowser://bookmarks</code> 폴더 필터·파비콘·편집 모달·중복 북마크 원클릭 정리<br>
           • <b>6가지 버그 수정</b>: 로컬 코드 실행 64KB 초과 출력 시 파이프 데드락 방지, PDF 저장 시 배경색/다크모드 보존(<code>ShouldPrintBackgrounds</code>), 최대화 단일 탭 창 드래그 이동 시 자동 복원·모니터 경계 보정, 탭 분리/합치기 시 닫은 탭 스택(<code>Ctrl+Shift+T</code>) 오염 방지, 코드 에디터 중복 실행 가드 및 로컬 폴더 닫기 버튼 추가
@@ -1955,17 +2004,106 @@ function renderChangelog() {
   `;
 }
 
+function renderTasks() {
+  document.title = '작업 관리자';
+  const tm = data.task_manager || {};
+  const tabs = tm.tabs || [];
+  const hostMb = Number(tm.host_mb || 0);
+  const wvMb = Number(tm.webview_mb || 0);
+  const totalMb = hostMb + wvMb;
+  const wvProcs = Number(tm.webview_procs || 0);
+  const suspendedCnt = tabs.filter(t => t.suspended).length;
+  const loadedCnt = tabs.filter(t => t.loaded && !t.suspended).length;
+
+  document.getElementById('app').innerHTML = `
+    <div class="page">
+      ${navBar('tasks')}
+      <div class="page-header">
+        <h1 class="page-title">${ic('zap', 'ic-lg')}<span>브라우저 작업 관리자 &amp; 메모리 모니터</span></h1>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button class="btn btn-ghost" onclick="post('request_data',{route:'tasks'})">${ic('update', 'ic-sm')}<span>새로고침</span></button>
+          <button class="btn btn-ghost" onclick="post('dedupe_tabs')">중복 탭 정리</button>
+          <button class="btn btn-primary" onclick="post('optimize_memory')">${ic('zap', 'ic-sm')}<span>비활성 탭 전체 절전 · 메모리 최적화</span></button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px;">
+        <div class="panel" style="margin:0;padding:16px;">
+          <div style="font-size:12px;color:var(--muted);">전체 브라우저 메모리 (RAM)</div>
+          <div style="font-size:26px;font-weight:700;color:var(--accent);margin-top:4px;">${totalMb.toFixed(1)} MB</div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:4px;">호스트 ${hostMb.toFixed(1)} MB · WebView2 ${wvMb.toFixed(1)} MB (${wvProcs}개 프로세스)</div>
+        </div>
+        <div class="panel" style="margin:0;padding:16px;">
+          <div style="font-size:12px;color:var(--muted);">열린 탭</div>
+          <div style="font-size:26px;font-weight:700;margin-top:4px;">${tabs.length}개</div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:4px;">활성·로드됨 ${loadedCnt}개</div>
+        </div>
+        <div class="panel" style="margin:0;padding:16px;">
+          <div style="font-size:12px;color:var(--muted);">절전 중 탭 (메모리 절약)</div>
+          <div style="font-size:26px;font-weight:700;color:#46d38b;margin-top:4px;">${suspendedCnt}개</div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:4px;">자동 절전: ${data.settings.auto_sleep_minutes ? data.settings.auto_sleep_minutes + '분' : '꺼짐'}</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>열린 탭 목록 (${tabs.length})</h2>
+        <div id="tm-list"></div>
+      </div>
+    </div>
+  `;
+
+  const list = document.getElementById('tm-list');
+  for (const t of tabs) {
+    const fav = favUrl(t.url);
+    const stateBadge = t.is_active
+      ? '<span class="badge" style="background:rgba(79,140,255,0.22);color:#9ec2ff;">활성 탭</span>'
+      : t.suspended
+      ? '<span class="badge" style="background:rgba(48,164,108,0.2);color:#46d38b;">절전됨</span>'
+      : t.loaded
+      ? '<span class="badge">백그라운드</span>'
+      : '<span class="badge" style="opacity:.65;">대기 (미로드)</span>';
+    const r = document.createElement('div');
+    r.className = 'row';
+    r.innerHTML = `
+      <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+        ${fav ? `<img src="${fav}" width="18" height="18" style="border-radius:4px;flex-shrink:0;" onerror="this.remove()">` : ''}
+        <div class="row-info">
+          <div class="row-title" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span>${esc(t.title || '새 탭')}</span>
+            ${stateBadge}
+            ${t.pinned ? '<span class="badge">고정</span>' : ''}
+            ${t.audible ? '<span class="badge" style="background:rgba(245,165,36,0.2);color:#fbbf24;">소리 재생 중</span>' : ''}
+          </div>
+          <div class="row-sub">${esc(t.url)}</div>
+        </div>
+      </div>
+      <div class="row-actions">
+        <button class="btn btn-ghost tm-go">이동</button>
+        ${!t.is_active && t.loaded && !t.suspended ? '<button class="btn btn-ghost tm-sleep">절전</button>' : ''}
+        ${!t.pinned ? '<button class="btn btn-danger tm-close">닫기</button>' : ''}
+      </div>
+    `;
+    r.querySelector('.tm-go').onclick = () => post('task_focus_tab', { tab_id: t.id });
+    const slp = r.querySelector('.tm-sleep');
+    if (slp) slp.onclick = () => post('task_suspend_tab', { tab_id: t.id });
+    const cls = r.querySelector('.tm-close');
+    if (cls) cls.onclick = () => post('task_close_tab', { tab_id: t.id });
+    list.appendChild(r);
+  }
+}
+
 function render() {
   if (!data) return;
   try {
     document.documentElement.dataset.theme = data.settings.theme || 'dark';
     document.documentElement.style.setProperty('--accent', data.settings.accent_color || '#4f8cff');
-    if (route !== 'code') ideState.mounted = false;
+    if (route !== 'code') { ideState.mounted = false; ideState.running = false; }
     if (route === 'bookmarks') renderBookmarks();
     else if (route === 'history') renderHistory();
     else if (route === 'downloads') renderDownloads();
     else if (route === 'extensions') renderExtensions();
     else if (route === 'code') renderCodeEditor();
+    else if (route === 'tasks') renderTasks();
     else if (route === 'settings') renderSettings();
     else if (route === 'changelog') renderChangelog();
     else renderNewTab();
@@ -2022,6 +2160,16 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
       ideState.dirty.delete(ideState.activeFile);
       const stLeft = document.getElementById('ide-st-left');
       if (stLeft) stLeft.textContent = `${msg.path} · 저장됨`;
+    }
+  } else if (msg.type === 'local_file_created') {
+    if (msg.name && msg.path) {
+      ideState.files.set(msg.name, '');
+      ideState.localPaths.set(msg.name, msg.path);
+      ideState.dirty.delete(msg.name);
+      ideState.userClosedAllTabs = false;
+      if (!ideState.openTabs.includes(msg.name)) ideState.openTabs.push(msg.name);
+      ideState.activeFile = msg.name;
+      if (route === 'code') renderCodeEditor(true);
     }
   } else if (msg.type === 'local_folder_opened') {
     ideState.openFolder = msg.folder || '';

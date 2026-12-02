@@ -443,12 +443,40 @@
   #merge-hint.show { display: inline-flex; align-items: center; }
   .bm-item.bm-folder svg { width: 13px; height: 13px; stroke: var(--accent); fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
   .bm-item.bm-drag-over { box-shadow: inset 2px 0 0 var(--accent); }
+  .bm-item.bm-folder.bm-drop-folder { background: rgba(79,140,255,0.22); box-shadow: inset 0 0 0 1px var(--accent); }
+  #bm-overflow-btn {
+    position: sticky; right: 0; margin-left: auto; height: 24px; padding: 0 7px;
+    border: 0; border-radius: 6px; background: var(--bg-toolbar); color: var(--text);
+    font-size: 13px; font-weight: 700; cursor: pointer; flex-shrink: 0;
+    display: none; align-items: center; justify-content: center;
+    box-shadow: -8px 0 10px var(--bg-toolbar);
+  }
+  #bm-overflow-btn:hover { background: rgba(255,255,255,0.12); }
+  #btn-vtabs {
+    width: 28px; height: 28px; border: 0; border-radius: 7px;
+    background: transparent; color: var(--text-muted); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0; margin-right: 4px; transition: background .12s, color .12s;
+  }
+  #btn-vtabs:hover { background: rgba(255,255,255,0.09); color: var(--text); }
+  #btn-vtabs.active { color: var(--accent); background: rgba(79,140,255,0.14); }
+  #btn-vtabs svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  #vtabs-header-label {
+    display: none; align-items: center; gap: 8px; font-size: 12px; font-weight: 600;
+    color: var(--text-muted); padding: 0 6px; white-space: nowrap;
+  }
+  body.vtabs-mode #tabs-wrap, body.vtabs-mode #btn-new-tab { display: none !important; }
+  body.vtabs-mode #vtabs-header-label { display: inline-flex; }
 </style>
 </head>
 <body>
   <div id="merge-hint">여기에 놓아 창 합치기</div>
   <div id="tabstrip">
+    <button id="btn-vtabs" title="세로 탭 모드 전환">
+      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+    </button>
     <div id="incognito-badge" class="incognito-pill" style="display:none">시크릿</div>
+    <div id="vtabs-header-label"><span id="vtabs-brand">CrBrowser</span></div>
     <div id="tabs-wrap"></div>
     <button id="btn-new-tab" title="새 탭 (Ctrl+T)">
       <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -764,6 +792,12 @@ function renderState(s) {
   document.documentElement.style.setProperty('--accent', s.settings.accent_color || '#4f8cff');
 
   $('incognito-badge').style.display = s.incognito ? 'inline-block' : 'none';
+  const isVtabs = !!s.settings.vertical_tabs;
+  document.body.classList.toggle('vtabs-mode', isVtabs);
+  $('btn-vtabs').classList.toggle('active', isVtabs);
+  if (isVtabs) {
+    $('vtabs-brand').textContent = `CrBrowser · 탭 ${s.tabs.length}개`;
+  }
   $('btn-pin-top').classList.toggle('pin-active', !!s.always_on_top);
   const isMax = !!s.maximized;
   if (lastMaximized !== isMax) {
@@ -932,12 +966,31 @@ function renderState(s) {
     for (const fname of folderOrder) {
       const fb = document.createElement('button');
       fb.className = 'bm-item bm-folder';
-      fb.title = `${fname} 폴더 (${folderCounts.get(fname)}개)`;
+      fb.title = `${fname} 폴더 (${folderCounts.get(fname)}개 · 우클릭: 폴더 관리)`;
       fb.innerHTML = `<svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span></span>`;
       fb.querySelector('span').textContent = fname;
       fb.onclick = () => {
         const r = fb.getBoundingClientRect();
         post({ type: 'open_bookmark_folder_popup', folder: fname, x: Math.round(r.left), y: Math.round(r.bottom + 4) });
+      };
+      fb.oncontextmenu = (e) => {
+        e.preventDefault();
+        post({ type: 'open_bookmark_folder_menu', folder: fname, x: Math.round(e.clientX), y: Math.round(e.clientY + 6) });
+      };
+      fb.ondragover = (e) => {
+        if (draggingBmId) {
+          e.preventDefault();
+          fb.classList.add('bm-drop-folder');
+        }
+      };
+      fb.ondragleave = () => fb.classList.remove('bm-drop-folder');
+      fb.ondrop = (e) => {
+        e.preventDefault();
+        fb.classList.remove('bm-drop-folder');
+        if (draggingBmId) {
+          post({ type: 'move_bookmark_to_folder', id: draggingBmId, folder: fname });
+          draggingBmId = null;
+        }
       };
       bmBar.appendChild(fb);
     }
@@ -997,6 +1050,25 @@ function renderState(s) {
       };
       bmBar.appendChild(b);
     }
+
+    // Overflow '»' button (shown automatically when bookmark bar overflows horizontally)
+    const ov = document.createElement('button');
+    ov.id = 'bm-overflow-btn';
+    ov.title = '더 많은 북마크 보기';
+    ov.textContent = '»';
+    ov.onclick = () => {
+      const r = ov.getBoundingClientRect();
+      post({ type: 'open_bookmark_overflow_popup', x: Math.round(r.right), y: Math.round(r.bottom + 4) });
+    };
+    bmBar.appendChild(ov);
+    requestAnimationFrame(() => {
+      ov.style.display = bmBar.scrollWidth > bmBar.clientWidth + 4 ? 'inline-flex' : 'none';
+    });
+  } else {
+    const ov = $('bm-overflow-btn');
+    if (ov) {
+      ov.style.display = bmBar.scrollWidth > bmBar.clientWidth + 4 ? 'inline-flex' : 'none';
+    }
   }
 
   // Update pill
@@ -1048,6 +1120,20 @@ $('btn-min').onclick = () => post({ type: 'window_minimize' });
 $('btn-max').onclick = () => post({ type: 'window_toggle_maximize' });
 $('btn-close').onclick = () => post({ type: 'window_close' });
 $('btn-new-tab').onclick = () => post({ type: 'new_tab', url: 'crbrowser://newtab' });
+$('btn-vtabs').onclick = () => post({ type: 'toggle_vertical_tabs' });
+$('bookmark-bar').addEventListener('wheel', (e) => {
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    $('bookmark-bar').scrollLeft += e.deltaY;
+    e.preventDefault();
+  }
+}, { passive: false });
+window.addEventListener('resize', () => {
+  const bmBar = $('bookmark-bar');
+  const ov = $('bm-overflow-btn');
+  if (bmBar && ov) {
+    ov.style.display = bmBar.scrollWidth > bmBar.clientWidth + 4 ? 'inline-flex' : 'none';
+  }
+});
 $('tabs-wrap').addEventListener('wheel', (e) => {
   if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
     $('tabs-wrap').scrollLeft += e.deltaY;

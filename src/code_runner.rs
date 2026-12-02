@@ -1,7 +1,7 @@
 use crate::storage::now_millis;
 use serde::Serialize;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -45,15 +45,31 @@ fn command_exists(bin: &str) -> bool {
 fn run_with_timeout(
     mut cmd: Command,
     timeout: Duration,
+    stdin_data: Option<&str>,
 ) -> Result<(i32, String, String, bool), String> {
     cmd.creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("프로세스 실행 실패: {e}"))?;
+
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin_pipe) = child.stdin.take() {
+            let owned = data.as_bytes().to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin_pipe.write_all(&owned);
+                let _ = stdin_pipe.flush();
+                // Dropping stdin_pipe closes the pipe cleanly so EOF is delivered!
+            });
+        }
+    }
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -143,8 +159,18 @@ fn run_with_timeout(
     Ok((exit_code, stdout, stderr, timed_out))
 }
 
-fn execute_source(filename: &str, code: &str, local_path: Option<&str>) -> CodeRunOutcome {
+fn execute_source(
+    filename: &str,
+    code: &str,
+    local_path: Option<&str>,
+    stdin_input: &str,
+) -> CodeRunOutcome {
     let start = Instant::now();
+    let stdin_opt = if stdin_input.is_empty() {
+        None
+    } else {
+        Some(stdin_input)
+    };
     let ext = Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())
@@ -192,11 +218,11 @@ fn execute_source(filename: &str, code: &str, local_path: Option<&str>) -> CodeR
                 let exe = work_dir.join("prog.exe");
                 let mut compile = Command::new("rustc");
                 compile.arg(&src_path).arg("-o").arg(&exe).current_dir(&work_dir);
-                match run_with_timeout(compile, Duration::from_secs(20)) {
+                match run_with_timeout(compile, Duration::from_secs(20), None) {
                     Ok((0, _, c_err, false)) => {
                         let mut run = Command::new(&exe);
                         run.current_dir(&run_cwd);
-                        match run_with_timeout(run, Duration::from_secs(12)) {
+                        match run_with_timeout(run, Duration::from_secs(12), stdin_opt) {
                             Ok((ec, out, mut err, to)) => {
                                 if !c_err.trim().is_empty() {
                                     err = format!("{c_err}\n{err}");
@@ -234,11 +260,11 @@ fn execute_source(filename: &str, code: &str, local_path: Option<&str>) -> CodeR
                     .arg("-o")
                     .arg(&exe)
                     .current_dir(&work_dir);
-                match run_with_timeout(compile, Duration::from_secs(20)) {
+                match run_with_timeout(compile, Duration::from_secs(20), None) {
                     Ok((0, _, c_err, false)) => {
                         let mut run = Command::new(&exe);
                         run.current_dir(&run_cwd);
-                        match run_with_timeout(run, Duration::from_secs(12)) {
+                        match run_with_timeout(run, Duration::from_secs(12), stdin_opt) {
                             Ok((ec, out, mut err, to)) => {
                                 if !c_err.trim().is_empty() {
                                     err = format!("{c_err}\n{err}");
@@ -278,11 +304,11 @@ fn execute_source(filename: &str, code: &str, local_path: Option<&str>) -> CodeR
                     .arg("-o")
                     .arg(&exe)
                     .current_dir(&work_dir);
-                match run_with_timeout(compile, Duration::from_secs(20)) {
+                match run_with_timeout(compile, Duration::from_secs(20), None) {
                     Ok((0, _, c_err, false)) => {
                         let mut run = Command::new(&exe);
                         run.current_dir(&run_cwd);
-                        match run_with_timeout(run, Duration::from_secs(12)) {
+                        match run_with_timeout(run, Duration::from_secs(12), stdin_opt) {
                             Ok((ec, out, mut err, to)) => {
                                 if !c_err.trim().is_empty() {
                                     err = format!("{c_err}\n{err}");
@@ -321,7 +347,7 @@ fn execute_source(filename: &str, code: &str, local_path: Option<&str>) -> CodeR
                     .arg(&src_path)
                     .env("PYTHONIOENCODING", "utf-8")
                     .current_dir(&run_cwd);
-                match run_with_timeout(run, Duration::from_secs(12)) {
+                match run_with_timeout(run, Duration::from_secs(12), stdin_opt) {
                     Ok((ec, out, err, to)) => {
                         Ok(("Python".to_string(), ec == 0 && !to, ec, out, err))
                     }
@@ -344,7 +370,7 @@ fn execute_source(filename: &str, code: &str, local_path: Option<&str>) -> CodeR
             } else {
                 let mut run = Command::new("node");
                 run.arg(&src_path).current_dir(&run_cwd);
-                match run_with_timeout(run, Duration::from_secs(12)) {
+                match run_with_timeout(run, Duration::from_secs(12), stdin_opt) {
                     Ok((ec, out, err, to)) => {
                         Ok(("Node.js".to_string(), ec == 0 && !to, ec, out, err))
                     }
@@ -394,10 +420,12 @@ pub fn spawn_run_code(
     filename: String,
     code: String,
     local_path: Option<String>,
+    stdin_input: String,
 ) {
     let hwnd_raw = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let mut outcome = execute_source(&filename, &code, local_path.as_deref());
+        let mut outcome =
+            execute_source(&filename, &code, local_path.as_deref(), &stdin_input);
         outcome.tab_id = tab_id;
         let ptr = Box::into_raw(Box::new(outcome));
         unsafe {
@@ -413,6 +441,30 @@ pub fn spawn_run_code(
             }
         }
     });
+}
+
+/// Safely creates an empty file inside an already-opened local folder (rejects `..` traversal).
+pub fn create_file_in_folder(folder: &str, rel_name: &str) -> Result<PathBuf, String> {
+    let clean = rel_name.trim().replace('\\', "/");
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.contains(':')
+        || clean.split('/').any(|p| p == ".." || p.is_empty())
+    {
+        return Err("올바르지 않은 파일 이름입니다".to_string());
+    }
+    let root = Path::new(folder);
+    if !root.is_dir() {
+        return Err("열린 폴더를 찾을 수 없습니다".to_string());
+    }
+    let target = root.join(&clean);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if !target.exists() {
+        fs::write(&target, b"").map_err(|e| e.to_string())?;
+    }
+    Ok(target)
 }
 
 fn is_ignored_dir(name: &str) -> bool {

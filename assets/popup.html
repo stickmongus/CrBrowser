@@ -450,6 +450,8 @@ function renderMainMenu(s) {
   if (s.split_active) {
     root.appendChild(menuItem('swap', '분할 화면 좌우 바꾸기', '', 'swap_split'));
   }
+  root.appendChild(menuItem('sidebar', s.settings.vertical_tabs ? '상단 가로 탭으로 전환' : '세로 탭 모드 (Vertical Tabs)', '', 'toggle_vertical_tabs'));
+  root.appendChild(menuItem('trash', '중복 탭 한 번에 정리', '', 'dedupe_tabs'));
 
   // Inline Zoom bar
   const zr = document.createElement('div');
@@ -504,6 +506,8 @@ function renderMainMenu(s) {
   root.appendChild(menuItem('fullscreen', '전체화면', 'F11', 'fullscreen'));
   root.appendChild(menuItem('printer', '인쇄...', 'Ctrl+P', 'print'));
   root.appendChild(menuItem('code', '개발자 도구', 'F12', 'devtools'));
+  root.appendChild(menuItem('zap', '작업 관리자 · 메모리 모니터', 'Shift+Esc', 'open_tasks'));
+  root.appendChild(menuItem('command', '키보드 단축키 안내', 'Ctrl+/', 'open_shortcuts'));
   root.appendChild(menuItem('list', '업데이트 로그', '', 'open_changelog'));
   root.appendChild(menuItem('update', '업데이트 확인 (GitHub)', '', 'check_update'));
   root.appendChild(menuItem('settings', '설정', 'Ctrl+,', 'open_settings'));
@@ -577,6 +581,7 @@ function renderTabMenu(data) {
     root.appendChild(menuItem('undo', '닫은 탭 다시 열기', 'Ctrl+Shift+T', 'reopen_closed'));
   }
   root.appendChild(menuItem('x', '탭 닫기', 'Ctrl+W', 'tab_close', ex));
+  root.appendChild(menuItem('trash', '중복 탭 모두 정리', '', 'dedupe_tabs'));
   root.appendChild(menuItem('trash', '다른 탭 모두 닫기', '', 'tab_close_others', ex, true));
 }
 
@@ -650,14 +655,24 @@ function renderDownloads(dls) {
 
   for (const d of dls) {
     const pct = d.total_bytes > 0 ? Math.min(100, Math.round((d.received_bytes / d.total_bytes) * 100)) : 0;
+    const fmtEta = (rem, bps) => {
+      if (!bps || bps < 1024 || !rem) return '';
+      const sec = Math.max(1, Math.round(rem / bps));
+      if (sec < 60) return `약 ${sec}초 남음`;
+      const m = Math.floor(sec / 60), s = sec % 60;
+      return `약 ${m}분 ${s}초 남음`;
+    };
+    const spd = d.speed_bps > 0 ? `${fmtBytes(d.speed_bps)}/s` : '';
+    const eta = d.total_bytes > d.received_bytes ? fmtEta(d.total_bytes - d.received_bytes, d.speed_bps) : '';
+    const progExtra = d.paused ? '일시정지됨' : [spd, eta].filter(Boolean).join(' · ');
     const statusText = d.state === 'completed' ? '완료됨'
-      : d.state === 'in_progress' ? `${pct}% (${fmtBytes(d.received_bytes)} / ${fmtBytes(d.total_bytes)})`
+      : d.state === 'in_progress' ? `${pct}%${progExtra ? ' · ' + progExtra : ''}`
       : d.state === 'cancelled' ? '취소됨' : '중단됨';
     const c = document.createElement('div');
     c.className = 'dl-card';
     c.innerHTML = `
       <div class="dl-name" title="${esc(d.filename)}">${esc(d.filename)}</div>
-      <div class="dl-meta"><span>${esc(statusText)}</span><span>${fmtBytes(d.total_bytes || d.received_bytes)}</span></div>
+      <div class="dl-meta"><span>${esc(statusText)}</span><span>${fmtBytes(d.received_bytes)}${d.total_bytes ? ' / ' + fmtBytes(d.total_bytes) : ''}</span></div>
       ${d.state === 'in_progress' ? `<div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div>` : ''}
       <div class="dl-actions"></div>
     `;
@@ -671,10 +686,14 @@ function renderDownloads(dls) {
       b2.onclick = () => send('download_reveal', { path: d.save_path });
       acts.append(b1, b2);
     } else if (d.state === 'in_progress') {
+      const bp = document.createElement('button');
+      bp.className = 'mini-btn';
+      bp.textContent = d.paused ? '재개' : '일시정지';
+      bp.onclick = () => send(d.paused ? 'download_resume' : 'download_pause', { id: d.id });
       const b1 = document.createElement('button');
       b1.className = 'mini-btn'; b1.textContent = '취소';
       b1.onclick = () => send('download_cancel', { id: d.id });
-      acts.append(b1);
+      acts.append(bp, b1);
     }
     root.appendChild(c);
   }
@@ -780,6 +799,10 @@ function renderCommandPalette(d) {
   }
   const cmds = [
     ['화면 분할 (Split View)', 'Ctrl+Shift+S', 'split', () => send('toggle_split')],
+    ['세로 탭 모드 전환 (Vertical Tabs)', '', 'sidebar', () => send('toggle_vertical_tabs')],
+    ['중복 탭 한 번에 정리', '', 'trash', () => send('dedupe_tabs')],
+    ['작업 관리자 · 메모리 모니터', 'Shift+Esc', 'zap', () => send('open_tasks')],
+    ['키보드 단축키 안내', 'Ctrl+/', 'command', () => send('open_shortcuts')],
     ['사이드 패널 (메모 · 스크랩북)', 'Alt+N', 'sidebar', () => send('open_side_panel')],
     ['현재 페이지 전체 번역 (토글)', '', 'globe', () => send('page_translate')],
     ['페이지 음성으로 듣기 (TTS)', '', 'volOn', () => send('tts_reader')],
@@ -1507,6 +1530,119 @@ function renderBookmarkMenu(d) {
   root.appendChild(menuItem('trash', '북마크 삭제', '', 'popup_delete_bookmark', { id: bm.id }, true));
 }
 
+/* Bookmark Folder Right-Click Context Menu */
+function renderBookmarkFolderMenu(d) {
+  root.innerHTML = '';
+  const folder = d.folder || '';
+  root.appendChild(menuItem('ext', '폴더의 모든 북마크 열기', '', 'open_bookmark_folder_all', { folder }));
+  root.appendChild(sep());
+  const box = document.createElement('div');
+  box.className = 'grp-box';
+  box.innerHTML = `
+    <div style="font-size:11px;color:var(--muted);">폴더 이름 바꾸기</div>
+    <div class="grp-row">
+      <input class="grp-inp" id="bmf-ren-inp" value="${esc(folder)}" placeholder="새 폴더 이름">
+      <button class="mini-btn" id="bmf-ren-ok">변경</button>
+    </div>
+  `;
+  const doRen = () => {
+    const next = box.querySelector('#bmf-ren-inp').value.trim();
+    if (next && next !== folder) send('rename_bookmark_folder', { old_name: folder, new_name: next });
+  };
+  box.querySelector('#bmf-ren-ok').onclick = doRen;
+  box.querySelector('#bmf-ren-inp').onkeydown = (e) => { if (e.key === 'Enter') doRen(); };
+  root.appendChild(box);
+  root.appendChild(sep());
+  root.appendChild(menuItem('folder', '폴더 해제 (북마크를 최상위로)', '', 'delete_bookmark_folder', { folder, move_to_root: true }));
+  root.appendChild(menuItem('trash', '폴더 및 안의 북마크 모두 삭제', '', 'delete_bookmark_folder', { folder, move_to_root: false }, true));
+}
+
+/* Bookmark Bar Overflow ('»') Popup */
+function renderBookmarkOverflow(d) {
+  root.innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'card-head';
+  head.innerHTML = `<div class="card-title">${svg('star')}<span>전체 북마크 (${(d.bookmarks || []).length})</span></div><button class="mini-btn" id="bmo-mgr">관리자</button>`;
+  root.appendChild(head);
+  head.querySelector('#bmo-mgr').onclick = () => send('open_bookmarks');
+  root.appendChild(sep());
+  const items = d.bookmarks || [];
+  if (!items.length) {
+    root.innerHTML += '<div class="empty">북마크가 없습니다.</div>';
+    return;
+  }
+  for (const bm of items) {
+    const b = document.createElement('button');
+    b.className = 'item';
+    const sub = bm.folder ? `[${bm.folder}] ${bm.url}` : bm.url;
+    b.innerHTML = `<span class="item-left"><span class="item-icon">${svg(bm.folder ? 'folder' : 'star')}</span><span style="min-width:0;flex:1;"><div class="omni-title">${esc(bm.title)}</div><div class="omni-url">${esc(sub)}</div></span></span>`;
+    b.onclick = () => send('side_open_url', { url: bm.url, new_tab: false });
+    b.onmousedown = (e) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        send('side_open_url', { url: bm.url, new_tab: true });
+      }
+    };
+    root.appendChild(b);
+  }
+}
+
+/* Keyboard Shortcuts Cheatsheet (Ctrl+/) */
+function renderShortcuts() {
+  root.innerHTML = '';
+  const groups = [
+    ['탭 · 창', [
+      ['Ctrl + T', '새 탭 열기'],
+      ['Ctrl + W', '현재 탭 닫기'],
+      ['Ctrl + Shift + T', '방금 닫은 탭 복원'],
+      ['Ctrl + Tab / 1~9', '탭 전환'],
+      ['Ctrl + N / Ctrl + Shift + N', '새 창 / 시크릿 창'],
+      ['Ctrl + Shift + S', '좌우 화면 분할 (Split View)'],
+      ['Alt + T', '창 항상 위 고정 (Always on Top)'],
+      ['탭 드래그 (창 밖 / 다른 창)', '새 창으로 분리 / 창 합치기'],
+    ]],
+    ['탐색 · 검색 · 북마크', [
+      ['Ctrl + L / Alt + D', '주소창 포커스 (뱅 검색·계산기)'],
+      ['Ctrl + K', '통합 빠른 검색 · 명령 팔레트'],
+      ['Ctrl + F', '페이지 내 찾기 (하이라이트)'],
+      ['Ctrl + D', '현재 페이지 북마크 추가/편집'],
+      ['Ctrl + Shift + B / O', '북마크바 토글 / 북마크 관리자'],
+      ['Alt + S', '검색 엔진 빠른 전환'],
+    ]],
+    ['편의 도구 · 개발', [
+      ['Alt + N', '사이드 패널 (메모장 · 스크랩북)'],
+      ['Shift + Esc', '브라우저 작업 관리자 · 메모리'],
+      ['Ctrl + M', '수동 메모리 최적화'],
+      ['Ctrl + Shift + M', '모든 탭 음소거 토글'],
+      ['F11 / F12', '전체 화면 / 개발자 도구'],
+      ['F5 (코드 에디터)', '로컬 코드 실행 (Rust/C/C++/Py/Node)'],
+    ]],
+  ];
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'padding:10px 14px;display:flex;flex-direction:column;gap:10px;max-height:100%;overflow-y:auto;';
+  wrap.innerHTML = `
+    <div class="card-head" style="padding:0;">
+      <div class="card-title">${svg('command')}<span>CrBrowser 키보드 단축키 안내</span></div>
+      <button class="mini-btn" id="sc-close">닫기 (Esc)</button>
+    </div>
+    ${groups.map(([gname, rows]) => `
+      <div>
+        <div class="section-title" style="padding:2px 0 6px;">${gname}</div>
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          ${rows.map(([k, desc]) => `
+            <div style="display:flex;align-items:center;justify-content:space-between;padding:5px 8px;border-radius:7px;background:rgba(255,255,255,0.04);font-size:12px;">
+              <span>${esc(desc)}</span>
+              <code style="padding:2px 7px;border-radius:5px;background:rgba(79,140,255,0.16);color:#9ec2ff;font-size:11px;font-weight:600;">${esc(k)}</code>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `).join('')}
+  `;
+  root.appendChild(wrap);
+  wrap.querySelector('#sc-close').onclick = () => send('close_popup');
+}
+
 window.chrome?.webview?.addEventListener('message', (ev) => {
   const data = ev.data;
   if (!data) return;
@@ -1536,6 +1672,9 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   else if (data.kind === 'bookmark_editor') renderBookmarkEditor(data);
   else if (data.kind === 'bookmark_folder') renderBookmarkFolder(data);
   else if (data.kind === 'bookmark_menu') renderBookmarkMenu(data);
+  else if (data.kind === 'bookmark_folder_menu') renderBookmarkFolderMenu(data);
+  else if (data.kind === 'bookmark_overflow') renderBookmarkOverflow(data);
+  else if (data.kind === 'shortcuts') renderShortcuts();
 });
 
 window.addEventListener('blur', () => {

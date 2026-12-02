@@ -443,6 +443,9 @@ pub fn init_environment(app: Rc<BrowserApp>) {
                 *app_clone.env.borrow_mut() = Some(env.clone());
                 init_chrome_webview(Rc::clone(&app_clone), env.clone());
                 init_popup_webview(Rc::clone(&app_clone), env.clone());
+                if app_clone.state.borrow().storage.settings.vertical_tabs {
+                    ensure_vtabs_webview(&app_clone);
+                }
                 init_startup_tabs(Rc::clone(&app_clone));
             }
             Ok(())
@@ -523,6 +526,77 @@ fn init_chrome_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
         },
     ));
 
+    unsafe {
+        let _ = env.CreateCoreWebView2Controller(hwnd, &handler);
+    }
+}
+
+fn ensure_vtabs_webview(app: &Rc<BrowserApp>) {
+    if app.vtabs_ctrl.borrow().is_some() {
+        return;
+    }
+    let Some(env) = app.env.borrow().clone() else {
+        return;
+    };
+    let hwnd = app.hwnd.get();
+    if hwnd.0.is_null() {
+        return;
+    }
+    let app_clone = Rc::clone(app);
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |res, ctrl_opt| {
+            if res.is_err() {
+                return Ok(());
+            }
+            let Some(ctrl) = ctrl_opt else {
+                return Ok(());
+            };
+            if app_clone.closing.get() || app_clone.vtabs_ctrl.borrow().is_some() {
+                unsafe {
+                    let _ = ctrl.Close();
+                }
+                return Ok(());
+            }
+            set_theme_bg(&app_clone, &ctrl);
+            let wv = unsafe { ctrl.CoreWebView2()? };
+            unsafe {
+                if let Ok(settings) = wv.Settings() {
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                    let _ = settings.SetAreDevToolsEnabled(false);
+                    let _ = settings.SetIsStatusBarEnabled(false);
+                    let _ = settings.SetIsZoomControlEnabled(false);
+                    let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+                }
+            }
+            let app_msg = Rc::clone(&app_clone);
+            let mut token = EventRegistrationToken::default();
+            let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut raw = PWSTR::null();
+                    unsafe {
+                        if args.WebMessageAsJson(&mut raw).is_ok() {
+                            let json_str = take_pwstr(raw);
+                            handle_chrome_message(&app_msg, &json_str);
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = wv.add_WebMessageReceived(&msg_handler, &mut token);
+            }
+            attach_accelerator_handler(&ctrl, Rc::clone(&app_clone), true);
+            *app_clone.vtabs_ctrl.borrow_mut() = Some(ctrl);
+            *app_clone.vtabs_wv.borrow_mut() = Some(wv.clone());
+
+            let html_w = to_wide(pages::VTABS_HTML);
+            unsafe {
+                let _ = wv.NavigateToString(PCWSTR(html_w.as_ptr()));
+            }
+            app_clone.layout_webviews();
+            Ok(())
+        },
+    ));
     unsafe {
         let _ = env.CreateCoreWebView2Controller(hwnd, &handler);
     }
@@ -1558,6 +1632,8 @@ fn configure_content_webview(
                         received_bytes: 0,
                         state: "in_progress".to_string(),
                         started_at: now_millis(),
+                        speed_bps: 0,
+                        paused: false,
                     },
                 );
                 if st.storage.downloads.len() > 200 {
@@ -1570,12 +1646,13 @@ fn configure_content_webview(
             push_ui_state(&app_c);
             broadcast_internal_pages(&app_c);
 
-            // Progress listener (throttled so fast downloads never saturate UI IPC)
+            // Progress listener with smoothed real-time speed (bytes/sec)
             {
                 let app_p = Rc::clone(&app_c);
                 let id_p = dl_id.clone();
                 let mut tok_p = EventRegistrationToken::default();
                 let last_bcast = std::cell::Cell::new(0u64);
+                let prev_sample = std::cell::Cell::new((0u64, now_millis()));
                 let h_bytes = BytesReceivedChangedEventHandler::create(Box::new(move |op_opt, _| {
                     if let Some(op) = op_opt {
                         let mut rec: i64 = 0;
@@ -1584,20 +1661,37 @@ fn configure_content_webview(
                             let _ = op.BytesReceived(&mut rec);
                             let _ = op.TotalBytesToReceive(&mut tot);
                         }
+                        let rec_u = rec.max(0) as u64;
+                        let now = now_millis();
+                        let (prev_b, prev_t) = prev_sample.get();
+                        let dt_ms = now.saturating_sub(prev_t);
+                        let new_speed = if dt_ms >= 300 && rec_u >= prev_b {
+                            prev_sample.set((rec_u, now));
+                            Some(rec_u.saturating_sub(prev_b).saturating_mul(1000) / dt_ms)
+                        } else {
+                            None
+                        };
                         {
                             let mut st = app_p.state.borrow_mut();
                             if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id_p) {
-                                d.received_bytes = rec.max(0) as u64;
+                                d.received_bytes = rec_u;
                                 if tot > 0 {
                                     d.total_bytes = tot as u64;
+                                }
+                                if let Some(spd) = new_speed {
+                                    d.speed_bps = if d.speed_bps == 0 {
+                                        spd
+                                    } else {
+                                        (d.speed_bps * 2 + spd) / 3
+                                    };
                                 }
                             }
                         }
                         push_ui_state(&app_p);
-                        let now = now_millis();
                         if now.saturating_sub(last_bcast.get()) >= 250 {
                             last_bcast.set(now);
                             broadcast_internal_pages(&app_p);
+                            refresh_downloads_popup_if_open(&app_p);
                         }
                     }
                     Ok(())
@@ -2322,6 +2416,14 @@ fn handle_shortcut(
         }
     }
 
+    // Shift+Esc: Chrome-style Browser Task Manager
+    if shift && !ctrl && !alt && vk == 0x1B {
+        if !is_repeat {
+            open_or_focus_internal(app, "crbrowser://tasks");
+        }
+        return true;
+    }
+
     // Ctrl+Shift shortcuts
     if ctrl && shift && !alt {
         match vk {
@@ -2384,6 +2486,13 @@ fn handle_shortcut(
     // Ctrl shortcuts
     if ctrl && !shift && !alt {
         match vk {
+            0xBF => {
+                // Ctrl+/: keyboard shortcuts cheatsheet
+                if !is_repeat {
+                    open_shortcuts_popup(app);
+                }
+                return true;
+            }
             0x54 => {
                 // Ctrl+T: new tab
                 if !is_repeat {
@@ -2541,9 +2650,11 @@ pub fn push_ui_state(app: &BrowserApp) {
 }
 
 pub fn flush_ui_state_now(app: &BrowserApp) {
-    let Some(wv) = app.chrome_wv.borrow().clone() else {
+    let chrome_opt = app.chrome_wv.borrow().clone();
+    let vtabs_opt = app.vtabs_wv.borrow().clone();
+    if chrome_opt.is_none() && vtabs_opt.is_none() {
         return;
-    };
+    }
     app.ui_last_push_ms.set(now_millis());
     let snapshot = app.state.borrow().ui_snapshot();
     if let Ok(json_str) = serde_json::to_string(&json!({
@@ -2551,8 +2662,15 @@ pub fn flush_ui_state_now(app: &BrowserApp) {
         "data": snapshot,
     })) {
         let w = to_wide(&json_str);
-        unsafe {
-            let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+        if let Some(wv) = chrome_opt {
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+            }
+        }
+        if let Some(vwv) = vtabs_opt {
+            unsafe {
+                let _ = vwv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+            }
         }
     }
 }
@@ -2560,6 +2678,36 @@ pub fn flush_ui_state_now(app: &BrowserApp) {
 fn build_internal_page_data_json(app: &BrowserApp, display_url: &str) -> Option<String> {
     let route = pages::internal_route_name(display_url);
     let include_workspace = route == "code";
+    let include_tasks = route == "tasks";
+    let task_manager = if include_tasks {
+        let (host_mb, webview_mb, webview_procs) = crate::window::measure_browser_memory_mb();
+        let st = app.state.borrow();
+        let focused_id = st.focused_tab_id();
+        let tab_rows: Vec<Value> = st
+            .tabs
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "title": t.title,
+                    "url": t.url,
+                    "pinned": t.pinned,
+                    "audible": t.audible,
+                    "suspended": t.suspended,
+                    "loaded": t.webview.is_some(),
+                    "is_active": focused_id == Some(t.id) || st.left_tab_id == Some(t.id) || st.right_tab_id == Some(t.id),
+                })
+            })
+            .collect();
+        json!({
+            "host_mb": host_mb,
+            "webview_mb": webview_mb,
+            "webview_procs": webview_procs,
+            "tabs": tab_rows,
+        })
+    } else {
+        Value::Null
+    };
     let payload = {
         let st = app.state.borrow();
         let ws_files = if include_workspace {
@@ -2578,6 +2726,7 @@ fn build_internal_page_data_json(app: &BrowserApp, display_url: &str) -> Option<
             "userscripts": st.storage.userscripts,
             "workspace_files": ws_files,
             "workspace_dir": st.storage.workspace_dir().to_string_lossy().to_string(),
+            "task_manager": task_manager,
             "incognito": st.storage.incognito,
             "version": crate::updater::APP_VERSION,
         })
@@ -3853,6 +4002,12 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
         "chrome_ready" => {
             push_ui_state(app);
         }
+        "vtabs_ready" => {
+            flush_ui_state_now(app);
+        }
+        "toggle_vertical_tabs" => toggle_vertical_tabs(app),
+        "toggle_vertical_tabs_collapse" => toggle_vertical_tabs_collapse(app),
+        "dedupe_tabs" => dedupe_tabs(app),
         "window_drag" => app.post_deferred(DeferredAction::StartWindowDrag),
         "window_minimize" => app.minimize(),
         "window_toggle_maximize" => app.toggle_maximize(),
@@ -3918,6 +4073,29 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 let x = v["x"].as_i64().unwrap_or(120) as i32;
                 let y = v["y"].as_i64().unwrap_or(114) as i32;
                 open_bookmark_menu(app, id, x, y);
+            }
+        }
+        "open_bookmark_folder_menu" => {
+            if let Some(folder) = v["folder"].as_str() {
+                let x = v["x"].as_i64().unwrap_or(120) as i32;
+                let y = v["y"].as_i64().unwrap_or(114) as i32;
+                open_bookmark_folder_menu(app, folder, x, y);
+            }
+        }
+        "open_bookmark_overflow_popup" => {
+            let x = v["x"].as_i64().unwrap_or(900) as i32;
+            let y = v["y"].as_i64().unwrap_or(114) as i32;
+            open_bookmark_overflow_popup(app, x, y);
+        }
+        "move_bookmark_to_folder" => {
+            if let (Some(id), Some(folder)) = (v["id"].as_str(), v["folder"].as_str()) {
+                if app.state.borrow_mut().storage.move_bookmark_to_folder(id, folder) {
+                    app.state
+                        .borrow_mut()
+                        .set_toast(format!("북마크를 '{folder}' 폴더로 이동했습니다"), "success");
+                    push_ui_state(app);
+                    broadcast_internal_pages(app);
+                }
             }
         }
         "reorder_bookmark" => {
@@ -4239,6 +4417,8 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             | "toggle_block_notifications"
             | "delete_profile"
             | "delete_scrap"
+            | "download_pause"
+            | "download_resume"
     ) || (in_side_panel && action == "clip_current_page");
     if !keep_open {
         app.hide_popup();
@@ -4263,6 +4443,10 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         "reopen_closed" => reopen_closed_tab(app),
         "toggle_split" => toggle_split_view(app),
         "swap_split" => swap_split_panes(app),
+        "toggle_vertical_tabs" => toggle_vertical_tabs(app),
+        "dedupe_tabs" => dedupe_tabs(app),
+        "open_tasks" => open_or_focus_internal(app, "crbrowser://tasks"),
+        "open_shortcuts" => open_shortcuts_popup(app),
         "toggle_bookmark_bar" => toggle_bookmark_bar(app),
         "open_bookmarks" => open_or_focus_internal(app, "crbrowser://bookmarks"),
         "open_history" => open_or_focus_internal(app, "crbrowser://history"),
@@ -4362,6 +4546,45 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         "open_bookmark_folder_all" => {
             if let Some(folder) = v["folder"].as_str() {
                 open_all_bookmarks_in_folder(app, folder);
+            }
+        }
+        "rename_bookmark_folder" => {
+            if let (Some(old_name), Some(new_name)) =
+                (v["old_name"].as_str(), v["new_name"].as_str())
+            {
+                let n = app
+                    .state
+                    .borrow_mut()
+                    .storage
+                    .rename_bookmark_folder(old_name, new_name);
+                if n > 0 {
+                    app.state.borrow_mut().set_toast(
+                        format!("폴더 이름을 '{new_name}'(으)로 변경했습니다"),
+                        "success",
+                    );
+                    push_ui_state(app);
+                    broadcast_internal_pages(app);
+                }
+            }
+        }
+        "delete_bookmark_folder" => {
+            if let Some(folder) = v["folder"].as_str() {
+                let move_to_root = v["move_to_root"].as_bool().unwrap_or(true);
+                let n = app
+                    .state
+                    .borrow_mut()
+                    .storage
+                    .delete_bookmark_folder(folder, move_to_root);
+                if n > 0 {
+                    let msg = if move_to_root {
+                        format!("'{folder}' 폴더 해제 (북마크 {n}개 최상위 이동)")
+                    } else {
+                        format!("'{folder}' 폴더와 북마크 {n}개를 삭제했습니다")
+                    };
+                    app.state.borrow_mut().set_toast(msg, "info");
+                    push_ui_state(app);
+                    broadcast_internal_pages(app);
+                }
             }
         }
         "open_qr_popup" => open_qr_popup(app, None),
@@ -4776,6 +4999,16 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 app.open_path_in_shell(p, true);
             }
         }
+        "download_pause" => {
+            if let Some(id) = v["id"].as_str() {
+                pause_download(app, id);
+            }
+        }
+        "download_resume" => {
+            if let Some(id) = v["id"].as_str() {
+                resume_download(app, id);
+            }
+        }
         "download_cancel" => {
             if let Some(id) = v["id"].as_str() {
                 cancel_download(app, id);
@@ -4945,6 +5178,45 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 open_all_bookmarks_in_folder(app, folder);
             }
         }
+        "rename_bookmark_folder" => {
+            if let (Some(old_name), Some(new_name)) =
+                (v["old_name"].as_str(), v["new_name"].as_str())
+            {
+                let n = app
+                    .state
+                    .borrow_mut()
+                    .storage
+                    .rename_bookmark_folder(old_name, new_name);
+                if n > 0 {
+                    app.state.borrow_mut().set_toast(
+                        format!("폴더 이름을 '{new_name}'(으)로 변경했습니다"),
+                        "success",
+                    );
+                    push_ui_state(app);
+                    broadcast_internal_pages(app);
+                }
+            }
+        }
+        "delete_bookmark_folder" => {
+            if let Some(folder) = v["folder"].as_str() {
+                let move_to_root = v["move_to_root"].as_bool().unwrap_or(true);
+                let n = app
+                    .state
+                    .borrow_mut()
+                    .storage
+                    .delete_bookmark_folder(folder, move_to_root);
+                if n > 0 {
+                    let msg = if move_to_root {
+                        format!("'{folder}' 폴더 해제 (북마크 {n}개 최상위 이동)")
+                    } else {
+                        format!("'{folder}' 폴더와 북마크 {n}개를 삭제했습니다")
+                    };
+                    app.state.borrow_mut().set_toast(msg, "info");
+                    push_ui_state(app);
+                    broadcast_internal_pages(app);
+                }
+            }
+        }
         "delete_bookmark" => {
             if let Some(id) = v["id"].as_str() {
                 let mut st = app.state.borrow_mut();
@@ -4982,6 +5254,16 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 app.open_path_in_shell(p, true);
             }
         }
+        "download_pause" => {
+            if let Some(id) = v["id"].as_str() {
+                pause_download(app, id);
+            }
+        }
+        "download_resume" => {
+            if let Some(id) = v["id"].as_str() {
+                resume_download(app, id);
+            }
+        }
         "download_cancel" => {
             if let Some(id) = v["id"].as_str() {
                 cancel_download(app, id);
@@ -4997,9 +5279,10 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             broadcast_internal_pages(app);
         }
         "update_settings" => {
-            let (need_layout, theme_changed) = {
+            let (need_layout, need_vtabs, theme_changed) = {
                 let mut st = app.state.borrow_mut();
                 let prev_bm = st.storage.settings.show_bookmark_bar;
+                let prev_vtabs = st.storage.settings.vertical_tabs;
                 let prev_theme = st.storage.settings.theme.clone();
                 let prev_accent = st.storage.settings.accent_color.clone();
                 let prev_force_dark = st.storage.settings.force_dark_web;
@@ -5015,6 +5298,9 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 }
                 if let Some(b) = v["show_bookmark_bar"].as_bool() {
                     s.show_bookmark_bar = b;
+                }
+                if let Some(b) = v["vertical_tabs"].as_bool() {
+                    s.vertical_tabs = b;
                 }
                 if let Some(b) = v["restore_session"].as_bool() {
                     s.restore_session = b;
@@ -5061,14 +5347,18 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 if let Some(b) = v["https_first"].as_bool() {
                     s.https_first = b;
                 }
-                let bm_changed = prev_bm != s.show_bookmark_bar;
+                let bm_changed = prev_bm != s.show_bookmark_bar || prev_vtabs != s.vertical_tabs;
+                let want_vtabs = s.vertical_tabs;
                 let th_changed = prev_theme != s.theme
                     || prev_accent != s.accent_color
                     || prev_force_dark != s.force_dark_web;
                 st.storage.save_settings();
                 st.set_toast("설정이 저장되었습니다", "success");
-                (bm_changed, th_changed)
+                (bm_changed, want_vtabs, th_changed)
             };
+            if need_vtabs {
+                ensure_vtabs_webview(app);
+            }
             if need_layout {
                 app.layout_webviews();
             }
@@ -5282,6 +5572,8 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                                 received_bytes: size,
                                 state: "completed".to_string(),
                                 started_at: now_millis(),
+                                speed_bps: 0,
+                                paused: false,
                             },
                         );
                         st.storage.save_downloads();
@@ -5306,6 +5598,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
         "code_run_local" => {
             let name = v["name"].as_str().unwrap_or("main.txt").to_string();
             let content = v["content"].as_str().unwrap_or("").to_string();
+            let stdin_input = v["stdin"].as_str().unwrap_or("").to_string();
             let local_path = v["path"]
                 .as_str()
                 .map(str::trim)
@@ -5318,7 +5611,62 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 name,
                 content,
                 local_path,
+                stdin_input,
             );
+        }
+        "code_create_local_file" => {
+            let folder = v["folder"].as_str().unwrap_or("");
+            let name = v["name"].as_str().unwrap_or("");
+            match code_runner::create_file_in_folder(folder, name) {
+                Ok(full_path) => {
+                    let path_str = full_path.to_string_lossy().to_string();
+                    let wv_opt = app
+                        .state
+                        .borrow()
+                        .tab_by_id(tab_id)
+                        .and_then(|t| t.webview.clone());
+                    if let Some(wv) = wv_opt {
+                        let msg = json!({
+                            "type": "local_file_created",
+                            "name": name.trim().replace('\\', "/"),
+                            "path": path_str,
+                        });
+                        if let Ok(s) = serde_json::to_string(&msg) {
+                            let w = to_wide(&s);
+                            unsafe {
+                                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+                            }
+                        }
+                    }
+                    app.state
+                        .borrow_mut()
+                        .set_toast(format!("로컬 파일 생성됨: {name}"), "success");
+                    push_ui_state(app);
+                }
+                Err(e) => {
+                    app.state
+                        .borrow_mut()
+                        .set_toast(format!("파일 생성 실패: {e}"), "warn");
+                    push_ui_state(app);
+                }
+            }
+        }
+        "dedupe_tabs" => dedupe_tabs(app),
+        "task_focus_tab" => {
+            if let Some(tid) = v["tab_id"].as_u64() {
+                activate_tab(app, tid);
+            }
+        }
+        "task_suspend_tab" => {
+            if let Some(tid) = v["tab_id"].as_u64() {
+                suspend_single_tab(app, tid);
+            }
+        }
+        "task_close_tab" => {
+            if let Some(tid) = v["tab_id"].as_u64() {
+                close_tab(app, tid);
+                broadcast_internal_pages(app);
+            }
         }
         "code_save_local_file" => {
             let content = v["content"].as_str().unwrap_or("").to_string();
@@ -5710,6 +6058,8 @@ fn capture_tab_screenshot(app: &Rc<BrowserApp>, tab_id: u64, full_page: bool) {
                         received_bytes: len,
                         state: "completed".to_string(),
                         started_at: ts,
+                        speed_bps: 0,
+                        paused: false,
                     },
                 );
                 st.storage.save_downloads();
@@ -6278,6 +6628,8 @@ fn save_page_pdf_to_path(app: &Rc<BrowserApp>, tab_id: u64, path: std::path::Pat
                         received_bytes: size,
                         state: "completed".to_string(),
                         started_at: now_millis(),
+                        speed_bps: 0,
+                        paused: false,
                     },
                 );
                 st.storage.save_downloads();
@@ -6753,4 +7105,256 @@ fn open_all_bookmarks_in_folder(app: &Rc<BrowserApp>, folder: &str) {
         .borrow_mut()
         .set_toast(format!("'{folder}' 폴더의 북마크 {count}개를 열었습니다"), "info");
     push_ui_state(app);
+}
+
+fn open_bookmark_folder_menu(app: &BrowserApp, folder: &str, x: i32, y: i32) {
+    let (theme, accent) = {
+        let st = app.state.borrow();
+        (
+            st.storage.settings.theme.clone(),
+            st.storage.settings.accent_color.clone(),
+        )
+    };
+    let payload = json!({
+        "kind": "bookmark_folder_menu",
+        "folder": folder,
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::BookmarkFolderMenu, x, y, 260, 210, false, &s);
+    }
+}
+
+fn open_bookmark_overflow_popup(app: &BrowserApp, x: i32, y: i32) {
+    if app.state.borrow().popup_kind == PopupKind::BookmarkOverflow {
+        app.hide_popup();
+        return;
+    }
+    let (bms, theme, accent): (Vec<Bookmark>, String, String) = {
+        let st = app.state.borrow();
+        (
+            st.storage.bookmarks.clone(),
+            st.storage.settings.theme.clone(),
+            st.storage.settings.accent_color.clone(),
+        )
+    };
+    let pw = 320;
+    let ph = (78 + bms.len() * 44).clamp(140, 440) as i32;
+    let payload = json!({
+        "kind": "bookmark_overflow",
+        "bookmarks": bms,
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::BookmarkOverflow, (x - pw).max(12), y, pw, ph, false, &s);
+    }
+}
+
+fn open_shortcuts_popup(app: &BrowserApp) {
+    if app.state.borrow().popup_kind == PopupKind::Shortcuts {
+        app.hide_popup();
+        return;
+    }
+    let (theme, accent) = {
+        let st = app.state.borrow();
+        (
+            st.storage.settings.theme.clone(),
+            st.storage.settings.accent_color.clone(),
+        )
+    };
+    let (cw, ch) = app.client_logical_size();
+    let pw = 500.min((cw - 32).max(340));
+    let ph = 520.min((ch - 100).max(320));
+    let x = ((cw - pw) / 2).max(16);
+    let y = 92;
+    let payload = json!({
+        "kind": "shortcuts",
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::Shortcuts, x, y, pw, ph, false, &s);
+    }
+}
+
+fn toggle_vertical_tabs(app: &Rc<BrowserApp>) {
+    let enabled = {
+        let mut st = app.state.borrow_mut();
+        st.storage.settings.vertical_tabs = !st.storage.settings.vertical_tabs;
+        let on = st.storage.settings.vertical_tabs;
+        st.storage.save_settings();
+        st.set_toast(
+            if on {
+                "세로 탭 모드로 전환되었습니다"
+            } else {
+                "상단 가로 탭 모드로 복귀했습니다"
+            },
+            "info",
+        );
+        on
+    };
+    if enabled {
+        ensure_vtabs_webview(app);
+    }
+    app.layout_webviews();
+    push_ui_state(app);
+    broadcast_internal_pages(app);
+}
+
+fn toggle_vertical_tabs_collapse(app: &Rc<BrowserApp>) {
+    {
+        let mut st = app.state.borrow_mut();
+        st.storage.settings.vertical_tabs_collapsed =
+            !st.storage.settings.vertical_tabs_collapsed;
+        st.storage.save_settings();
+    }
+    app.layout_webviews();
+    push_ui_state(app);
+}
+
+fn dedupe_tabs(app: &Rc<BrowserApp>) {
+    let to_close: Vec<u64> = {
+        let st = app.state.borrow();
+        let focused = st.focused_tab_id();
+        let mut seen = std::collections::HashSet::new();
+        let mut dup_ids = Vec::new();
+        // Keep focused tab first so we never unexpectedly close the active tab!
+        if let Some(fid) = focused {
+            if let Some(t) = st.tab_by_id(fid) {
+                let key = t.url.trim().trim_end_matches('/').to_ascii_lowercase();
+                if !key.is_empty() && key != "crbrowser://newtab" {
+                    seen.insert(key);
+                }
+            }
+        }
+        for t in &st.tabs {
+            if Some(t.id) == focused || t.pinned {
+                continue;
+            }
+            let key = t.url.trim().trim_end_matches('/').to_ascii_lowercase();
+            if key.is_empty() || key == "crbrowser://newtab" {
+                continue;
+            }
+            if !seen.insert(key) {
+                dup_ids.push(t.id);
+            }
+        }
+        dup_ids
+    };
+    if to_close.is_empty() {
+        app.state
+            .borrow_mut()
+            .set_toast("중복된 탭이 없습니다", "info");
+        push_ui_state(app);
+        return;
+    }
+    let count = to_close.len();
+    for id in to_close {
+        close_tab(app, id);
+    }
+    app.state
+        .borrow_mut()
+        .set_toast(format!("중복 탭 {count}개를 정리했습니다"), "success");
+    push_ui_state(app);
+    broadcast_internal_pages(app);
+}
+
+fn suspend_single_tab(app: &Rc<BrowserApp>, tab_id: u64) {
+    let wv_opt = {
+        let st = app.state.borrow();
+        let is_visible = st.left_tab_id == Some(tab_id) || st.right_tab_id == Some(tab_id);
+        if is_visible {
+            None
+        } else {
+            st.tab_by_id(tab_id)
+                .filter(|t| !t.suspended && !t.audible)
+                .and_then(|t| t.webview.clone())
+        }
+    };
+    let Some(wv) = wv_opt else {
+        return;
+    };
+    if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+        let app_c = Rc::clone(app);
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
+            if hr.is_ok() && ok {
+                {
+                    let mut st = app_c.state.borrow_mut();
+                    if let Some(t) = st.tab_by_id_mut(tab_id) {
+                        t.suspended = true;
+                    }
+                    st.set_toast("탭을 절전 모드로 전환했습니다", "success");
+                }
+                push_ui_state(&app_c);
+                broadcast_internal_pages(&app_c);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv3.TrySuspend(&handler);
+        }
+    }
+}
+
+fn refresh_downloads_popup_if_open(app: &BrowserApp) {
+    if app.state.borrow().popup_kind != PopupKind::Downloads {
+        return;
+    }
+    let (dls, theme, accent): (Vec<DownloadRecord>, String, String) = {
+        let st = app.state.borrow();
+        (
+            st.storage.downloads.iter().take(8).cloned().collect(),
+            st.storage.settings.theme.clone(),
+            st.storage.settings.accent_color.clone(),
+        )
+    };
+    let payload = json!({
+        "kind": "downloads",
+        "downloads": dls,
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        if let Some(wv) = app.popup_wv.borrow().clone() {
+            let w = to_wide(&s);
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+            }
+        }
+    }
+}
+
+fn pause_download(app: &Rc<BrowserApp>, id: &str) {
+    let op_opt = app.state.borrow().active_downloads.get(id).cloned();
+    if let Some(op) = op_opt {
+        if unsafe { op.Pause() }.is_ok() {
+            let mut st = app.state.borrow_mut();
+            if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
+                d.paused = true;
+                d.speed_bps = 0;
+            }
+            st.set_toast("다운로드를 일시정지했습니다", "info");
+        }
+        push_ui_state(app);
+        broadcast_internal_pages(app);
+        refresh_downloads_popup_if_open(app);
+    }
+}
+
+fn resume_download(app: &Rc<BrowserApp>, id: &str) {
+    let op_opt = app.state.borrow().active_downloads.get(id).cloned();
+    if let Some(op) = op_opt {
+        if unsafe { op.Resume() }.is_ok() {
+            let mut st = app.state.borrow_mut();
+            if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
+                d.paused = false;
+            }
+            st.set_toast("다운로드를 재개했습니다", "success");
+        }
+        push_ui_state(app);
+        broadcast_internal_pages(app);
+        refresh_downloads_popup_if_open(app);
+    }
 }

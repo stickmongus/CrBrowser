@@ -5,6 +5,7 @@ pub const INTERNAL_HOST: &str = "https://cbrowser.example";
 pub const CHROME_HTML: &str = include_str!("../assets/chrome.html");
 pub const POPUP_HTML: &str = include_str!("../assets/popup.html");
 pub const PAGES_HTML: &str = include_str!("../assets/pages.html");
+pub const VTABS_HTML: &str = include_str!("../assets/vtabs.html");
 
 pub fn to_display_url(webview_url: &str) -> String {
     if let Some(rest) = webview_url.strip_prefix(INTERNAL_HOST) {
@@ -76,6 +77,7 @@ pub fn internal_route_title(url: &str) -> Option<&'static str> {
         "downloads" => "다운로드",
         "extensions" => "확장 기능",
         "code" => "코드 에디터",
+        "tasks" => "작업 관리자",
         "settings" => "설정",
         "changelog" => "업데이트 로그",
         _ => "CrBrowser",

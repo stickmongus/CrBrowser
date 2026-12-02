@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<style>
+  :root {
+    --bg: #14161c;
+    --surface: #1c1f28;
+    --hover: rgba(255,255,255,0.08);
+    --active: #252936;
+    --text: #eef1f7;
+    --muted: #9aa4b6;
+    --border: rgba(255,255,255,0.08);
+    --accent: #4f8cff;
+    --danger: #e5484d;
+  }
+  [data-theme="light"] {
+    --bg: #eef1f6;
+    --surface: #ffffff;
+    --hover: rgba(15,23,42,0.07);
+    --active: #ffffff;
+    --text: #161b26;
+    --muted: #5c6678;
+    --border: rgba(15,23,42,0.1);
+  }
+  [data-theme="midnight"] {
+    --bg: #0b0d12;
+    --surface: #12151f;
+    --active: #1a1f2e;
+    --border: rgba(255,255,255,0.06);
+  }
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: var(--bg); color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", "Malgun Gothic", sans-serif;
+    font-size: 12.5px;
+    border-right: 1px solid var(--border);
+  }
+  .shell {
+    display: flex; flex-direction: column; width: 100%; height: 100%;
+    padding: 8px 6px; gap: 6px;
+  }
+  .head {
+    display: flex; align-items: center; justify-content: space-between; gap: 4px;
+    flex-shrink: 0;
+  }
+  .head-title {
+    font-size: 11.5px; font-weight: 700; color: var(--muted);
+    padding-left: 4px; letter-spacing: 0.2px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .icon-btn {
+    width: 28px; height: 28px; border: 0; border-radius: 7px;
+    background: transparent; color: var(--text); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0; transition: background .12s;
+  }
+  .icon-btn:hover { background: var(--hover); }
+  .icon-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  .search-wrap {
+    display: flex; align-items: center; gap: 6px;
+    height: 30px; padding: 0 8px; border-radius: 8px;
+    background: var(--surface); border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .search-wrap svg { width: 13px; height: 13px; stroke: var(--muted); fill: none; stroke-width: 1.9; flex-shrink: 0; }
+  .search-wrap input {
+    flex: 1; min-width: 0; border: 0; outline: none; background: transparent;
+    color: var(--text); font-family: inherit; font-size: 12px;
+  }
+  .list {
+    flex: 1; overflow-y: auto; overflow-x: hidden;
+    display: flex; flex-direction: column; gap: 2px; min-height: 0;
+  }
+  .list::-webkit-scrollbar { width: 5px; }
+  .list::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.28); border-radius: 99px; }
+  .vgrp {
+    display: flex; align-items: center; justify-content: space-between;
+    height: 24px; padding: 0 8px; margin-top: 4px; border-radius: 6px;
+    border: 0; color: #fff; font-size: 11px; font-weight: 700;
+    cursor: pointer; text-align: left;
+  }
+  .vtab {
+    height: 34px; padding: 0 8px; border-radius: 8px;
+    display: flex; align-items: center; gap: 8px; cursor: pointer;
+    position: relative; flex-shrink: 0; border: 1px solid transparent;
+    transition: background .12s;
+  }
+  .vtab:hover { background: var(--hover); }
+  .vtab.active { background: var(--active); border-color: var(--border); }
+  .vtab.active::before {
+    content: ""; position: absolute; left: 0; top: 6px; bottom: 6px;
+    width: 3px; border-radius: 3px; background: var(--accent);
+  }
+  .vtab.in-group { border-left: 2px solid var(--grp-color, var(--accent)); }
+  .vtab.suspended { opacity: 0.6; }
+  .vtab.drag-over { box-shadow: inset 0 2px 0 var(--accent); }
+  .vtab-ic {
+    width: 16px; height: 16px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .vtab-ic img { width: 15px; height: 15px; border-radius: 3px; object-fit: contain; }
+  .vtab-ic svg { width: 14px; height: 14px; stroke: var(--muted); fill: none; stroke-width: 1.8; }
+  .vtab-title {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 12.5px;
+  }
+  .vtab-badge {
+    font-size: 10px; padding: 1px 4px; border-radius: 4px;
+    background: rgba(79,140,255,0.2); color: #8cb8ff; font-weight: 700; flex-shrink: 0;
+  }
+  .vtab-x {
+    width: 20px; height: 20px; border: 0; border-radius: 5px;
+    background: transparent; color: var(--muted); cursor: pointer;
+    display: none; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .vtab:hover .vtab-x, .vtab.active .vtab-x { display: inline-flex; }
+  .vtab-x:hover { background: rgba(229,72,77,0.2); color: #ff8589; }
+  .vtab-x svg { width: 12px; height: 12px; stroke: currentColor; fill: none; stroke-width: 2; }
+  .foot {
+    display: flex; flex-direction: column; gap: 4px;
+    padding-top: 6px; border-top: 1px solid var(--border); flex-shrink: 0;
+  }
+  .foot-btn {
+    height: 32px; padding: 0 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+    display: flex; align-items: center; gap: 8px; justify-content: center;
+    transition: background .12s;
+  }
+  .foot-btn:hover { background: var(--hover); }
+  .foot-btn.primary { background: var(--accent); border-color: transparent; color: #fff; font-weight: 600; }
+  .foot-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; flex-shrink: 0; }
+  .spinner {
+    width: 13px; height: 13px; border: 2px solid rgba(154,164,182,0.3);
+    border-top-color: var(--accent); border-radius: 50%; animation: sp .75s linear infinite;
+  }
+  @keyframes sp { to { transform: rotate(360deg); } }
+
+  /* Collapsed narrow icon-only rail (54px) */
+  body.collapsed .head-title,
+  body.collapsed .search-wrap,
+  body.collapsed .vtab-title,
+  body.collapsed .vtab-badge,
+  body.collapsed .vtab-x,
+  body.collapsed .vgrp span,
+  body.collapsed .foot-btn span,
+  body.collapsed #btn-dedupe,
+  body.collapsed #btn-horiz { display: none !important; }
+  body.collapsed .head { justify-content: center; }
+  body.collapsed .vtab { justify-content: center; padding: 0; }
+  body.collapsed .foot-btn { padding: 0; }
+  body.collapsed .vgrp { height: 6px; padding: 0; border-radius: 3px; }
+</style>
+</head>
+<body>
+  <div class="shell">
+    <div class="head">
+      <span class="head-title" id="vt-count">열린 탭</span>
+      <div style="display:flex;align-items:center;gap:2px;">
+        <button class="icon-btn" id="btn-dedupe" title="중복 탭 한 번에 정리">
+          <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-horiz" title="상단 가로 탭으로 복귀">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-collapse" title="세로 탭 접기/펼치기">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="search-wrap">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="vt-q" placeholder="열린 탭 검색...">
+    </div>
+    <div class="list" id="vt-list"></div>
+    <div class="foot">
+      <button class="foot-btn primary" id="btn-new" title="새 탭 (Ctrl+T)">
+        <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <span>새 탭</span>
+      </button>
+    </div>
+  </div>
+<script>
+const post = (msg) => window.chrome?.webview?.postMessage(msg);
+const GLOBE_SVG = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg>';
+const CLOSE_SVG = '<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>';
+
+let lastState = null;
+let filterText = '';
+let dragId = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function render(s) {
+  if (!s) return;
+  lastState = s;
+  document.documentElement.dataset.theme = s.settings.theme || 'dark';
+  document.documentElement.style.setProperty('--accent', s.settings.accent_color || '#4f8cff');
+  document.body.classList.toggle('collapsed', !!s.settings.vertical_tabs_collapsed);
+  document.getElementById('vt-count').textContent = `열린 탭 (${s.tabs.length})`;
+
+  const list = document.getElementById('vt-list');
+  list.innerHTML = '';
+  const q = filterText.trim().toLowerCase();
+  const groupMap = new Map((s.groups || []).map(g => [g.id, g]));
+  let prevGid = null;
+
+  for (const t of s.tabs) {
+    if (q && !(t.title || '').toLowerCase().includes(q) && !(t.url || '').toLowerCase().includes(q)) {
+      continue;
+    }
+    const grp = t.group_id ? groupMap.get(t.group_id) : null;
+    if (grp && t.group_id !== prevGid && !q) {
+      const gbtn = document.createElement('button');
+      gbtn.className = 'vgrp';
+      gbtn.style.background = grp.color || '#4f8cff';
+      gbtn.title = grp.name;
+      gbtn.innerHTML = `<span>${esc(grp.name)}</span><span>${grp.collapsed ? '+' : '−'}</span>`;
+      gbtn.onclick = () => post({ type: 'toggle_group_collapse', group_id: grp.id });
+      list.appendChild(gbtn);
+    }
+    prevGid = grp ? t.group_id : null;
+    if (grp && grp.collapsed && !q && !t.is_focused_active && !t.is_left_active && !t.is_right_active) {
+      continue;
+    }
+
+    const row = document.createElement('div');
+    row.className = 'vtab'
+      + (t.is_focused_active ? ' active' : '')
+      + (t.suspended ? ' suspended' : '')
+      + (grp ? ' in-group' : '');
+    if (grp) row.style.setProperty('--grp-color', grp.color || '#4f8cff');
+    row.draggable = true;
+    row.title = `${t.title || '새 탭'}\n${t.url || ''}${t.suspended ? '\n(절전됨)' : ''}`;
+
+    const ic = document.createElement('div');
+    ic.className = 'vtab-ic';
+    if (t.loading) {
+      ic.innerHTML = '<div class="spinner"></div>';
+    } else if (t.favicon) {
+      const img = document.createElement('img');
+      img.src = t.favicon;
+      img.draggable = false;
+      img.onerror = () => { ic.innerHTML = GLOBE_SVG; };
+      ic.appendChild(img);
+    } else {
+      ic.innerHTML = GLOBE_SVG;
+    }
+    row.appendChild(ic);
+
+    const ttl = document.createElement('span');
+    ttl.className = 'vtab-title';
+    ttl.textContent = t.title || '새 탭';
+    row.appendChild(ttl);
+
+    if (s.split_active && (t.is_left_active || t.is_right_active)) {
+      const b = document.createElement('span');
+      b.className = 'vtab-badge';
+      b.textContent = t.is_left_active ? 'L' : 'R';
+      row.appendChild(b);
+    } else if (t.pinned) {
+      const b = document.createElement('span');
+      b.className = 'vtab-badge';
+      b.textContent = '고정';
+      row.appendChild(b);
+    }
+
+    if (!t.pinned) {
+      const x = document.createElement('button');
+      x.className = 'vtab-x';
+      x.innerHTML = CLOSE_SVG;
+      x.title = '탭 닫기';
+      x.onmousedown = (e) => { e.stopPropagation(); e.preventDefault(); };
+      x.onclick = (e) => { e.stopPropagation(); post({ type: 'close_tab', id: t.id }); };
+      row.appendChild(x);
+    }
+
+    row.onmousedown = (e) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        post({ type: 'close_tab', id: t.id });
+      } else if (e.button === 0 && !e.target.closest('button')) {
+        post({ type: 'activate_tab', id: t.id });
+      }
+    };
+    row.oncontextmenu = (e) => {
+      e.preventDefault();
+      post({ type: 'open_tab_menu', id: t.id, x: Math.round(e.clientX + 6), y: Math.round(e.clientY + 86) });
+    };
+    row.ondragstart = (e) => {
+      dragId = t.id;
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/plain', String(t.id)); } catch {}
+    };
+    row.ondragover = (e) => {
+      if (dragId && dragId !== t.id) {
+        e.preventDefault();
+        row.classList.add('drag-over');
+      }
+    };
+    row.ondragleave = () => row.classList.remove('drag-over');
+    row.ondrop = (e) => {
+      e.preventDefault();
+      row.classList.remove('drag-over');
+      if (dragId && dragId !== t.id) {
+        post({ type: 'reorder_tab', from: dragId, to: t.id });
+      }
+      dragId = null;
+    };
+    row.ondragend = () => {
+      dragId = null;
+      list.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+    };
+    list.appendChild(row);
+  }
+}
+
+document.getElementById('vt-q').oninput = (e) => { filterText = e.target.value; render(lastState); };
+document.getElementById('btn-new').onclick = () => post({ type: 'new_tab', url: 'crbrowser://newtab' });
+document.getElementById('btn-collapse').onclick = () => post({ type: 'toggle_vertical_tabs_collapse' });
+document.getElementById('btn-horiz').onclick = () => post({ type: 'toggle_vertical_tabs' });
+document.getElementById('btn-dedupe').onclick = () => post({ type: 'dedupe_tabs' });
+
+window.chrome?.webview?.addEventListener('message', (ev) => {
+  const msg = ev.data;
+  if (msg && msg.type === 'state') render(msg.data);
+});
+post({ type: 'vtabs_ready' });
+</script>
+</body>
+</html>

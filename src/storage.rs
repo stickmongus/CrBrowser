@@ -56,6 +56,8 @@ pub struct Settings {
     pub block_notifications_by_default: bool,
     pub https_first: bool,
     pub site_permissions: HashMap<String, HashMap<String, String>>,
+    pub vertical_tabs: bool,
+    pub vertical_tabs_collapsed: bool,
 }
 
 impl Default for Settings {
@@ -86,6 +88,8 @@ impl Default for Settings {
             block_notifications_by_default: true,
             https_first: false,
             site_permissions: HashMap::new(),
+            vertical_tabs: false,
+            vertical_tabs_collapsed: false,
         }
     }
 }
@@ -187,6 +191,10 @@ pub struct DownloadRecord {
     pub received_bytes: u64,
     pub state: String, // "in_progress" | "completed" | "interrupted" | "cancelled"
     pub started_at: u64,
+    #[serde(default)]
+    pub speed_bps: u64,
+    #[serde(default)]
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,53 +561,99 @@ impl Storage {
         let mut added = 0usize;
         let mut idx = 0usize;
         let now = now_millis();
-        while let Some(pos) = lower[idx..].find("<a ") {
-            let start = idx + pos;
+        let mut folder_stack: Vec<String> = Vec::new();
+        let mut pending_folder: Option<String> = None;
+
+        let unescape = |s: &str| {
+            s.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+        };
+
+        while idx < lower.len() {
+            let Some(lt_rel) = lower[idx..].find('<') else {
+                break;
+            };
+            let start = idx + lt_rel;
             let Some(gt_rel) = lower[start..].find('>') else {
                 break;
             };
             let tag_end = start + gt_rel;
-            let tag_str = &html[start..tag_end];
             let tag_lower = &lower[start..tag_end];
-            let Some(close_rel) = lower[tag_end + 1..].find("</a>") else {
+            let tag_str = &html[start..tag_end];
+
+            if tag_lower.starts_with("<h3") {
+                if let Some(close_rel) = lower[tag_end + 1..].find("</h3>") {
+                    let raw_name = html[tag_end + 1..tag_end + 1 + close_rel].trim();
+                    let name = unescape(raw_name);
+                    if !name.is_empty()
+                        && !name.eq_ignore_ascii_case("bookmarks bar")
+                        && !name.eq_ignore_ascii_case("북마크바")
+                        && !name.eq_ignore_ascii_case("favorites bar")
+                    {
+                        pending_folder = Some(name);
+                    } else {
+                        pending_folder = Some(String::new());
+                    }
+                    idx = tag_end + 1 + close_rel + 5;
+                    continue;
+                }
+            } else if tag_lower.starts_with("<dl") {
+                if let Some(f) = pending_folder.take() {
+                    folder_stack.push(f);
+                } else {
+                    folder_stack.push(String::new());
+                }
                 idx = tag_end + 1;
                 continue;
-            };
-            let title_raw = html[tag_end + 1..tag_end + 1 + close_rel].trim();
-            idx = tag_end + 1 + close_rel + 4;
+            } else if tag_lower.starts_with("</dl") {
+                folder_stack.pop();
+                idx = tag_end + 1;
+                continue;
+            } else if tag_lower.starts_with("<a ") {
+                if let Some(close_rel) = lower[tag_end + 1..].find("</a>") {
+                    let title_raw = html[tag_end + 1..tag_end + 1 + close_rel].trim();
+                    idx = tag_end + 1 + close_rel + 4;
 
-            if let Some(hpos) = tag_lower.find("href=") {
-                let after = &tag_str[hpos + 5..];
-                let url_val = if let Some(rest) = after.strip_prefix('"') {
-                    rest.split('"').next().unwrap_or("")
-                } else if let Some(rest) = after.strip_prefix('\'') {
-                    rest.split('\'').next().unwrap_or("")
-                } else {
-                    after.split_whitespace().next().unwrap_or("")
-                };
-                if (url_val.starts_with("http://") || url_val.starts_with("https://"))
-                    && !self.bookmarks.iter().any(|b| b.url == url_val)
-                {
-                    let title = if title_raw.is_empty() {
-                        url_val.to_string()
-                    } else {
-                        title_raw
-                            .replace("&amp;", "&")
-                            .replace("&lt;", "<")
-                            .replace("&gt;", ">")
-                            .replace("&quot;", "\"")
-                            .replace("&#39;", "'")
-                    };
-                    self.bookmarks.push(Bookmark {
-                        id: new_id(),
-                        title,
-                        url: url_val.to_string(),
-                        folder: String::new(),
-                        created_at: now,
-                    });
-                    added += 1;
+                    if let Some(hpos) = tag_lower.find("href=") {
+                        let after = &tag_str[hpos + 5..];
+                        let url_val = if let Some(rest) = after.strip_prefix('"') {
+                            rest.split('"').next().unwrap_or("")
+                        } else if let Some(rest) = after.strip_prefix('\'') {
+                            rest.split('\'').next().unwrap_or("")
+                        } else {
+                            after.split_whitespace().next().unwrap_or("")
+                        };
+                        if (url_val.starts_with("http://") || url_val.starts_with("https://"))
+                            && !self.bookmarks.iter().any(|b| b.url == url_val)
+                        {
+                            let title = if title_raw.is_empty() {
+                                url_val.to_string()
+                            } else {
+                                unescape(title_raw)
+                            };
+                            let cur_folder = folder_stack
+                                .iter()
+                                .rev()
+                                .find(|f| !f.is_empty())
+                                .cloned()
+                                .unwrap_or_default();
+                            self.bookmarks.push(Bookmark {
+                                id: new_id(),
+                                title,
+                                url: url_val.to_string(),
+                                folder: cur_folder,
+                                created_at: now,
+                            });
+                            added += 1;
+                        }
+                    }
+                    continue;
                 }
             }
+            idx = tag_end + 1;
         }
         if added > 0 {
             self.save_bookmarks();
@@ -899,6 +953,59 @@ impl Storage {
             self.save_bookmarks();
         }
         removed
+    }
+
+    pub fn rename_bookmark_folder(&mut self, old_name: &str, new_name: &str) -> usize {
+        let old_t = old_name.trim();
+        let new_t = new_name.trim();
+        if old_t.is_empty() || new_t.is_empty() || old_t == new_t {
+            return 0;
+        }
+        let mut count = 0usize;
+        for b in &mut self.bookmarks {
+            if b.folder.trim() == old_t {
+                b.folder = new_t.to_string();
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.save_bookmarks();
+        }
+        count
+    }
+
+    pub fn delete_bookmark_folder(&mut self, folder: &str, move_to_root: bool) -> usize {
+        let f = folder.trim();
+        if f.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        if move_to_root {
+            for b in &mut self.bookmarks {
+                if b.folder.trim() == f {
+                    b.folder.clear();
+                    count += 1;
+                }
+            }
+        } else {
+            let before = self.bookmarks.len();
+            self.bookmarks.retain(|b| b.folder.trim() != f);
+            count = before.saturating_sub(self.bookmarks.len());
+        }
+        if count > 0 {
+            self.save_bookmarks();
+        }
+        count
+    }
+
+    pub fn move_bookmark_to_folder(&mut self, id: &str, folder: &str) -> bool {
+        if let Some(b) = self.bookmarks.iter_mut().find(|b| b.id == id) {
+            b.folder = folder.trim().to_string();
+            self.save_bookmarks();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn cleanup_incognito(&self) {

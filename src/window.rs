@@ -7,7 +7,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
 };
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -19,8 +21,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::ProcessStatus::{
+    K32EmptyWorkingSet, K32EnumProcesses, K32GetProcessImageFileNameW, K32GetProcessMemoryInfo,
+    PROCESS_MEMORY_COUNTERS,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -487,6 +494,8 @@ pub struct BrowserApp {
     pub env: RefCell<Option<ICoreWebView2Environment>>,
     pub chrome_ctrl: RefCell<Option<ICoreWebView2Controller>>,
     pub chrome_wv: RefCell<Option<ICoreWebView2>>,
+    pub vtabs_ctrl: RefCell<Option<ICoreWebView2Controller>>,
+    pub vtabs_wv: RefCell<Option<ICoreWebView2>>,
     pub popup_ctrl: RefCell<Option<ICoreWebView2Controller>>,
     pub popup_wv: RefCell<Option<ICoreWebView2>>,
     pub state: RefCell<BrowserState>,
@@ -516,6 +525,8 @@ impl BrowserApp {
             env: RefCell::new(None),
             chrome_ctrl: RefCell::new(None),
             chrome_wv: RefCell::new(None),
+            vtabs_ctrl: RefCell::new(None),
+            vtabs_wv: RefCell::new(None),
             popup_ctrl: RefCell::new(None),
             popup_wv: RefCell::new(None),
             state: RefCell::new(BrowserState::new(incognito, profile_id)),
@@ -610,9 +621,14 @@ impl BrowserApp {
         }
         let top_inset = self.chrome_top_inset();
         let side_inset = self.border_inset();
-        let chrome_h = self.scale(self.state.borrow().chrome_height_logical());
+        let (chrome_h_l, vtabs_w_l) = {
+            let st = self.state.borrow();
+            (st.chrome_height_logical(), st.vertical_tabs_width_logical())
+        };
+        let chrome_h = self.scale(chrome_h_l);
+        let vtabs_w = self.scale(vtabs_w_l);
         RECT {
-            left: side_inset,
+            left: (side_inset + vtabs_w).min((rc.right - side_inset).max(side_inset)),
             top: top_inset + chrome_h,
             right: (rc.right - side_inset).max(side_inset),
             bottom: (rc.bottom - side_inset).max(top_inset + chrome_h),
@@ -668,6 +684,25 @@ impl BrowserApp {
                 top: top_inset,
                 right: (w - side_inset).max(side_inset),
                 bottom: top_inset + chrome_h,
+            };
+            unsafe {
+                let _ = ctrl.SetIsVisible(visible);
+                if visible {
+                    let _ = ctrl.SetBounds(bounds);
+                }
+            }
+        }
+
+        // Layout Left Vertical Tabs Sidebar WebView (when enabled)
+        let vtabs_w = self.scale(self.state.borrow().vertical_tabs_width_logical());
+        let vtabs_ctrl_opt = self.vtabs_ctrl.borrow().clone();
+        if let Some(ctrl) = vtabs_ctrl_opt {
+            let visible = vtabs_w > 0;
+            let bounds = RECT {
+                left: side_inset,
+                top: top_inset + chrome_h,
+                right: (side_inset + vtabs_w).min((w - side_inset).max(side_inset)),
+                bottom: (h - side_inset).max(top_inset + chrome_h),
             };
             unsafe {
                 let _ = ctrl.SetIsVisible(visible);
@@ -1241,6 +1276,13 @@ impl BrowserApp {
             drop(ctrl);
         }
         self.popup_wv.borrow_mut().take();
+        if let Some(ctrl) = self.vtabs_ctrl.borrow_mut().take() {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            drop(ctrl);
+        }
+        self.vtabs_wv.borrow_mut().take();
         if let Some(ctrl) = self.chrome_ctrl.borrow_mut().take() {
             unsafe {
                 let _ = ctrl.Close();
@@ -1261,6 +1303,61 @@ impl BrowserApp {
             }
         }
     }
+}
+
+/// Returns `(crbrowser_host_mb, webview2_total_mb, webview2_process_count)`.
+pub fn measure_browser_memory_mb() -> (f64, f64, usize) {
+    let mut host_bytes: usize = 0;
+    let mut wv_bytes: usize = 0;
+    let mut wv_count: usize = 0;
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).as_bool() {
+            host_bytes = pmc.WorkingSetSize;
+        }
+        let mut pids = vec![0u32; 1024];
+        let mut needed: u32 = 0;
+        if K32EnumProcesses(
+            pids.as_mut_ptr(),
+            (pids.len() * std::mem::size_of::<u32>()) as u32,
+            &mut needed,
+        )
+        .as_bool()
+        {
+            let count = (needed as usize) / std::mem::size_of::<u32>();
+            let mut img = [0u16; 260];
+            for &pid in &pids[..count.min(pids.len())] {
+                if pid == 0 {
+                    continue;
+                }
+                if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let n = K32GetProcessImageFileNameW(h, &mut img);
+                    if n > 0 {
+                        let path = String::from_utf16_lossy(&img[..n as usize]);
+                        if path.to_ascii_lowercase().ends_with("msedgewebview2.exe") {
+                            let mut p2 = PROCESS_MEMORY_COUNTERS {
+                                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                                ..Default::default()
+                            };
+                            if K32GetProcessMemoryInfo(h, &mut p2, p2.cb).as_bool() {
+                                wv_bytes = wv_bytes.saturating_add(p2.WorkingSetSize);
+                                wv_count += 1;
+                            }
+                        }
+                    }
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+    (
+        (host_bytes as f64) / (1024.0 * 1024.0),
+        (wv_bytes as f64) / (1024.0 * 1024.0),
+        wv_count,
+    )
 }
 
 fn parse_hex_colorref(hex: &str) -> Option<COLORREF> {
@@ -1765,8 +1862,12 @@ unsafe extern "system" fn main_wnd_proc(
                     if let Ok(json_str) = std::str::from_utf8(slice) {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
                             let src_incog = v["incognito"].as_bool().unwrap_or(false);
-                            let my_incog = app.state.borrow().storage.incognito;
-                            if src_incog == my_incog {
+                            let src_profile = v["profile_id"].as_str().unwrap_or("default");
+                            let (my_incog, my_profile) = {
+                                let st = app.state.borrow();
+                                (st.storage.incognito, st.storage.profile_id.clone())
+                            };
+                            if src_incog == my_incog && src_profile == my_profile {
                                 webview::set_merge_preview(&app, false);
                                 if IsIconic(hwnd).as_bool() {
                                     let _ = ShowWindow(hwnd, SW_RESTORE);

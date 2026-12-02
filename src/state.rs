@@ -33,6 +33,9 @@ pub enum PopupKind {
     BookmarkEditor,
     BookmarkFolder,
     BookmarkMenu,
+    BookmarkFolderMenu,
+    BookmarkOverflow,
+    Shortcuts,
 }
 
 pub struct Tab {
@@ -222,6 +225,16 @@ impl BrowserState {
         match self.active_pane {
             ActivePane::Right => self.right_tab_id.or(self.left_tab_id),
             ActivePane::Left => self.left_tab_id.or(self.right_tab_id),
+        }
+    }
+
+    pub fn vertical_tabs_width_logical(&self) -> i32 {
+        if self.fullscreen || !self.storage.settings.vertical_tabs {
+            0
+        } else if self.storage.settings.vertical_tabs_collapsed {
+            54
+        } else {
+            232
         }
     }
 
