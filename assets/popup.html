@@ -412,9 +412,10 @@ function sep() {
 
 function renderOmnibox(data) {
   root.innerHTML = '';
-  for (const it of (data.items || [])) {
+  const selIdx = typeof data.selected === 'number' ? data.selected : -1;
+  (data.items || []).forEach((it, idx) => {
     const d = document.createElement('div');
-    d.className = 'omni-item' + (it.kind === 'calc' ? ' calc' : '');
+    d.className = 'omni-item' + (it.kind === 'calc' ? ' calc' : '') + (idx === selIdx ? ' selected' : '');
     const icName = it.kind === 'calc' ? 'calc'
       : it.kind === 'bang' ? 'zap'
       : it.kind === 'bookmark' ? 'star'
@@ -433,7 +434,7 @@ function renderOmnibox(data) {
       }
     };
     root.appendChild(d);
-  }
+  });
 }
 
 function renderMainMenu(s) {
@@ -1667,8 +1668,8 @@ function renderExtensions(d) {
     </div>
     <div id="ext-items" style="display:flex;flex-direction:column;gap:6px;max-height:330px;overflow:auto;"></div>
     <div style="display:flex;gap:6px;margin-top:10px;padding-top:8px;border-top:1px solid var(--border);">
-      <button class="sp-btn" id="ext-add-folder" style="flex:1;">폴더 불러오기</button>
-      <button class="sp-btn primary" id="ext-open-all" style="flex:1;">스토어 · 설치</button>
+      <button class="btn-ui btn-ui-ghost" id="ext-add-folder" style="flex:1;padding:7px 10px;">폴더 불러오기</button>
+      <button class="btn-ui btn-ui-primary" id="ext-open-all" style="flex:1;padding:7px 10px;">스토어 · 설치</button>
     </div>
   `;
   root.appendChild(wrap);
@@ -1720,11 +1721,11 @@ function renderWorkspaces(d) {
       </div>
       <span style="font-size:11px;color:var(--muted);">현재 탭 ${d.current_tab_count || 0}개</span>
     </div>
-    <div style="display:flex;flex-direction:column;gap:6px;padding:8px;border-radius:9px;background:rgba(255,255,255,0.04);border:1px solid var(--border);margin-bottom:9px;">
-      <input id="ws-name" class="sp-input" placeholder="새 워크스페이스 이름 (예: 업무, 개발, 쇼핑)" autocomplete="off">
+    <div style="display:flex;flex-direction:column;gap:7px;padding:8px;border-radius:9px;background:var(--hover);border:1px solid var(--border);margin-bottom:9px;">
+      <input id="ws-name" class="grp-inp" style="width:100%;height:30px;padding:0 10px;" placeholder="새 워크스페이스 이름 (예: 업무, 개발, 쇼핑)" autocomplete="off">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
         <div id="ws-colors" style="display:flex;gap:5px;"></div>
-        <button class="sp-btn primary" id="ws-save-btn">현재 탭 저장</button>
+        <button class="btn-ui btn-ui-primary" id="ws-save-btn" style="padding:5px 11px;">현재 탭 저장</button>
       </div>
     </div>
     <div id="ws-list" style="display:flex;flex-direction:column;gap:5px;max-height:270px;overflow:auto;"></div>
@@ -1749,7 +1750,7 @@ function renderWorkspaces(d) {
     nameInp.value = '';
   };
   wrap.querySelector('#ws-save-btn').onclick = doSave;
-  nameInp.onkeydown = (e) => { if (e.key === 'Enter') doSave(); };
+  nameInp.onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) doSave(); };
 
   const listEl = wrap.querySelector('#ws-list');
   if (!list.length) {

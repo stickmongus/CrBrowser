@@ -384,7 +384,7 @@ pub fn spawn_install_from_store(
             if bytes.is_empty() {
                 return Err("Chrome 웹 스토어에서 빈 응답이 왔습니다 (확장 ID를 확인해 주세요)".to_string());
             }
-            let dest = extensions_root.join(&ext_id);
+            let dest = extensions_root.join(format!("{ext_id}_{}", now_millis()));
             let dir = extract_crx_or_zip_to_dir(&bytes, &dest)?;
             Ok((dir, ext_id))
         });

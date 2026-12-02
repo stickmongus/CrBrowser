@@ -312,6 +312,8 @@ pub fn resolve_omnibox_input(raw: &str, settings: &Settings) -> String {
         || lower.starts_with("https://")
         || lower.starts_with("crbrowser://")
         || lower.starts_with("cbrowser://")
+        || lower.starts_with("chrome-extension://")
+        || lower.starts_with("extension://")
         || lower.starts_with("edge://")
         || lower.starts_with("file://")
         || lower.starts_with("about:")

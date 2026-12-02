@@ -1209,7 +1209,7 @@ function renderExtensions() {
     if (val) post('ext_install_store', { input: val });
   };
   document.getElementById('ext-store-input').onkeydown = (e) => {
-    if (e.key === 'Enter') document.getElementById('ext-store-btn').click();
+    if (e.key === 'Enter' && !e.isComposing) document.getElementById('ext-store-btn').click();
   };
 
   const bListEl = document.getElementById('browser-ext-list');
@@ -1965,7 +1965,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.5.0 (최신 · 외부 Chrome/Edge 확장 · 실시간 검색어 추천 · 기간별 데이터 삭제 · 워크스페이스)</h2>
+        <h2>v2.5.1 (최신 · 팝업 UI · 외부 확장 경로 · 주소창 라우팅 등 6가지 버그 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>외부 확장·워크스페이스 팝업 UI 스타일 &amp; 자동 리사이즈 수정</b>: 팝업 버튼·입력창의 누락된 CSS 클래스를 다크/라이트 테마 스타일로 교정하고, 팝업이 열린 상태에서 워크스페이스 저장·삭제나 확장 변경 시 창 높이가 실시간으로 재조정되도록 개선<br>
+          • <b>스토어 확장 폴더 이중 중첩 &amp; 시크릿 모드 격리 수정</b>: Chrome 웹 스토어 설치 시 폴더 이중 생성 및 재설치 파일 잠금 충돌을 방지하고, 시크릿 모드 확장 설치 시 임시 시크릿 디렉터리에 격리 저장해 종료 시 자동 삭제<br>
+          • <b>주소창 <code>chrome-extension://</code> 이동 · 추천 검색어 선택 유지 · 한글 IME 수정</b>: 주소창에서 확장 URL 직접 이동 허용, 비동기 실시간 추천 검색어 도착 시 키보드 선택 하이라이트 유지, 워크스페이스·확장 입력창 한글 조합 중 Enter 이중 실행 방지
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.5.0 (외부 Chrome/Edge 확장 · 실시간 검색어 추천 · 기간별 데이터 삭제 · 워크스페이스)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>외부 Chrome / Edge 확장 프로그램 공식 지원</b>: WebView2 공식 확장 API(<code>ICoreWebView2Profile7</code>) 활성화 — 압축 해제 폴더(<code>manifest.json</code>), 로컬 <code>.crx/.zip</code> 패키지, Chrome 웹 스토어 URL/ID 설치, ON/OFF 토글·제거, 확장 팝업/옵션 탭 열기 및 툴바 퍼즐 버튼 제공<br>
           • <b>주소창 실시간 검색어 추천 &amp; 자동완성·비밀번호 제어</b>: Google / Naver 실시간 자동완성 추천 검색어(160ms 디바운스·비동기 WinHTTP)를 북마크·기록·계산기와 함께 주소창 드롭다운에 통합 표시 + 설정에서 WebView2 폼 자동완성·비밀번호 자동 저장 ON/OFF 제어<br>

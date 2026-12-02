@@ -5650,7 +5650,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
         "ext_install_store" => {
             let input = v["input"].as_str().unwrap_or("").trim();
             if let Some(store_id) = ext_store::parse_chrome_store_id(input) {
-                let dest = app.state.borrow().storage.extensions_dir().join(&store_id);
+                let ext_root = app.state.borrow().storage.extensions_dir();
                 app.state
                     .borrow_mut()
                     .set_toast("Chrome 웹 스토어에서 확장을 다운로드하는 중...", "info");
@@ -5659,7 +5659,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     app.hwnd.get(),
                     crate::window::WM_APP_CRX_INSTALL_RESULT,
                     store_id,
-                    dest,
+                    ext_root,
                 );
             } else {
                 app.state.borrow_mut().set_toast(
@@ -7903,7 +7903,7 @@ pub fn handle_suggest_outcome(app: &Rc<BrowserApp>, outcome: extensions::Suggest
     let Some((query, (x, y, w))) = anchor_opt else {
         return;
     };
-    let payload = build_omnibox_suggestions(app, &query, &outcome.suggestions);
+    let mut payload = build_omnibox_suggestions(app, &query, &outcome.suggestions);
     let urls: Vec<String> = payload["items"]
         .as_array()
         .map(|arr| {
@@ -7916,7 +7916,7 @@ pub fn handle_suggest_outcome(app: &Rc<BrowserApp>, outcome: extensions::Suggest
     if count == 0 {
         return;
     }
-    {
+    let selected = {
         let mut st = app.state.borrow_mut();
         st.omnibox_urls = urls;
         if let Some(sel) = st.omnibox_selected {
@@ -7924,6 +7924,10 @@ pub fn handle_suggest_outcome(app: &Rc<BrowserApp>, outcome: extensions::Suggest
                 st.omnibox_selected = None;
             }
         }
+        st.omnibox_selected
+    };
+    if let Some(sel) = selected {
+        payload["selected"] = json!(sel);
     }
     let h = (count as i32 * 44 + 14).min(420);
     if let Ok(s) = serde_json::to_string(&payload) {
@@ -8255,7 +8259,15 @@ fn remove_browser_extension(app: &Rc<BrowserApp>, ext_id: &str) {
                             };
                             if let Some(p) = managed_path {
                                 if !p.is_empty() {
-                                    let _ = std::fs::remove_dir_all(p);
+                                    let pb = std::path::PathBuf::from(&p);
+                                    let _ = std::fs::remove_dir_all(&pb);
+                                    // If extracted from a nested ZIP subfolder inside extensions_dir, prune the empty parent too
+                                    let ext_root = app_done.state.borrow().storage.extensions_dir();
+                                    if let Some(parent) = pb.parent() {
+                                        if parent != ext_root && parent.starts_with(&ext_root) {
+                                            let _ = std::fs::remove_dir(parent);
+                                        }
+                                    }
                                 }
                             }
                             push_ui_state(&app_done);
@@ -8350,13 +8362,15 @@ fn refresh_extensions_popup_if_open(app: &BrowserApp) {
         return;
     }
     let payload = build_extensions_popup_payload(app);
+    let count = app.state.borrow().storage.browser_extensions.len();
+    let h = if count == 0 {
+        220
+    } else {
+        (135 + count * 58).min(460) as i32
+    };
+    let (ax, ay) = app.popup_anchor.get();
     if let Ok(s) = serde_json::to_string(&payload) {
-        if let Some(wv) = app.popup_wv.borrow().clone() {
-            let w = to_wide(&s);
-            unsafe {
-                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
-            }
-        }
+        app.show_popup(PopupKind::Extensions, ax, ay, 330, h, false, &s);
     }
 }
 
@@ -8389,13 +8403,11 @@ fn refresh_workspaces_popup_if_open(app: &BrowserApp) {
         return;
     }
     let payload = build_workspaces_popup_payload(app);
+    let count = app.state.borrow().storage.workspaces.len();
+    let h = (210 + count * 56).min(480) as i32;
+    let (ax, ay) = app.popup_anchor.get();
     if let Ok(s) = serde_json::to_string(&payload) {
-        if let Some(wv) = app.popup_wv.borrow().clone() {
-            let w = to_wide(&s);
-            unsafe {
-                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
-            }
-        }
+        app.show_popup(PopupKind::Workspaces, ax, ay, 330, h, false, &s);
     }
 }
 

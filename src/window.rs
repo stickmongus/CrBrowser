@@ -507,6 +507,7 @@ pub struct BrowserApp {
     pub dragging_split: Cell<bool>,
     pub saved_placement: RefCell<Option<SavedPlacement>>,
     pub popup_no_activate: Cell<bool>,
+    pub popup_anchor: Cell<(i32, i32)>,
     pub pending_close: RefCell<Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)>>,
     pub ui_push_pending: Cell<bool>,
     pub ui_last_push_ms: Cell<u64>,
@@ -540,6 +541,7 @@ impl BrowserApp {
             dragging_split: Cell::new(false),
             saved_placement: RefCell::new(None),
             popup_no_activate: Cell::new(false),
+            popup_anchor: Cell::new((0, 0)),
             pending_close: RefCell::new(Vec::new()),
             ui_push_pending: Cell::new(false),
             ui_last_push_ms: Cell::new(0),
@@ -980,6 +982,7 @@ impl BrowserApp {
 
         self.state.borrow_mut().popup_kind = kind;
         self.popup_no_activate.set(no_activate);
+        self.popup_anchor.set((logical_x, logical_y));
 
         let popup_wv_opt = self.popup_wv.borrow().clone();
         if let Some(wv) = popup_wv_opt {

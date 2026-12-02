@@ -872,7 +872,11 @@ impl Storage {
     }
 
     pub fn extensions_dir(&self) -> PathBuf {
-        let dir = self.v2_dir.join("browser_extensions");
+        let dir = if self.incognito {
+            self.webview_data_dir.join("browser_extensions")
+        } else {
+            self.v2_dir.join("browser_extensions")
+        };
         let _ = fs::create_dir_all(&dir);
         dir
     }
