@@ -137,6 +137,12 @@ where
             &mut status_len,
             std::ptr::null_mut(),
         );
+        if status_code >= 400 {
+            let _ = WinHttpCloseHandle(h_request);
+            let _ = WinHttpCloseHandle(h_connect);
+            let _ = WinHttpCloseHandle(h_session);
+            return Err(format!("HTTP {status_code}"));
+        }
 
         let mut cl_buf = [0u16; 32];
         let mut cl_bytes = (cl_buf.len() * 2) as u32;
@@ -160,6 +166,7 @@ where
             0
         };
 
+        const MAX_RESPONSE_BYTES: usize = 100 * 1024 * 1024; // 100 MB safety cap
         let mut out = Vec::new();
         loop {
             let mut avail: u32 = 0;
@@ -167,6 +174,12 @@ where
                 break;
             }
             let chunk_size = avail.min(65536);
+            if out.len().saturating_add(chunk_size as usize) > MAX_RESPONSE_BYTES {
+                let _ = WinHttpCloseHandle(h_request);
+                let _ = WinHttpCloseHandle(h_connect);
+                let _ = WinHttpCloseHandle(h_session);
+                return Err("응답 크기가 허용 한도를 초과했습니다".to_string());
+            }
             let mut buf = vec![0u8; chunk_size as usize];
             let mut read: u32 = 0;
             if WinHttpReadData(
@@ -188,10 +201,6 @@ where
         let _ = WinHttpCloseHandle(h_request);
         let _ = WinHttpCloseHandle(h_connect);
         let _ = WinHttpCloseHandle(h_session);
-
-        if status_code >= 400 {
-            return Err(format!("HTTP {status_code}"));
-        }
         Ok(out)
     }
 }

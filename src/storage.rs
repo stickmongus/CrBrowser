@@ -209,6 +209,13 @@ impl Storage {
         };
 
         let mut settings: Settings = read_json(&v2_dir.join("settings.json")).unwrap_or_default();
+        // Migrate legacy cbrowser:// home URL prefix to crbrowser://
+        if let Some(rest) = settings.home_url.strip_prefix("cbrowser://") {
+            settings.home_url = format!("crbrowser://{rest}");
+            if !incognito {
+                write_json(&v2_dir.join("settings.json"), &settings);
+            }
+        }
         // Migrate legacy 1.5.3 engine_setting.txt if v2 settings file doesn't exist yet
         if !v2_dir.join("settings.json").exists() {
             if let Ok(legacy_engine) = fs::read_to_string(base_dir.join("engine_setting.txt")) {

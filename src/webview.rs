@@ -2157,7 +2157,16 @@ fn handle_shortcut(
                 return true;
             }
             0x46 => {
-                // Ctrl+F: find in page
+                // Ctrl+F: find in page (let crbrowser://code handle Ctrl+F for its editor find bar!)
+                let in_code = app
+                    .state
+                    .borrow()
+                    .focused_tab()
+                    .map(|t| t.url.contains("crbrowser://code"))
+                    .unwrap_or(false);
+                if in_code {
+                    return false;
+                }
                 set_find_open(app, true);
                 return true;
             }

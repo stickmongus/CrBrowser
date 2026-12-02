@@ -1,8 +1,8 @@
 1 ICON "cbrowser.ico"
 
 1 VERSIONINFO
-FILEVERSION 2,1,3,0
-PRODUCTVERSION 2,1,3,0
+FILEVERSION 2,1,4,0
+PRODUCTVERSION 2,1,4,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,11 +15,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "CrBrowser"
       VALUE "FileDescription", "CrBrowser Web Browser"
-      VALUE "FileVersion", "2.1.3.0"
+      VALUE "FileVersion", "2.1.4.0"
       VALUE "InternalName", "CrBrowser"
       VALUE "OriginalFilename", "CrBrowser.exe"
       VALUE "ProductName", "CrBrowser"
-      VALUE "ProductVersion", "2.1.3.0"
+      VALUE "ProductVersion", "2.1.4.0"
     END
   END
   BLOCK "VarFileInfo"

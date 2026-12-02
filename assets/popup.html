@@ -957,13 +957,16 @@ function renderQr(d) {
 }
 
 /* Side Panel (Quick Notes / Bookmarks / History) */
-let spState = { tab: 'notes', note: '', data: null };
+let spState = { tab: 'notes', note: '', data: null, flushNote: null };
 function renderSidePanel(d) {
+  if (spState.flushNote) spState.flushNote();
   spState.data = d;
   spState.tab = d.tab || spState.tab || 'notes';
   spState.note = d.note ?? spState.note;
 
   const drawSp = () => {
+    if (spState.flushNote) spState.flushNote();
+    spState.flushNote = null;
     root.innerHTML = '';
     const wrap = document.createElement('div');
     wrap.className = 'sp-wrap';
@@ -979,7 +982,10 @@ function renderSidePanel(d) {
       <div id="sp-body" style="flex:1;display:flex;flex-direction:column;gap:8px;min-height:0;"></div>
     `;
     root.appendChild(wrap);
-    wrap.querySelector('#sp-close').onclick = () => send('close_popup');
+    wrap.querySelector('#sp-close').onclick = () => {
+      if (spState.flushNote) spState.flushNote();
+      send('close_popup');
+    };
     wrap.querySelectorAll('.sp-tab').forEach(b => {
       b.onclick = () => { spState.tab = b.dataset.t; drawSp(); };
     });
@@ -997,22 +1003,31 @@ function renderSidePanel(d) {
       const st = body.querySelector('#sp-st');
       ta.value = spState.note || '';
       let tmr = null;
+      let dirty = false;
       const save = () => {
+        clearTimeout(tmr);
+        tmr = null;
+        if (!dirty && ta.value === spState.note) return;
+        dirty = false;
         spState.note = ta.value;
         send('save_quick_note', { content: ta.value });
         st.textContent = '저장됨 (' + ta.value.length + '자)';
       };
+      spState.flushNote = save;
       ta.oninput = () => {
+        dirty = true;
         st.textContent = '저장 중...';
         clearTimeout(tmr);
         tmr = setTimeout(save, 280);
       };
+      ta.onblur = save;
       body.querySelector('#sp-ins-url').onclick = () => {
         const u = d.active_url || '';
         const t = d.active_title || u;
         if (!u) return;
         const line = (ta.value && !ta.value.endsWith('\n') ? '\n' : '') + `- ${t}\n  ${u}\n`;
         ta.value += line;
+        dirty = true;
         save();
         ta.focus();
       };
@@ -1087,8 +1102,14 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   else if (data.kind === 'side_panel') renderSidePanel(data);
 });
 
+window.addEventListener('blur', () => {
+  if (spState.flushNote) spState.flushNote();
+});
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') send('close_popup');
+  if (e.key === 'Escape') {
+    if (spState.flushNote) spState.flushNote();
+    send('close_popup');
+  }
 });
 </script>
 </body>

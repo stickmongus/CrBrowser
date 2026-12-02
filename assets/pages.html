@@ -1087,7 +1087,8 @@ let ideState = {
   findOpen: false,
   fontSize: 13.5,
   logs: [],
-  mounted: false
+  mounted: false,
+  userClosedAllTabs: false
 };
 
 function highlightCode(src, filename) {
@@ -1187,16 +1188,16 @@ function renderCodeEditor(forceRebuild = false) {
     }
   }
   // If workspace files just arrived for an empty mounted shell, force a rebuild so files & preview show immediately!
-  if (!hadUsableFile && ideState.files.size > 0) {
+  if (!hadUsableFile && !ideState.userClosedAllTabs && ideState.files.size > 0) {
     forceRebuild = true;
   }
   // Never wipe the live editor DOM (preserves cursor, selection & scroll!) when background broadcasts arrive
-  if (ideState.mounted && !forceRebuild && document.getElementById('ide-ta') && ideState.activeFile && ideState.files.has(ideState.activeFile)) {
+  if (ideState.mounted && !forceRebuild && document.getElementById('ide-ta') && ((ideState.activeFile && ideState.files.has(ideState.activeFile)) || ideState.userClosedAllTabs)) {
     return;
   }
   ideState.mounted = true;
 
-  if (!ideState.activeFile || !ideState.files.has(ideState.activeFile)) {
+  if (!ideState.userClosedAllTabs && (!ideState.activeFile || !ideState.files.has(ideState.activeFile))) {
     ideState.activeFile = ideState.files.has('index.html') ? 'index.html' : [...ideState.files.keys()][0] || null;
   }
   if (ideState.activeFile && !ideState.openTabs.includes(ideState.activeFile)) {
@@ -1271,7 +1272,7 @@ function renderCodeEditor(forceRebuild = false) {
             <div class="ide-gutter" id="ide-gutter"></div>
             <div class="ide-code-host">
               <pre class="ide-hl" id="ide-hl"></pre>
-              <textarea class="ide-ta" id="ide-ta" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+              <textarea class="ide-ta" id="ide-ta" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" ${activeName ? '' : 'readonly placeholder="왼쪽 탐색기에서 파일을 선택하거나 + 버튼으로 새 파일을 만드세요"'}></textarea>
             </div>
           </div>
         </section>
@@ -1395,7 +1396,7 @@ function renderCodeEditor(forceRebuild = false) {
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       saveActive(false);
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'h') {
+    } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'h' || e.key.toLowerCase() === 'f')) {
       e.preventDefault();
       toggleIdeFind(true);
     } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
@@ -1564,6 +1565,7 @@ function renderCodeEditor(forceRebuild = false) {
       const name = document.getElementById('nf-name').value.trim();
       if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) return;
       ideState.files.set(name, '');
+      ideState.userClosedAllTabs = false;
       if (!ideState.openTabs.includes(name)) ideState.openTabs.push(name);
       ideState.activeFile = name;
       post('workspace_save', { name, content: '', silent: true });
@@ -1576,6 +1578,7 @@ function renderCodeEditor(forceRebuild = false) {
     el.onclick = (e) => {
       if (e.target.closest('.ide-file-del')) return;
       const fn = el.dataset.file;
+      ideState.userClosedAllTabs = false;
       if (!ideState.openTabs.includes(fn)) ideState.openTabs.push(fn);
       ideState.activeFile = fn;
       renderCodeEditor(true);
@@ -1585,18 +1588,29 @@ function renderCodeEditor(forceRebuild = false) {
     btn.onclick = (e) => {
       e.stopPropagation();
       const fn = btn.dataset.del;
-      if (!confirm(`'${fn}' 파일을 삭제하시겠습니까?`)) return;
+      const isLocal = ideState.localPaths.has(fn);
+      const msg = isLocal
+        ? `'${fn}' 파일을 에디터 목록에서 닫을까요? (PC 원본 파일은 삭제되지 않습니다)`
+        : `'${fn}' 파일을 워크스페이스에서 삭제하시겠습니까?`;
+      if (!confirm(msg)) return;
       ideState.files.delete(fn);
+      ideState.localPaths.delete(fn);
       ideState.dirty.delete(fn);
       ideState.openTabs = ideState.openTabs.filter(x => x !== fn);
-      if (ideState.activeFile === fn) ideState.activeFile = ideState.openTabs[0] || null;
-      post('workspace_delete', { name: fn });
+      if (ideState.activeFile === fn) {
+        ideState.activeFile = ideState.openTabs[0] || null;
+        if (!ideState.activeFile) ideState.userClosedAllTabs = true;
+      }
+      if (!isLocal) {
+        post('workspace_delete', { name: fn });
+      }
       renderCodeEditor(true);
     };
   });
   document.querySelectorAll('.ide-tab').forEach(tab => {
     tab.onclick = (e) => {
       if (e.target.closest('.ide-tab-x')) return;
+      ideState.userClosedAllTabs = false;
       ideState.activeFile = tab.dataset.tab;
       renderCodeEditor(true);
     };
@@ -1606,7 +1620,10 @@ function renderCodeEditor(forceRebuild = false) {
       e.stopPropagation();
       const fn = btn.dataset.closeTab;
       ideState.openTabs = ideState.openTabs.filter(x => x !== fn);
-      if (ideState.activeFile === fn) ideState.activeFile = ideState.openTabs[0] || null;
+      if (ideState.activeFile === fn) {
+        ideState.activeFile = ideState.openTabs[0] || null;
+        if (!ideState.activeFile) ideState.userClosedAllTabs = true;
+      }
       renderCodeEditor(true);
     };
   });
@@ -1619,7 +1636,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.1.3 (최신 · 즉시 창 닫힘 최적화)</h2>
+        <h2>v2.1.4 (최신 · 5종 버그 수정 &amp; 안정성 폴리싱)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>사이드 패널 메모장 유실 방지</b>: 창 바깥 클릭·닫기(✕)·Esc·탭 전환 시 대기 중인 메모를 즉시 플러시해 마지막 타이핑까지 100% 보존<br>
+          • <b>코드 에디터 단축키 &amp; 파일 관리 수정</b>: <code>crbrowser://code</code>에서 <code>Ctrl+F</code> 시 브라우저 검색 대신 에디터 찾기 바가 열리도록 수정, PC 로컬 파일 열기 시 워크스페이스 동일 파일명 덮어쓰기 방지 및 목록 제거 안전화, 마지막 에디터 탭 닫기 지원<br>
+          • <b>구버전 홈 주소 자동 마이그레이션 &amp; 업데이터 방어 강화</b>: 옛 <code>cbrowser://newtab</code> 주소를 <code>crbrowser://newtab</code>으로 자동 정리하고, 업데이터 HTTP 에러 시 즉시 조기 종료 및 응답 크기 상한(100MB) 추가
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.1.3</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>종료 체감 속도 즉시화 (&lt;1ms)</b>: 창 닫기(✕) 즉시 메인 창과 팝업 창을 먼저 숨겨(<code>SW_HIDE</code>) 탭이 많아도 화면·작업 표시줄에서 딜레이 없이 바로 닫히고, WebView2 컨트롤러 정리와 세션 저장은 뒤에서 조용히 마무리<br>
           • <b>중복 저장·플러시 제거</b>: 종료 시 중복 <code>settings.json</code> 직렬화 및 이중 디스크 플러시 제거
@@ -1750,10 +1775,22 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
     data = msg;
     render();
   } else if (msg.type === 'local_file_opened') {
-    const key = msg.name;
+    const incomingPath = msg.path || '';
+    // Reuse key if this exact local path is already open; otherwise avoid colliding with workspace files!
+    let key = [...ideState.localPaths.entries()].find(([, p]) => p === incomingPath)?.[0];
+    if (!key) {
+      const base = msg.name || 'file.txt';
+      key = base;
+      let idx = 2;
+      while (ideState.files.has(key) && ideState.localPaths.get(key) !== incomingPath) {
+        key = idx === 2 ? `${base} (PC)` : `${base} (PC ${idx})`;
+        idx += 1;
+      }
+    }
     ideState.files.set(key, msg.content || '');
-    ideState.localPaths.set(key, msg.path || '');
+    ideState.localPaths.set(key, incomingPath);
     ideState.dirty.delete(key);
+    ideState.userClosedAllTabs = false;
     if (!ideState.openTabs.includes(key)) ideState.openTabs.push(key);
     ideState.activeFile = key;
     if (route === 'code') renderCodeEditor(true);
@@ -1763,6 +1800,17 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
       ideState.dirty.delete(ideState.activeFile);
       const stLeft = document.getElementById('ide-st-left');
       if (stLeft) stLeft.textContent = `${msg.path} · 저장됨`;
+    }
+  }
+});
+window.addEventListener('keydown', (e) => {
+  if (route === 'code' && (e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'h')) {
+    const bar = document.getElementById('ide-find-bar');
+    if (bar) {
+      e.preventDefault();
+      ideState.findOpen = true;
+      bar.classList.add('show');
+      setTimeout(() => document.getElementById('ide-f-q')?.focus(), 10);
     }
   }
 });
