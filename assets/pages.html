@@ -1176,7 +1176,7 @@ function renderCodeEditor(forceRebuild = false) {
       }
     }
     for (const existing of [...ideState.files.keys()]) {
-      if (!diskNames.has(existing) && !ideState.dirty.has(existing)) {
+      if (!diskNames.has(existing) && !ideState.dirty.has(existing) && !ideState.localPaths.has(existing)) {
         ideState.files.delete(existing);
       }
     }
@@ -1610,7 +1610,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.1.0 (최신 · 메이저 업그레이드)</h2>
+        <h2>v2.1.1 (최신 · 안정성 핫픽스)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>창 사라짐 · 백그라운드 좀비 프로세스 완전 해결</b>: 창 닫기(✕)·창 드래그·PC 파일 열기/저장·HTML 북마크 가져오기 대화상자를 WebView2 콜백 밖의 최상위 메시지 루프(<code>WM_APP_DEFERRED_ACTION</code>)로 안전하게 지연 실행<br>
+          • <b>종료 시 WebView2 컨트롤러 완전 정리</b>: 종료 직전 모든 탭/팝업/상단바 컨트롤러를 순서대로 닫고 디스크 쓰기를 완료해 잔여 프로세스 없이 즉시 종료<br>
+          • <b>단일 인스턴스 핸드오프 &amp; 전체 화면 안전성 강화</b>: 보이지 않거나 응답 없는 창에는 링크를 넘기지 않도록 보강(<code>SendMessageTimeoutW</code>) + 전체 화면 탭 닫기 시 자동 복귀 + 내부 페이지 렌더링 예외 복구 UI 및 로컬 PC 파일 보호
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.1.0</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>Windows 기본 브라우저 등록 & 단일 인스턴스(Single Instance)</b>: Windows 기본 앱에서 CrBrowser 선택 가능 + 외부 앱(카톡·디스코드 등) 링크 클릭 시 기존 창의 새 탭으로 즉시 열림<br>
           • <b>사이트별 확대/축소(Zoom) 자동 기억 + 주소창 배율 배지</b>: 도메인별 줌 배율 자동 복원 및 클릭 원복 배지<br>
@@ -1687,17 +1695,28 @@ function renderChangelog() {
 
 function render() {
   if (!data) return;
-  document.documentElement.dataset.theme = data.settings.theme || 'dark';
-  document.documentElement.style.setProperty('--accent', data.settings.accent_color || '#4f8cff');
-  if (route !== 'code') ideState.mounted = false;
-  if (route === 'bookmarks') renderBookmarks();
-  else if (route === 'history') renderHistory();
-  else if (route === 'downloads') renderDownloads();
-  else if (route === 'extensions') renderExtensions();
-  else if (route === 'code') renderCodeEditor();
-  else if (route === 'settings') renderSettings();
-  else if (route === 'changelog') renderChangelog();
-  else renderNewTab();
+  try {
+    document.documentElement.dataset.theme = data.settings.theme || 'dark';
+    document.documentElement.style.setProperty('--accent', data.settings.accent_color || '#4f8cff');
+    if (route !== 'code') ideState.mounted = false;
+    if (route === 'bookmarks') renderBookmarks();
+    else if (route === 'history') renderHistory();
+    else if (route === 'downloads') renderDownloads();
+    else if (route === 'extensions') renderExtensions();
+    else if (route === 'code') renderCodeEditor();
+    else if (route === 'settings') renderSettings();
+    else if (route === 'changelog') renderChangelog();
+    else renderNewTab();
+  } catch (err) {
+    document.getElementById('app').innerHTML = `
+      <div class="page">
+        <div class="panel">
+          <h2>화면을 표시하는 중 문제가 발생했습니다</h2>
+          <p style="color:var(--muted);margin:0 0 14px;">${esc(String(err && err.message ? err.message : err))}</p>
+          <button class="btn btn-primary" onclick="location.hash='#newtab';location.reload();">새 탭으로 복구</button>
+        </div>
+      </div>`;
+  }
 }
 
 window.chrome?.webview?.addEventListener('message', (ev) => {

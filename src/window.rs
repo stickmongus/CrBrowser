@@ -27,18 +27,19 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW,
     GetClientRect, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST, IDC_ARROW, IDC_SIZEWE, IDYES, MB_ICONWARNING, MB_YESNO, NCCALCSIZE_PARAMS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
-    WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageTimeoutW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPlacement, SetWindowPos,
+    SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZEWE, IDYES,
+    MB_ICONWARNING, MB_YESNO, NCCALCSIZE_PARAMS, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE,
+    WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const COPYDATA_OPEN_URL_MAGIC: usize = 0x4352_4252;
@@ -50,13 +51,17 @@ struct CopyDataStruct {
     lp_data: *const std::ffi::c_void,
 }
 
-/// If a normal CrBrowser window is already open, forwards `url` via `WM_COPYDATA` and returns true.
+/// If a normal, live CrBrowser window is already open, forwards `url` via `WM_COPYDATA` and returns true.
 pub fn try_forward_to_existing_instance(url: Option<&str>) -> bool {
     unsafe {
         let Ok(existing) = FindWindowW(w!("CBrowserMainWindow"), PCWSTR::null()) else {
             return false;
         };
-        if existing.0.is_null() {
+        if existing.0.is_null() || !IsWindow(existing).as_bool() {
+            return false;
+        }
+        // Never forward to a hidden/zombie/closing window
+        if !IsWindowVisible(existing).as_bool() && !IsIconic(existing).as_bool() {
             return false;
         }
         let mut pid = 0u32;
@@ -74,13 +79,17 @@ pub fn try_forward_to_existing_instance(url: Option<&str>) -> bool {
                 payload.as_ptr() as *const std::ffi::c_void
             },
         };
-        let _ = SendMessageW(
+        let mut result: usize = 0;
+        let sent = SendMessageTimeoutW(
             existing,
             WM_COPYDATA,
             WPARAM(0),
             LPARAM(&cds as *const CopyDataStruct as isize),
+            SMTO_ABORTIFHUNG,
+            1500,
+            Some(&mut result),
         );
-        true
+        sent.0 != 0 && result != 0
     }
 }
 
@@ -230,8 +239,29 @@ pub const TIMER_UI_PUSH: usize = 1002;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
 pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 2;
 pub const WM_APP_TRANSLATE_RESULT: u32 = WM_APP + 3;
+pub const WM_APP_DEFERRED_ACTION: u32 = WM_APP + 4;
 const SPLIT_DIVIDER_LOGICAL: i32 = 6;
 const RESIZE_BORDER_LOGICAL: i32 = 5;
+
+/// Actions that enter a Win32 modal loop (file dialogs, MessageBox, HTCAPTION drag) or destroy
+/// the main window MUST be deferred out of WebView2 COM callbacks (`WebMessageReceived`,
+/// `AcceleratorKeyPressed`, etc.) via `PostMessageW` to prevent COM re-entrancy deadlocks and
+/// 0-window zombie processes.
+pub enum DeferredAction {
+    CloseWindow,
+    StartWindowDrag,
+    ImportHtmlBookmarks,
+    CodeOpenLocalFile {
+        tab_id: u64,
+    },
+    CodeSaveLocalFile {
+        tab_id: u64,
+        content: String,
+        existing_path: String,
+        default_name: String,
+        save_as: bool,
+    },
+}
 
 #[derive(Clone)]
 pub struct SavedPlacement {
@@ -256,6 +286,7 @@ pub struct BrowserApp {
     pub pending_close: RefCell<Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)>>,
     pub ui_push_pending: Cell<bool>,
     pub ui_last_push_ms: Cell<u64>,
+    pub closing: Cell<bool>,
 }
 
 impl BrowserApp {
@@ -277,7 +308,30 @@ impl BrowserApp {
             pending_close: RefCell::new(Vec::new()),
             ui_push_pending: Cell::new(false),
             ui_last_push_ms: Cell::new(0),
+            closing: Cell::new(false),
         })
+    }
+
+    pub fn post_deferred(&self, action: DeferredAction) {
+        let hwnd = self.hwnd.get();
+        if hwnd.0.is_null() {
+            return;
+        }
+        let ptr = Box::into_raw(Box::new(action));
+        let ok = unsafe {
+            PostMessageW(
+                hwnd,
+                WM_APP_DEFERRED_ACTION,
+                WPARAM(0),
+                LPARAM(ptr as isize),
+            )
+            .is_ok()
+        };
+        if !ok {
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
     }
 
     pub fn defer_close_webview(
@@ -548,6 +602,9 @@ impl BrowserApp {
         let enter_fs = {
             let mut st = self.state.borrow_mut();
             st.fullscreen = !st.fullscreen;
+            if !st.fullscreen {
+                st.set_toast("전체 화면 종료됨", "info");
+            }
             st.fullscreen
         };
 
@@ -863,6 +920,9 @@ impl BrowserApp {
     }
 
     pub fn request_close(&self) {
+        if self.closing.get() {
+            return;
+        }
         let in_progress = self.state.borrow().in_progress_downloads_count();
         if in_progress > 0 {
             let res = unsafe {
@@ -877,6 +937,7 @@ impl BrowserApp {
                 return;
             }
         }
+        self.closing.set(true);
         self.save_window_bounds();
         {
             let st = self.state.borrow();
@@ -884,10 +945,57 @@ impl BrowserApp {
             st.save_session();
         }
         self.hide_popup();
+
+        // Explicitly close and release all WebView2 controllers BEFORE DestroyWindow so COM/RPC
+        // teardown completes immediately without leaving 0-window zombie processes behind!
+        self.flush_closed_webviews();
+        let tab_ctrls: Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)> = {
+            let mut st = self.state.borrow_mut();
+            st.tabs
+                .iter_mut()
+                .filter_map(|t| t.controller.take().map(|c| (c, t.webview.take())))
+                .collect()
+        };
+        for (ctrl, wv) in tab_ctrls {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            drop(wv);
+            drop(ctrl);
+        }
+        if let Some(ctrl) = self.popup_ctrl.borrow_mut().take() {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            drop(ctrl);
+        }
+        self.popup_wv.borrow_mut().take();
+        if let Some(ctrl) = self.chrome_ctrl.borrow_mut().take() {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            drop(ctrl);
+        }
+        self.chrome_wv.borrow_mut().take();
+        self.env.borrow_mut().take();
+
+        crate::storage::flush_disk_writes();
+
+        let popup_hwnd = self.popup_hwnd.get();
+        let main_hwnd = self.hwnd.get();
         unsafe {
-            let _ = KillTimer(self.hwnd.get(), TIMER_SLEEP_CHECK);
-            let _ = KillTimer(self.hwnd.get(), TIMER_UI_PUSH);
-            let _ = DestroyWindow(self.hwnd.get());
+            if !main_hwnd.0.is_null() {
+                let _ = KillTimer(main_hwnd, TIMER_SLEEP_CHECK);
+                let _ = KillTimer(main_hwnd, TIMER_UI_PUSH);
+            }
+            if !popup_hwnd.0.is_null() {
+                let _ = DestroyWindow(popup_hwnd);
+                self.popup_hwnd.set(HWND::default());
+            }
+            if !main_hwnd.0.is_null() {
+                let _ = DestroyWindow(main_hwnd);
+                self.hwnd.set(HWND::default());
+            }
         }
     }
 }
@@ -1321,6 +1429,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
 
         WM_COPYDATA => {
+            if app.closing.get() {
+                return LRESULT(0);
+            }
             let cds_ptr = lparam.0 as *const CopyDataStruct;
             if !cds_ptr.is_null() {
                 let cds = &*cds_ptr;
@@ -1366,6 +1477,17 @@ unsafe extern "system" fn main_wnd_proc(
             if !ptr.is_null() {
                 let outcome = unsafe { Box::from_raw(ptr) };
                 webview::handle_translate_outcome(&app, *outcome);
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_DEFERRED_ACTION => {
+            let ptr = lparam.0 as *mut DeferredAction;
+            if !ptr.is_null() {
+                let action = unsafe { Box::from_raw(ptr) };
+                if !app.closing.get() {
+                    webview::handle_deferred_action(&app, *action);
+                }
             }
             LRESULT(0)
         }

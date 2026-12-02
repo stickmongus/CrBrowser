@@ -3,7 +3,7 @@ use crate::extensions;
 use crate::pages;
 use crate::state::{ActivePane, ClosedTab, PopupKind};
 use crate::storage::{new_id, now_millis, Bookmark, DownloadRecord, SpeedDialItem};
-use crate::window::BrowserApp;
+use crate::window::{BrowserApp, DeferredAction};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -2411,7 +2411,7 @@ pub fn close_tab(app: &Rc<BrowserApp>, tab_id: u64) {
     };
     if is_last_tab {
         if close_window {
-            app.request_close();
+            app.post_deferred(DeferredAction::CloseWindow);
             return;
         } else {
             {
@@ -2437,6 +2437,14 @@ pub fn close_tab(app: &Rc<BrowserApp>, tab_id: u64) {
             focus_omnibox(app);
             return;
         }
+    }
+
+    let exit_fs = {
+        let st = app.state.borrow();
+        st.fullscreen && st.focused_tab_id() == Some(tab_id)
+    };
+    if exit_fs {
+        app.toggle_fullscreen();
     }
 
     let (ctrl_to_close, wv_to_close) = {
@@ -3396,10 +3404,10 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
         "chrome_ready" => {
             push_ui_state(app);
         }
-        "window_drag" => app.start_window_drag(),
+        "window_drag" => app.post_deferred(DeferredAction::StartWindowDrag),
         "window_minimize" => app.minimize(),
         "window_toggle_maximize" => app.toggle_maximize(),
-        "window_close" => app.request_close(),
+        "window_close" => app.post_deferred(DeferredAction::CloseWindow),
         "toggle_always_on_top" => app.toggle_always_on_top(),
         "new_tab" => {
             let url = v["url"].as_str().unwrap_or("crbrowser://newtab");
@@ -3968,7 +3976,7 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 cancel_download(app, id);
             }
         }
-        "exit" => app.request_close(),
+        "exit" => app.post_deferred(DeferredAction::CloseWindow),
         _ => {}
     }
 
@@ -4398,22 +4406,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             broadcast_internal_pages(app);
         }
         "import_html_bookmarks" => {
-            if let Some(path) = crate::window::pick_open_file_dialog(
-                app.hwnd.get(),
-                "북마크 HTML 파일 가져오기",
-                &[("HTML 북마크 (*.html;*.htm)", "*.html;*.htm"), ("모든 파일 (*.*)", "*.*")],
-            ) {
-                let res = app.state.borrow_mut().storage.import_bookmarks_html(&path);
-                match res {
-                    Ok(n) => app.state.borrow_mut().set_toast(
-                        format!("HTML에서 북마크 {n}개를 가져왔습니다"),
-                        "success",
-                    ),
-                    Err(e) => app.state.borrow_mut().set_toast(format!("가져오기 실패: {e}"), "warn"),
-                }
-                push_ui_state(app);
-                broadcast_internal_pages(app);
-            }
+            app.post_deferred(DeferredAction::ImportHtmlBookmarks);
         }
         "export_html_bookmarks" => {
             let res = app.state.borrow().storage.export_bookmarks_html();
@@ -4455,105 +4448,20 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             broadcast_internal_pages(app);
         }
         "code_open_local_file" => {
-            if let Some(path) = crate::window::pick_open_file_dialog(
-                app.hwnd.get(),
-                "로컬 파일 열기 - CrBrowser Code",
-                &[
-                    ("코드 · 텍스트 파일", "*.html;*.htm;*.css;*.js;*.ts;*.tsx;*.jsx;*.json;*.py;*.rs;*.md;*.txt;*.xml;*.svg;*.yaml;*.yml;*.toml"),
-                    ("모든 파일 (*.*)", "*.*"),
-                ],
-            ) {
-                match std::fs::read_to_string(&path) {
-                    Ok(content) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("file.txt")
-                            .to_string();
-                        let path_str = path.to_string_lossy().to_string();
-                        let wv_opt = app
-                            .state
-                            .borrow()
-                            .tab_by_id(tab_id)
-                            .and_then(|t| t.webview.clone());
-                        if let Some(wv) = wv_opt {
-                            let msg = json!({
-                                "type": "local_file_opened",
-                                "path": path_str,
-                                "name": name,
-                                "content": content,
-                            });
-                            if let Ok(s) = serde_json::to_string(&msg) {
-                                let w = to_wide(&s);
-                                unsafe {
-                                    let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        app.state
-                            .borrow_mut()
-                            .set_toast(format!("파일 열기 실패: {e}"), "warn");
-                        push_ui_state(app);
-                    }
-                }
-            }
+            app.post_deferred(DeferredAction::CodeOpenLocalFile { tab_id });
         }
         "code_save_local_file" => {
-            let content = v["content"].as_str().unwrap_or("");
-            let existing_path = v["path"].as_str().unwrap_or("").trim();
-            let default_name = v["name"].as_str().unwrap_or("untitled.txt");
+            let content = v["content"].as_str().unwrap_or("").to_string();
+            let existing_path = v["path"].as_str().unwrap_or("").trim().to_string();
+            let default_name = v["name"].as_str().unwrap_or("untitled.txt").to_string();
             let save_as = v["save_as"].as_bool().unwrap_or(false);
-            let target_path = if !save_as && !existing_path.is_empty() {
-                Some(std::path::PathBuf::from(existing_path))
-            } else {
-                crate::window::pick_save_file_dialog(
-                    app.hwnd.get(),
-                    "다른 이름으로 저장 - CrBrowser Code",
-                    default_name,
-                )
-            };
-            if let Some(path) = target_path {
-                match std::fs::write(&path, content) {
-                    Ok(()) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(default_name)
-                            .to_string();
-                        let path_str = path.to_string_lossy().to_string();
-                        app.state
-                            .borrow_mut()
-                            .set_toast(format!("로컬 파일 저장됨: {name}"), "success");
-                        push_ui_state(app);
-                        let wv_opt = app
-                            .state
-                            .borrow()
-                            .tab_by_id(tab_id)
-                            .and_then(|t| t.webview.clone());
-                        if let Some(wv) = wv_opt {
-                            let msg = json!({
-                                "type": "local_file_saved",
-                                "path": path_str,
-                                "name": name,
-                            });
-                            if let Ok(s) = serde_json::to_string(&msg) {
-                                let w = to_wide(&s);
-                                unsafe {
-                                    let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        app.state
-                            .borrow_mut()
-                            .set_toast(format!("파일 저장 실패: {e}"), "warn");
-                        push_ui_state(app);
-                    }
-                }
-            }
+            app.post_deferred(DeferredAction::CodeSaveLocalFile {
+                tab_id,
+                content,
+                existing_path,
+                default_name,
+                save_as,
+            });
         }
         _ => {}
     }
@@ -4918,7 +4826,7 @@ pub fn handle_update_outcome(app: &Rc<BrowserApp>, outcome: crate::updater::Upda
             app.hide_popup();
             let path_str = installer_path.to_string_lossy().to_string();
             app.open_path_in_shell(&path_str, false);
-            app.request_close();
+            app.post_deferred(DeferredAction::CloseWindow);
         }
         UpdateCheckOutcome::DownloadFailed {
             reason,
@@ -4963,5 +4871,148 @@ fn describe_web_error(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> (&'static str, &
         ("CERT_INVALID", "보안 인증서(HTTPS)에 문제가 있습니다.")
     } else {
         ("UNKNOWN", "오류가 발생하여 페이지를 불러올 수 없습니다.")
+    }
+}
+
+/// Runs modal Win32 dialogs, window dragging, and window teardown cleanly from the top-level
+/// `main_wnd_proc` message loop (never inside WebView2 COM event callbacks).
+pub fn handle_deferred_action(app: &Rc<BrowserApp>, action: DeferredAction) {
+    match action {
+        DeferredAction::CloseWindow => {
+            app.request_close();
+        }
+        DeferredAction::StartWindowDrag => {
+            app.start_window_drag();
+        }
+        DeferredAction::ImportHtmlBookmarks => {
+            if let Some(path) = crate::window::pick_open_file_dialog(
+                app.hwnd.get(),
+                "북마크 HTML 파일 가져오기",
+                &[
+                    ("HTML 북마크 (*.html;*.htm)", "*.html;*.htm"),
+                    ("모든 파일 (*.*)", "*.*"),
+                ],
+            ) {
+                let res = app.state.borrow_mut().storage.import_bookmarks_html(&path);
+                match res {
+                    Ok(n) => app.state.borrow_mut().set_toast(
+                        format!("HTML에서 북마크 {n}개를 가져왔습니다"),
+                        "success",
+                    ),
+                    Err(e) => app
+                        .state
+                        .borrow_mut()
+                        .set_toast(format!("가져오기 실패: {e}"), "warn"),
+                }
+                push_ui_state(app);
+                broadcast_internal_pages(app);
+            }
+        }
+        DeferredAction::CodeOpenLocalFile { tab_id } => {
+            if let Some(path) = crate::window::pick_open_file_dialog(
+                app.hwnd.get(),
+                "로컬 파일 열기 - CrBrowser Code",
+                &[
+                    (
+                        "코드 · 텍스트 파일",
+                        "*.html;*.htm;*.css;*.js;*.ts;*.tsx;*.jsx;*.json;*.py;*.rs;*.md;*.txt;*.xml;*.svg;*.yaml;*.yml;*.toml",
+                    ),
+                    ("모든 파일 (*.*)", "*.*"),
+                ],
+            ) {
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file.txt")
+                            .to_string();
+                        let path_str = path.to_string_lossy().to_string();
+                        let wv_opt = app
+                            .state
+                            .borrow()
+                            .tab_by_id(tab_id)
+                            .and_then(|t| t.webview.clone());
+                        if let Some(wv) = wv_opt {
+                            let msg = json!({
+                                "type": "local_file_opened",
+                                "path": path_str,
+                                "name": name,
+                                "content": content,
+                            });
+                            if let Ok(s) = serde_json::to_string(&msg) {
+                                let w = to_wide(&s);
+                                unsafe {
+                                    let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        app.state
+                            .borrow_mut()
+                            .set_toast(format!("파일 열기 실패: {e}"), "warn");
+                        push_ui_state(app);
+                    }
+                }
+            }
+        }
+        DeferredAction::CodeSaveLocalFile {
+            tab_id,
+            content,
+            existing_path,
+            default_name,
+            save_as,
+        } => {
+            let target_path = if !save_as && !existing_path.is_empty() {
+                Some(std::path::PathBuf::from(&existing_path))
+            } else {
+                crate::window::pick_save_file_dialog(
+                    app.hwnd.get(),
+                    "다른 이름으로 저장 - CrBrowser Code",
+                    &default_name,
+                )
+            };
+            if let Some(path) = target_path {
+                match std::fs::write(&path, &content) {
+                    Ok(()) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&default_name)
+                            .to_string();
+                        let path_str = path.to_string_lossy().to_string();
+                        app.state
+                            .borrow_mut()
+                            .set_toast(format!("로컬 파일 저장됨: {name}"), "success");
+                        push_ui_state(app);
+                        let wv_opt = app
+                            .state
+                            .borrow()
+                            .tab_by_id(tab_id)
+                            .and_then(|t| t.webview.clone());
+                        if let Some(wv) = wv_opt {
+                            let msg = json!({
+                                "type": "local_file_saved",
+                                "path": path_str,
+                                "name": name,
+                            });
+                            if let Ok(s) = serde_json::to_string(&msg) {
+                                let w = to_wide(&s);
+                                unsafe {
+                                    let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        app.state
+                            .borrow_mut()
+                            .set_toast(format!("파일 저장 실패: {e}"), "warn");
+                        push_ui_state(app);
+                    }
+                }
+            }
+        }
     }
 }
