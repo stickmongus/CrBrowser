@@ -20,13 +20,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 fn main() {
     let mut incognito = false;
+    let mut force_new_window = false;
     let mut initial_url: Option<String> = None;
 
     for arg in std::env::args().skip(1) {
         if arg.eq_ignore_ascii_case("--incognito") || arg.eq_ignore_ascii_case("-incognito") {
             incognito = true;
+        } else if arg.eq_ignore_ascii_case("--new-window") || arg.eq_ignore_ascii_case("-new-window") {
+            force_new_window = true;
         } else if !arg.starts_with('-') && initial_url.is_none() {
             initial_url = Some(arg);
+        }
+    }
+
+    // Single-instance handoff: external links (Discord/Kakao/Default Browser) open as a new tab
+    // in the already-running CrBrowser window instead of spawning duplicate windows!
+    if !incognito && !force_new_window {
+        if window::try_forward_to_existing_instance(initial_url.as_deref()) {
+            return;
         }
     }
 

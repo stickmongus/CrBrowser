@@ -1,5 +1,6 @@
 use crate::extensions::UserScript;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -51,6 +52,7 @@ pub struct Settings {
     pub ext_cookie_blocker: bool,
     pub ext_clear_urls: bool,
     pub ext_inline_translate: bool,
+    pub site_zooms: HashMap<String, f64>,
 }
 
 impl Default for Settings {
@@ -77,6 +79,7 @@ impl Default for Settings {
             ext_cookie_blocker: true,
             ext_clear_urls: true,
             ext_inline_translate: true,
+            site_zooms: HashMap::new(),
         }
     }
 }
@@ -164,6 +167,12 @@ pub struct WorkspaceFile {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct QuickNote {
+    pub content: String,
+    pub updated_at: u64,
+}
+
 pub struct Storage {
     pub webview_data_dir: PathBuf,
     pub v2_dir: PathBuf,
@@ -174,6 +183,7 @@ pub struct Storage {
     pub speed_dial: Vec<SpeedDialItem>,
     pub downloads: Vec<DownloadRecord>,
     pub userscripts: Vec<UserScript>,
+    pub quick_note: QuickNote,
 }
 
 impl Storage {
@@ -251,6 +261,8 @@ impl Storage {
         let userscripts: Vec<UserScript> =
             read_json(&v2_dir.join("userscripts.json")).unwrap_or_default();
 
+        let quick_note: QuickNote = read_json(&v2_dir.join("notes.json")).unwrap_or_default();
+
         let storage = Self {
             webview_data_dir,
             v2_dir,
@@ -261,6 +273,7 @@ impl Storage {
             speed_dial,
             downloads,
             userscripts,
+            quick_note,
         };
         if !incognito {
             storage.save_settings();
@@ -268,6 +281,167 @@ impl Storage {
             storage.save_speed_dial();
         }
         storage
+    }
+
+    pub fn save_quick_note(&self) {
+        if !self.incognito {
+            write_json(&self.v2_dir.join("notes.json"), &self.quick_note);
+        }
+    }
+
+    pub fn import_chromium_bookmarks(&mut self, browser: &str) -> Result<usize, String> {
+        let local = std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map_err(|_| "LOCALAPPDATA 경로를 찾을 수 없습니다".to_string())?;
+        let rel = match browser {
+            "chrome" => r"Google\Chrome\User Data\Default\Bookmarks",
+            "edge" => r"Microsoft\Edge\User Data\Default\Bookmarks",
+            _ => return Err("지원하지 않는 브라우저입니다".to_string()),
+        };
+        let path = local.join(rel);
+        let text = fs::read_to_string(&path)
+            .map_err(|_| format!("{} 북마크 파일을 찾을 수 없습니다", if browser == "chrome" { "Chrome" } else { "Edge" }))?;
+        let root: serde_json::Value =
+            serde_json::from_str(&text).map_err(|_| "북마크 JSON 파싱 실패".to_string())?;
+
+        let mut collected: Vec<(String, String)> = Vec::new();
+        fn walk(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+            if let Some(t) = node.get("type").and_then(|v| v.as_str()) {
+                if t == "url" {
+                    if let Some(u) = node.get("url").and_then(|v| v.as_str()) {
+                        if u.starts_with("http://") || u.starts_with("https://") {
+                            let name = node
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(u)
+                                .trim()
+                                .to_string();
+                            out.push((if name.is_empty() { u.to_string() } else { name }, u.to_string()));
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                for ch in children {
+                    walk(ch, out);
+                }
+            }
+        }
+
+        if let Some(roots) = root.get("roots").and_then(|v| v.as_object()) {
+            for (_, v) in roots {
+                walk(v, &mut collected);
+            }
+        }
+        let mut added = 0usize;
+        let now = now_millis();
+        for (title, url) in collected {
+            if !self.bookmarks.iter().any(|b| b.url == url) {
+                self.bookmarks.push(Bookmark {
+                    id: new_id(),
+                    title,
+                    url,
+                    created_at: now,
+                });
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.save_bookmarks();
+        }
+        Ok(added)
+    }
+
+    pub fn import_bookmarks_html(&mut self, path: &Path) -> Result<usize, String> {
+        let html = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let lower = html.to_lowercase();
+        let mut added = 0usize;
+        let mut idx = 0usize;
+        let now = now_millis();
+        while let Some(pos) = lower[idx..].find("<a ") {
+            let start = idx + pos;
+            let Some(gt_rel) = lower[start..].find('>') else {
+                break;
+            };
+            let tag_end = start + gt_rel;
+            let tag_str = &html[start..tag_end];
+            let tag_lower = &lower[start..tag_end];
+            let Some(close_rel) = lower[tag_end + 1..].find("</a>") else {
+                idx = tag_end + 1;
+                continue;
+            };
+            let title_raw = html[tag_end + 1..tag_end + 1 + close_rel].trim();
+            idx = tag_end + 1 + close_rel + 4;
+
+            if let Some(hpos) = tag_lower.find("href=") {
+                let after = &tag_str[hpos + 5..];
+                let url_val = if let Some(rest) = after.strip_prefix('"') {
+                    rest.split('"').next().unwrap_or("")
+                } else if let Some(rest) = after.strip_prefix('\'') {
+                    rest.split('\'').next().unwrap_or("")
+                } else {
+                    after.split_whitespace().next().unwrap_or("")
+                };
+                if (url_val.starts_with("http://") || url_val.starts_with("https://"))
+                    && !self.bookmarks.iter().any(|b| b.url == url_val)
+                {
+                    let title = if title_raw.is_empty() {
+                        url_val.to_string()
+                    } else {
+                        title_raw
+                            .replace("&amp;", "&")
+                            .replace("&lt;", "<")
+                            .replace("&gt;", ">")
+                            .replace("&quot;", "\"")
+                            .replace("&#39;", "'")
+                    };
+                    self.bookmarks.push(Bookmark {
+                        id: new_id(),
+                        title,
+                        url: url_val.to_string(),
+                        created_at: now,
+                    });
+                    added += 1;
+                }
+            }
+        }
+        if added > 0 {
+            self.save_bookmarks();
+        }
+        Ok(added)
+    }
+
+    pub fn export_bookmarks_html(&self) -> Result<PathBuf, String> {
+        let dl_dir = std::env::var("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Downloads"))
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let _ = fs::create_dir_all(&dl_dir);
+        let path = dl_dir.join(format!("CrBrowser_bookmarks_{}.html", now_millis()));
+        let mut out = String::from(
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+             <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+             <TITLE>CrBrowser Bookmarks</TITLE>\n\
+             <H1>CrBrowser Bookmarks</H1>\n\
+             <DL><p>\n",
+        );
+        for b in &self.bookmarks {
+            let u = b
+                .url
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;");
+            let t = b
+                .title
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let ts = b.created_at / 1000;
+            out.push_str(&format!("    <DT><A HREF=\"{u}\" ADD_DATE=\"{ts}\">{t}</A>\n"));
+        }
+        out.push_str("</DL><p>\n");
+        fs::write(&path, out).map_err(|e| e.to_string())?;
+        Ok(path)
     }
 
     pub fn save_userscripts(&self) {

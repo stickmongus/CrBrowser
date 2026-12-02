@@ -202,6 +202,60 @@
   .btn-ui-primary { background: var(--accent); color: #fff; }
   .btn-ui-primary:hover { filter: brightness(1.08); }
   .btn-ui:disabled { opacity: 0.55; cursor: default; }
+
+  /* Command Palette (Ctrl+K) */
+  .pal-wrap { display: flex; flex-direction: column; height: calc(100vh - 14px); gap: 6px; }
+  .pal-search {
+    display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+    border-radius: 9px; background: rgba(255,255,255,0.06); border: 1px solid var(--border);
+  }
+  [data-theme="light"] .pal-search { background: rgba(15,23,42,0.04); }
+  .pal-search input {
+    flex: 1; border: 0; outline: 0; background: transparent; color: var(--text);
+    font-family: inherit; font-size: 13.5px; user-select: text;
+  }
+  .pal-list { flex: 1; overflow-y: auto; }
+  .pal-item {
+    width: 100%; border: 0; background: transparent; color: var(--text);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 7px 10px; border-radius: 8px; cursor: pointer; font-family: inherit; text-align: left;
+  }
+  .pal-item:hover, .pal-item.sel { background: rgba(79,140,255,0.2); }
+  .pal-tag {
+    font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+    background: rgba(255,255,255,0.08); color: var(--muted); flex-shrink: 0;
+  }
+
+  /* QR Code Card */
+  .qr-wrap { padding: 8px; display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
+  .qr-canvas-box {
+    padding: 12px; border-radius: 14px; background: #ffffff;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.25); display: inline-flex;
+  }
+  .qr-url {
+    width: 100%; font-size: 11px; color: var(--muted);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    padding: 5px 8px; border-radius: 7px; background: rgba(255,255,255,0.05);
+  }
+
+  /* Side Panel (Notes / Bookmarks / History) */
+  .sp-wrap { display: flex; flex-direction: column; height: calc(100vh - 14px); gap: 8px; }
+  .sp-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px; gap: 6px; }
+  .sp-tabs { display: flex; gap: 4px; }
+  .sp-tab {
+    border: 0; border-radius: 7px; padding: 5px 10px; background: transparent; color: var(--muted);
+    font-size: 12px; font-weight: 600; cursor: pointer; font-family: inherit;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .sp-tab.active { background: var(--accent); color: #fff; }
+  .sp-note-ta {
+    flex: 1; width: 100%; resize: none; border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; background: rgba(255,255,255,0.04); color: var(--text);
+    font-family: inherit; font-size: 13px; line-height: 1.65; outline: none; user-select: text;
+  }
+  [data-theme="light"] .sp-note-ta { background: rgba(15,23,42,0.03); }
+  .sp-note-ta:focus { border-color: var(--accent); }
+  .sp-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
 </style>
 </head>
 <body>
@@ -259,7 +313,11 @@ const ICONS = {
   ext: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>',
   puzzle: '<path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02z"/>',
   camera: '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>',
-  terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>'
+  terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+  book: '<path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2z"/><path d="M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z"/>',
+  qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M18 18h3v3h-3z"/><path d="M14 20h2"/>',
+  sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/>',
+  command: '<path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/>'
 };
 
 function svg(name) {
@@ -333,6 +391,8 @@ function renderMainMenu(s) {
   root.appendChild(menuItem('download', '다운로드', 'Ctrl+J', 'open_downloads'));
   root.appendChild(menuItem('puzzle', '확장 기능 · 스크립트', '', 'open_extensions'));
   root.appendChild(menuItem('terminal', '코드 에디터 (VS Code)', '', 'open_code'));
+  root.appendChild(menuItem('command', '빠른 검색 · 명령 팔레트', 'Ctrl+K', 'open_command_palette'));
+  root.appendChild(menuItem('sidebar', '사이드 패널 (메모 · 북마크)', 'Alt+N', 'open_side_panel'));
 
   root.appendChild(sep());
   const sec = document.createElement('div');
@@ -341,6 +401,8 @@ function renderMainMenu(s) {
   root.appendChild(sec);
 
   root.appendChild(menuItem('search', '페이지에서 찾기', 'Ctrl+F', 'find_in_page'));
+  root.appendChild(menuItem('book', '읽기 모드 (Reader Mode)', '', 'reader_mode'));
+  root.appendChild(menuItem('qr', '현재 페이지 QR 코드 공유', '', 'open_qr_popup'));
   root.appendChild(menuItem('camera', '현재 화면 스크린샷', '', 'screenshot_visible'));
   root.appendChild(menuItem('camera', '전체 페이지 스크린샷', '', 'screenshot_full'));
   root.appendChild(menuItem('globe', '현재 페이지 한글 번역 (새 탭)', '', 'translate'));
@@ -574,6 +636,431 @@ function renderUpdate(d) {
   if (pg) pg.onclick = () => send('open_update_page');
 }
 
+/* Command & Tab Quick Palette (Ctrl+K) */
+function renderCommandPalette(d) {
+  root.innerHTML = '';
+  const allEntries = [];
+  for (const t of (d.tabs || [])) {
+    allEntries.push({
+      tag: '탭', icon: 'window', title: t.title || '새 탭', sub: t.url || '',
+      run: () => send('palette_switch_tab', { tab_id: t.id })
+    });
+  }
+  const cmds = [
+    ['화면 분할 (Split View)', 'Ctrl+Shift+S', 'split', () => send('toggle_split')],
+    ['사이드 패널 (메모장 · 북마크)', 'Alt+N', 'sidebar', () => send('open_side_panel')],
+    ['읽기 모드 (Reader Mode)', '', 'book', () => send('reader_mode')],
+    ['현재 페이지 QR 코드 공유', '', 'qr', () => send('open_qr_popup')],
+    ['현재 화면 스크린샷 저장', '', 'camera', () => send('screenshot_visible')],
+    ['전체 페이지 스크린샷 저장', '', 'camera', () => send('screenshot_full')],
+    ['웹 강제 다크모드 전환', '', 'moon', () => send('toggle_force_dark')],
+    ['확장 기능 · 사용자 스크립트', '', 'puzzle', () => send('open_extensions')],
+    ['코드 에디터 (VS Code)', '', 'terminal', () => send('open_code')],
+    ['수동 메모리 최적화', 'Ctrl+M', 'zap', () => send('optimize_memory')],
+    ['모든 탭 음소거 토글', 'Ctrl+Shift+M', 'volOff', () => send('mute_all')],
+    ['새 시크릿 창 열기', 'Ctrl+Shift+N', 'incognito', () => send('new_incognito')],
+    ['설정 열기', 'Ctrl+,', 'settings', () => send('open_settings')],
+    ['GitHub 업데이트 확인', '', 'update', () => send('check_update')],
+  ];
+  for (const [title, sc, icon, run] of cmds) {
+    allEntries.push({ tag: '명령', icon, title, sub: sc, run });
+  }
+  for (const b of (d.bookmarks || [])) {
+    allEntries.push({
+      tag: '북마크', icon: 'star', title: b.title || b.url, sub: b.url,
+      run: () => send('navigate', { url: b.url })
+    });
+  }
+  for (const h of (d.history || [])) {
+    allEntries.push({
+      tag: '기록', icon: 'clock', title: h.title || h.url, sub: h.url,
+      run: () => send('navigate', { url: h.url })
+    });
+  }
+
+  const wrap = document.createElement('div');
+  wrap.className = 'pal-wrap';
+  wrap.innerHTML = `
+    <div class="pal-search">
+      <span class="item-icon">${svg('search')}</span>
+      <input id="pal-q" placeholder="탭, 북마크, 방문 기록, 명령 검색... (↑/↓ 이동, Enter 실행)" autocomplete="off">
+    </div>
+    <div class="pal-list" id="pal-list"></div>
+  `;
+  root.appendChild(wrap);
+  const inp = wrap.querySelector('#pal-q');
+  const listEl = wrap.querySelector('#pal-list');
+  let filtered = allEntries;
+  let sel = 0;
+
+  const draw = () => {
+    const q = inp.value.trim().toLowerCase();
+    filtered = q
+      ? allEntries.filter(x => x.title.toLowerCase().includes(q) || x.sub.toLowerCase().includes(q) || x.tag.includes(q))
+      : allEntries;
+    filtered = filtered.slice(0, 40);
+    if (sel >= filtered.length) sel = 0;
+    listEl.innerHTML = '';
+    if (!filtered.length) {
+      listEl.innerHTML = '<div class="empty">일치하는 탭이나 명령이 없습니다.</div>';
+      return;
+    }
+    filtered.forEach((it, idx) => {
+      const b = document.createElement('button');
+      b.className = 'pal-item' + (idx === sel ? ' sel' : '');
+      b.innerHTML = `
+        <span class="item-left">
+          <span class="item-icon">${svg(it.icon)}</span>
+          <span style="min-width:0;flex:1;">
+            <div class="omni-title">${esc(it.title)}</div>
+            ${it.sub ? `<div class="omni-url">${esc(it.sub)}</div>` : ''}
+          </span>
+        </span>
+        <span class="pal-tag">${esc(it.tag)}</span>
+      `;
+      b.onclick = () => it.run();
+      listEl.appendChild(b);
+    });
+    const activeEl = listEl.children[sel];
+    if (activeEl) activeEl.scrollIntoView({ block: 'nearest' });
+  };
+
+  inp.oninput = () => { sel = 0; draw(); };
+  inp.onkeydown = (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (filtered.length) { sel = (sel + 1) % filtered.length; draw(); }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (filtered.length) { sel = (sel - 1 + filtered.length) % filtered.length; draw(); }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (filtered[sel]) filtered[sel].run();
+    } else if (e.key === 'Escape') {
+      send('close_popup');
+    }
+  };
+  draw();
+  setTimeout(() => inp.focus(), 10);
+}
+
+/* Pure-JS Offline QR Code Encoder (Versions 1..8, ECC Level L, Byte Mode, Mask 0) */
+function encodeQrMatrix(text) {
+  const bytes = Array.from(new TextEncoder().encode(text));
+  // [version, dataCodewords, ecPerBlock, blocks, alignCoords]
+  const SPECS = [
+    [1, 19, 7, 1, []],
+    [2, 34, 10, 1, [6, 18]],
+    [3, 55, 15, 1, [6, 22]],
+    [4, 80, 20, 1, [6, 26]],
+    [5, 108, 26, 1, [6, 30]],
+    [6, 136, 18, 2, [6, 34]],
+    [7, 156, 20, 2, [6, 22, 38]],
+    [8, 194, 24, 2, [6, 24, 42]],
+  ];
+  const spec = SPECS.find(s => bytes.length + 2 <= s[1]);
+  if (!spec) return null;
+  const [ver, totalData, ecLen, numBlocks, align] = spec;
+  const size = ver * 4 + 17;
+
+  // Build data bitstream: 0100 (Byte) + 8-bit len + bytes + terminator + pad
+  const bits = [];
+  const pushBits = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >> i) & 1); };
+  pushBits(0b0100, 4);
+  pushBits(bytes.length, 8);
+  for (const b of bytes) pushBits(b, 8);
+  pushBits(0, Math.min(4, totalData * 8 - bits.length));
+  while (bits.length % 8 !== 0) bits.push(0);
+  const data = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let v = 0;
+    for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j];
+    data.push(v);
+  }
+  const pads = [0xEC, 0x11];
+  let pi = 0;
+  while (data.length < totalData) data.push(pads[(pi++) & 1]);
+
+  // GF(256) Reed-Solomon
+  const gfMul = (x, y) => {
+    let z = 0;
+    for (let i = 7; i >= 0; i--) {
+      z = (z << 1) ^ ((z >> 7) * 0x11D);
+      if ((y >> i) & 1) z ^= x;
+    }
+    return z;
+  };
+  let gen = [1];
+  let root = 1;
+  for (let i = 0; i < ecLen; i++) {
+    const next = new Array(gen.length + 1).fill(0);
+    for (let j = 0; j < gen.length; j++) {
+      next[j] ^= gen[j];
+      next[j + 1] ^= gfMul(gen[j], root);
+    }
+    gen = next;
+    root = gfMul(root, 2);
+  }
+  const rsEncode = (blk) => {
+    const rem = new Array(ecLen).fill(0);
+    for (const b of blk) {
+      const f = b ^ rem.shift();
+      rem.push(0);
+      for (let i = 0; i < ecLen; i++) rem[i] ^= gfMul(gen[i + 1], f);
+    }
+    return rem;
+  };
+
+  // Split blocks & interleave
+  const shortLen = Math.floor(totalData / numBlocks);
+  const longCount = totalData % numBlocks;
+  const dataBlocks = [], ecBlocks = [];
+  let offset = 0;
+  for (let b = 0; b < numBlocks; b++) {
+    const len = shortLen + (b >= numBlocks - longCount ? 1 : 0);
+    const blk = data.slice(offset, offset + len);
+    offset += len;
+    dataBlocks.push(blk);
+    ecBlocks.push(rsEncode(blk));
+  }
+  const codewords = [];
+  for (let i = 0; i < shortLen + (longCount ? 1 : 0); i++) {
+    for (const blk of dataBlocks) if (i < blk.length) codewords.push(blk[i]);
+  }
+  for (let i = 0; i < ecLen; i++) {
+    for (const ec of ecBlocks) codewords.push(ec[i]);
+  }
+
+  // Matrix setup
+  const mod = Array.from({ length: size }, () => new Int8Array(size).fill(-1));
+  const isFunc = Array.from({ length: size }, () => new Uint8Array(size));
+  const setF = (r, c, v) => { if (r >= 0 && r < size && c >= 0 && c < size) { mod[r][c] = v ? 1 : 0; isFunc[r][c] = 1; } };
+
+  // Finder patterns + separators
+  const drawFinder = (r0, c0) => {
+    for (let dr = -1; dr <= 7; dr++) for (let dc = -1; dc <= 7; dc++) {
+      const r = r0 + dr, c = c0 + dc;
+      if (r < 0 || r >= size || c < 0 || c >= size) continue;
+      const on = (dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6) &&
+        (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+      setF(r, c, on);
+    }
+  };
+  drawFinder(0, 0);
+  drawFinder(0, size - 7);
+  drawFinder(size - 7, 0);
+
+  // Timing patterns
+  for (let i = 8; i < size - 8; i++) {
+    setF(6, i, i % 2 === 0);
+    setF(i, 6, i % 2 === 0);
+  }
+  // Alignment patterns
+  for (const ar of align) for (const ac of align) {
+    if (isFunc[ar][ac]) continue;
+    for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
+      const on = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
+      setF(ar + dr, ac + dc, on);
+    }
+  }
+  // Reserve format info + dark module
+  for (let i = 0; i < 9; i++) { setF(8, i, 0); setF(i, 8, 0); }
+  for (let i = 0; i < 8; i++) { setF(8, size - 1 - i, 0); setF(size - 1 - i, 8, 0); }
+  setF(size - 8, 8, 1);
+  // Version info for v >= 7
+  if (ver >= 7) {
+    let rem = ver;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >> 11) * 0x1F25);
+    const vbits = (ver << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const bit = (vbits >> i) & 1;
+      const a = size - 11 + (i % 3), b = Math.floor(i / 3);
+      setF(a, b, bit);
+      setF(b, a, bit);
+    }
+  }
+
+  // Data placement + Mask 0 ((r + c) % 2 === 0)
+  const cwBits = [];
+  for (const cw of codewords) for (let i = 7; i >= 0; i--) cwBits.push((cw >> i) & 1);
+  let bi = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) {
+      for (let j = 0; j < 2; j++) {
+        const c = right - j;
+        const upward = ((right + 1) & 2) === 0;
+        const r = upward ? size - 1 - vert : vert;
+        if (!isFunc[r][c]) {
+          let bit = bi < cwBits.length ? cwBits[bi++] : 0;
+          if ((r + c) % 2 === 0) bit ^= 1;
+          mod[r][c] = bit;
+        }
+      }
+    }
+  }
+
+  // Format bits for ECC-L (01) + Mask 0 (000) -> 0b01000 = 8 -> BCH + XOR 0x5412 = 0x77C4
+  const fmt = 0x77C4;
+  for (let i = 0; i <= 5; i++) setF(8, i, (fmt >> (14 - i)) & 1);
+  setF(8, 7, (fmt >> 8) & 1);
+  setF(8, 8, (fmt >> 7) & 1);
+  setF(7, 8, (fmt >> 6) & 1);
+  for (let i = 9; i < 15; i++) setF(14 - i, 8, (fmt >> (14 - i)) & 1);
+  for (let i = 0; i < 8; i++) setF(8, size - 1 - i, (fmt >> i) & 1);
+  for (let i = 8; i < 15; i++) setF(size - 15 + i, 8, (fmt >> i) & 1);
+
+  return mod;
+}
+
+function renderQr(d) {
+  root.innerHTML = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'qr-wrap';
+  const mat = encodeQrMatrix(d.url || '');
+  wrap.innerHTML = `
+    <div class="card-title">${svg('qr')}<span>QR 코드로 공유</span></div>
+    ${mat
+      ? `<div class="qr-canvas-box"><canvas id="qr-cv" width="200" height="200"></canvas></div>`
+      : `<div class="empty" style="padding:14px;">URL이 너무 길어 QR 코드를 생성할 수 없습니다 (최대 190바이트).</div>`
+    }
+    <div class="qr-url" title="${esc(d.url)}">${esc(d.url)}</div>
+    <div style="display:flex;gap:8px;width:100%;justify-content:center;">
+      <button class="btn-ui btn-ui-primary" id="qr-copy">주소 복사</button>
+      <button class="btn-ui btn-ui-ghost" id="qr-close">닫기</button>
+    </div>
+  `;
+  root.appendChild(wrap);
+  if (mat) {
+    const cv = wrap.querySelector('#qr-cv');
+    const ctx = cv.getContext('2d');
+    const n = mat.length;
+    const quiet = 2;
+    const cell = Math.floor(200 / (n + quiet * 2));
+    const total = cell * (n + quiet * 2);
+    cv.width = total;
+    cv.height = total;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, total, total);
+    ctx.fillStyle = '#111827';
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) {
+        if (mat[r][c] === 1) ctx.fillRect((c + quiet) * cell, (r + quiet) * cell, cell, cell);
+      }
+    }
+  }
+  wrap.querySelector('#qr-copy').onclick = () => {
+    try { navigator.clipboard.writeText(d.url || ''); } catch {}
+    send('copy_toast', { message: '페이지 주소가 클립보드에 복사되었습니다' });
+  };
+  wrap.querySelector('#qr-close').onclick = () => send('close_popup');
+}
+
+/* Side Panel (Quick Notes / Bookmarks / History) */
+let spState = { tab: 'notes', note: '', data: null };
+function renderSidePanel(d) {
+  spState.data = d;
+  spState.tab = d.tab || spState.tab || 'notes';
+  spState.note = d.note ?? spState.note;
+
+  const drawSp = () => {
+    root.innerHTML = '';
+    const wrap = document.createElement('div');
+    wrap.className = 'sp-wrap';
+    wrap.innerHTML = `
+      <div class="sp-head">
+        <div class="sp-tabs">
+          <button class="sp-tab ${spState.tab==='notes'?'active':''}" data-t="notes">메모장</button>
+          <button class="sp-tab ${spState.tab==='bookmarks'?'active':''}" data-t="bookmarks">북마크</button>
+          <button class="sp-tab ${spState.tab==='history'?'active':''}" data-t="history">기록</button>
+        </div>
+        <button class="mini-btn" id="sp-close" title="닫기">${svg('x')}</button>
+      </div>
+      <div id="sp-body" style="flex:1;display:flex;flex-direction:column;gap:8px;min-height:0;"></div>
+    `;
+    root.appendChild(wrap);
+    wrap.querySelector('#sp-close').onclick = () => send('close_popup');
+    wrap.querySelectorAll('.sp-tab').forEach(b => {
+      b.onclick = () => { spState.tab = b.dataset.t; drawSp(); };
+    });
+
+    const body = wrap.querySelector('#sp-body');
+    if (spState.tab === 'notes') {
+      body.innerHTML = `
+        <div style="display:flex;gap:6px;align-items:center;justify-content:space-between;">
+          <button class="mini-btn" id="sp-ins-url">+ 현재 페이지 링크 삽입</button>
+          <span id="sp-st" style="font-size:11px;color:var(--muted);">자동 저장됨</span>
+        </div>
+        <textarea class="sp-note-ta" id="sp-ta" placeholder="웹 서핑 중 메모를 적어두세요. 자동으로 저장됩니다..."></textarea>
+      `;
+      const ta = body.querySelector('#sp-ta');
+      const st = body.querySelector('#sp-st');
+      ta.value = spState.note || '';
+      let tmr = null;
+      const save = () => {
+        spState.note = ta.value;
+        send('save_quick_note', { content: ta.value });
+        st.textContent = '저장됨 (' + ta.value.length + '자)';
+      };
+      ta.oninput = () => {
+        st.textContent = '저장 중...';
+        clearTimeout(tmr);
+        tmr = setTimeout(save, 280);
+      };
+      body.querySelector('#sp-ins-url').onclick = () => {
+        const u = d.active_url || '';
+        const t = d.active_title || u;
+        if (!u) return;
+        const line = (ta.value && !ta.value.endsWith('\n') ? '\n' : '') + `- ${t}\n  ${u}\n`;
+        ta.value += line;
+        save();
+        ta.focus();
+      };
+      setTimeout(() => ta.focus(), 10);
+    } else if (spState.tab === 'bookmarks') {
+      body.innerHTML = `<div class="pal-search"><span class="item-icon">${svg('search')}</span><input id="sp-q" placeholder="북마크 검색..."></div><div class="sp-list" id="sp-list"></div>`;
+      const inp = body.querySelector('#sp-q');
+      const lst = body.querySelector('#sp-list');
+      const renderList = () => {
+        const q = inp.value.trim().toLowerCase();
+        lst.innerHTML = '';
+        const items = (d.bookmarks || []).filter(b => !q || b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q));
+        if (!items.length) { lst.innerHTML = '<div class="empty">북마크가 없습니다.</div>'; return; }
+        for (const b of items) {
+          const btn = document.createElement('button');
+          btn.className = 'item';
+          btn.innerHTML = `<span class="item-left"><span class="item-icon">${svg('star')}</span><span style="min-width:0;flex:1;"><div class="omni-title">${esc(b.title)}</div><div class="omni-url">${esc(b.url)}</div></span></span>`;
+          btn.onclick = () => send('side_open_url', { url: b.url, new_tab: false });
+          btn.onmousedown = (e) => { if (e.button === 1) { e.preventDefault(); send('side_open_url', { url: b.url, new_tab: true }); } };
+          lst.appendChild(btn);
+        }
+      };
+      inp.oninput = renderList;
+      renderList();
+    } else {
+      body.innerHTML = `<div class="pal-search"><span class="item-icon">${svg('search')}</span><input id="sp-q" placeholder="방문 기록 검색..."></div><div class="sp-list" id="sp-list"></div>`;
+      const inp = body.querySelector('#sp-q');
+      const lst = body.querySelector('#sp-list');
+      const renderList = () => {
+        const q = inp.value.trim().toLowerCase();
+        lst.innerHTML = '';
+        const items = (d.history || []).filter(h => !q || h.title.toLowerCase().includes(q) || h.url.toLowerCase().includes(q));
+        if (!items.length) { lst.innerHTML = '<div class="empty">방문 기록이 없습니다.</div>'; return; }
+        for (const h of items) {
+          const btn = document.createElement('button');
+          btn.className = 'item';
+          btn.innerHTML = `<span class="item-left"><span class="item-icon">${svg('clock')}</span><span style="min-width:0;flex:1;"><div class="omni-title">${esc(h.title)}</div><div class="omni-url">${esc(h.url)}</div></span></span>`;
+          btn.onclick = () => send('side_open_url', { url: h.url, new_tab: false });
+          lst.appendChild(btn);
+        }
+      };
+      inp.oninput = renderList;
+      renderList();
+    }
+  };
+  drawSp();
+}
+
 window.chrome?.webview?.addEventListener('message', (ev) => {
   const data = ev.data;
   if (!data) return;
@@ -595,6 +1082,9 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   else if (data.kind === 'shield') renderShield(data.state);
   else if (data.kind === 'downloads') renderDownloads(data.downloads);
   else if (data.kind === 'update') renderUpdate(data);
+  else if (data.kind === 'command_palette') renderCommandPalette(data);
+  else if (data.kind === 'qr') renderQr(data);
+  else if (data.kind === 'side_panel') renderSidePanel(data);
 });
 
 window.addEventListener('keydown', (e) => {

@@ -25,20 +25,205 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongW,
-    GetWindowPlacement, GetWindowRect, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetTimer,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW,
+    GetClientRect, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS,
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP,
     HWND_TOPMOST, IDC_ARROW, IDC_SIZEWE, IDYES, MB_ICONWARNING, MB_YESNO, NCCALCSIZE_PARAMS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
     SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
+
+const COPYDATA_OPEN_URL_MAGIC: usize = 0x4352_4252;
+
+#[repr(C)]
+struct CopyDataStruct {
+    dw_data: usize,
+    cb_data: u32,
+    lp_data: *const std::ffi::c_void,
+}
+
+/// If a normal CrBrowser window is already open, forwards `url` via `WM_COPYDATA` and returns true.
+pub fn try_forward_to_existing_instance(url: Option<&str>) -> bool {
+    unsafe {
+        let Ok(existing) = FindWindowW(w!("CBrowserMainWindow"), PCWSTR::null()) else {
+            return false;
+        };
+        if existing.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(existing, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let payload = url.unwrap_or("").as_bytes();
+        let cds = CopyDataStruct {
+            dw_data: COPYDATA_OPEN_URL_MAGIC,
+            cb_data: payload.len() as u32,
+            lp_data: if payload.is_empty() {
+                std::ptr::null()
+            } else {
+                payload.as_ptr() as *const std::ffi::c_void
+            },
+        };
+        let _ = SendMessageW(
+            existing,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&cds as *const CopyDataStruct as isize),
+        );
+        true
+    }
+}
+
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: *mut std::ffi::c_void,
+    h_instance: *mut std::ffi::c_void,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: *const std::ffi::c_void,
+    lp_template_name: *const u16,
+    pv_reserved: *const std::ffi::c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+}
+
+/// Native Windows Open File dialog (zero extra dependencies!).
+pub fn pick_open_file_dialog(owner: HWND, title: &str, filter_pairs: &[(&str, &str)]) -> Option<std::path::PathBuf> {
+    let mut filter: Vec<u16> = Vec::new();
+    for (desc, pat) in filter_pairs {
+        filter.extend(desc.encode_utf16());
+        filter.push(0);
+        filter.extend(pat.encode_utf16());
+        filter.push(0);
+    }
+    filter.push(0);
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut file_buf = vec![0u16; 1024];
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner.0,
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title_w.as_ptr(),
+        flags: 0x0008_0000 | 0x0000_1000 | 0x0000_0008, // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..len]);
+    if path.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(path))
+    }
+}
+
+/// Native Windows Save File dialog.
+pub fn pick_save_file_dialog(owner: HWND, title: &str, default_name: &str) -> Option<std::path::PathBuf> {
+    let mut filter: Vec<u16> = Vec::new();
+    for (desc, pat) in [
+        ("코드 · 웹 파일 (*.html;*.css;*.js;*.ts;*.json;*.py;*.rs;*.md;*.txt)", "*.html;*.css;*.js;*.ts;*.json;*.py;*.rs;*.md;*.txt"),
+        ("모든 파일 (*.*)", "*.*"),
+    ] {
+        filter.extend(desc.encode_utf16());
+        filter.push(0);
+        filter.extend(pat.encode_utf16());
+        filter.push(0);
+    }
+    filter.push(0);
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut file_buf = vec![0u16; 1024];
+    for (i, ch) in default_name.encode_utf16().enumerate() {
+        if i + 1 < file_buf.len() {
+            file_buf[i] = ch;
+        }
+    }
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner.0,
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title_w.as_ptr(),
+        flags: 0x0008_0000 | 0x0000_0002 | 0x0000_0008, // OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..len]);
+    if path.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(path))
+    }
+}
 
 const TIMER_SLEEP_CHECK: usize = 1001;
 pub const TIMER_UI_PUSH: usize = 1002;
@@ -614,11 +799,24 @@ impl BrowserApp {
         }
     }
 
+    pub fn client_logical_size(&self) -> (i32, i32) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd.get(), &mut rc);
+        }
+        let dpi = self.dpi.get().max(96) as i32;
+        let w = ((rc.right - rc.left) * 96) / dpi;
+        let h = ((rc.bottom - rc.top) * 96) / dpi;
+        (w.max(320), h.max(240))
+    }
+
     pub fn spawn_new_window(&self, incognito: bool, url: Option<&str>) {
         if let Ok(exe) = std::env::current_exe() {
             let mut cmd = std::process::Command::new(exe);
             if incognito {
                 cmd.arg("--incognito");
+            } else {
+                cmd.arg("--new-window");
             }
             if let Some(u) = url {
                 if !u.is_empty() {
@@ -1119,6 +1317,33 @@ unsafe extern "system" fn main_wnd_proc(
             }
 
             let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+
+        WM_COPYDATA => {
+            let cds_ptr = lparam.0 as *const CopyDataStruct;
+            if !cds_ptr.is_null() {
+                let cds = &*cds_ptr;
+                if cds.dw_data == COPYDATA_OPEN_URL_MAGIC {
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(hwnd);
+                    if cds.cb_data > 0 && !cds.lp_data.is_null() {
+                        let slice = std::slice::from_raw_parts(
+                            cds.lp_data as *const u8,
+                            cds.cb_data as usize,
+                        );
+                        if let Ok(url) = std::str::from_utf8(slice) {
+                            let trimmed = url.trim();
+                            if !trimmed.is_empty() {
+                                webview::open_external_url(&app, trimmed);
+                            }
+                        }
+                    }
+                    return LRESULT(1);
+                }
+            }
             LRESULT(0)
         }
 

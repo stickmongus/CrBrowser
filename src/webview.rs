@@ -913,6 +913,7 @@ fn configure_content_webview(
                 apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, is_int);
                 let ad_en = should_enable_adblock_for_url(&app_c, &uri);
                 sync_tab_adblock_if_changed(&app_c, tab_id, &wv_c, ad_en);
+                apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &uri);
             }
             push_ui_state(&app_c);
             Ok(())
@@ -1791,6 +1792,10 @@ fn configure_content_webview(
                     push_sub("모바일 뷰 전환 / 해제", Box::new(move || {
                         toggle_mobile_view(&app_mob, tab_id);
                     }));
+                    let app_rd = Rc::clone(&app_c);
+                    push_sub("읽기 모드 (Reader Mode)", Box::new(move || {
+                        toggle_reader_mode(&app_rd, tab_id);
+                    }));
                     if let Some(sep) = make_sep() {
                         unsafe {
                             let mut c = 0u32;
@@ -2047,6 +2052,13 @@ fn handle_shortcut(
                 app.toggle_always_on_top();
                 return true;
             }
+            0x4E => {
+                // Alt+N: toggle side panel (notes & bookmarks)
+                if !is_repeat {
+                    open_side_panel(app, "notes");
+                }
+                return true;
+            }
             _ => {}
         }
     }
@@ -2153,8 +2165,24 @@ fn handle_shortcut(
                 reload_active(app);
                 return true;
             }
+            0x4B => {
+                // Ctrl+K: unified command & tab quick palette
+                if !is_repeat {
+                    open_command_palette(app);
+                }
+                return true;
+            }
             0x48 => {
-                // Ctrl+H: history
+                // Ctrl+H: history (let crbrowser://code handle Ctrl+H for Find & Replace!)
+                let in_code = app
+                    .state
+                    .borrow()
+                    .focused_tab()
+                    .map(|t| t.url.contains("crbrowser://code"))
+                    .unwrap_or(false);
+                if in_code {
+                    return false;
+                }
                 open_or_focus_internal(app, "crbrowser://history");
                 return true;
             }
@@ -2627,16 +2655,81 @@ fn print_active(app: &Rc<BrowserApp>) {
     }
 }
 
+pub fn open_external_url(app: &Rc<BrowserApp>, raw_url: &str) {
+    let resolved = {
+        let st = app.state.borrow();
+        pages::resolve_omnibox_input(raw_url, &st.storage.settings)
+    };
+    create_tab(app, &resolved, "", false, true, false);
+}
+
+fn apply_saved_site_zoom(
+    app: &BrowserApp,
+    tab_id: u64,
+    ctrl: &ICoreWebView2Controller,
+    url: &str,
+) {
+    let target_zoom = {
+        let st = app.state.borrow();
+        if pages::is_internal_url(url) {
+            1.0
+        } else if let Some(host) = adblock::extract_host(url) {
+            st.storage
+                .settings
+                .site_zooms
+                .get(&host)
+                .copied()
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        }
+    };
+    let changed = {
+        let mut st = app.state.borrow_mut();
+        if let Some(tab) = st.tab_by_id_mut(tab_id) {
+            if (tab.zoom - target_zoom).abs() > 0.005 {
+                tab.zoom = target_zoom;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if changed {
+        unsafe {
+            let _ = ctrl.SetZoomFactor(target_zoom);
+        }
+    }
+}
+
 fn set_zoom(app: &Rc<BrowserApp>, factor: f64) {
-    let clamped = factor.clamp(0.25, 3.0);
+    let clamped = ((factor.clamp(0.25, 3.0)) * 100.0).round() / 100.0;
     let ctrl_opt = {
         let mut st = app.state.borrow_mut();
-        st.focused_tab_mut().map(|t| {
-            t.zoom = clamped;
-            t.controller.clone()
-        })
-    }
-    .flatten();
+        let (ctrl, host_opt) = st
+            .focused_tab_mut()
+            .map(|t| {
+                t.zoom = clamped;
+                let h = if pages::is_internal_url(&t.url) {
+                    None
+                } else {
+                    adblock::extract_host(&t.url)
+                };
+                (t.controller.clone(), h)
+            })
+            .unwrap_or((None, None));
+        if let Some(host) = host_opt {
+            if (clamped - 1.0).abs() < 0.01 {
+                st.storage.settings.site_zooms.remove(&host);
+            } else {
+                st.storage.settings.site_zooms.insert(host, clamped);
+            }
+            st.storage.save_settings();
+        }
+        ctrl
+    };
     if let Some(ctrl) = ctrl_opt {
         unsafe {
             let _ = ctrl.SetZoomFactor(clamped);
@@ -3570,6 +3663,22 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             let y = v["y"].as_i64().unwrap_or(82) as i32;
             open_update_popup(app, Some((x, y)));
         }
+        "zoom_reset" => set_zoom(app, 1.0),
+        "reader_mode" => {
+            let focused = app.state.borrow().focused_tab_id();
+            if let Some(id) = focused {
+                toggle_reader_mode(app, id);
+            }
+        }
+        "open_qr_popup" => {
+            let x = v["x"].as_i64().unwrap_or(700) as i32;
+            let y = v["y"].as_i64().unwrap_or(82) as i32;
+            open_qr_popup(app, Some((x, y)));
+        }
+        "open_side_panel" => {
+            open_side_panel(app, "notes");
+        }
+        "open_command_palette" => open_command_palette(app),
         _ => {}
     }
 }
@@ -3579,7 +3688,10 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         return;
     };
     let action = v["action"].as_str().unwrap_or("");
-    let keep_open = matches!(action, "zoom_in" | "zoom_out" | "zoom_reset" | "start_update");
+    let keep_open = matches!(
+        action,
+        "zoom_in" | "zoom_out" | "zoom_reset" | "start_update" | "save_quick_note" | "copy_toast"
+    );
     if !keep_open {
         app.hide_popup();
     }
@@ -3620,6 +3732,41 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             if let Some(id) = target_tab {
                 capture_tab_screenshot(app, id, true);
             }
+        }
+        "reader_mode" => {
+            if let Some(id) = target_tab {
+                toggle_reader_mode(app, id);
+            }
+        }
+        "open_qr_popup" => open_qr_popup(app, None),
+        "open_side_panel" => open_side_panel(app, v["tab"].as_str().unwrap_or("notes")),
+        "open_command_palette" => open_command_palette(app),
+        "palette_switch_tab" => {
+            if let Some(id) = v["tab_id"].as_u64() {
+                activate_tab(app, id);
+            }
+        }
+        "save_quick_note" => {
+            if let Some(content) = v["content"].as_str() {
+                let mut st = app.state.borrow_mut();
+                st.storage.quick_note.content = content.to_string();
+                st.storage.quick_note.updated_at = now_millis();
+                st.storage.save_quick_note();
+            }
+        }
+        "side_open_url" => {
+            if let Some(u) = v["url"].as_str() {
+                if v["new_tab"].as_bool().unwrap_or(false) {
+                    create_tab(app, u, "", false, true, false);
+                } else {
+                    navigate_active(app, u);
+                }
+            }
+        }
+        "copy_toast" => {
+            let msg = v["message"].as_str().unwrap_or("클립보드에 복사되었습니다");
+            app.state.borrow_mut().set_toast(msg, "success");
+            push_ui_state(app);
         }
         "check_update" => {
             app.state
@@ -4226,7 +4373,319 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 capture_tab_screenshot(app, id, true);
             }
         }
+        "import_chrome_bookmarks" => {
+            let res = app.state.borrow_mut().storage.import_chromium_bookmarks("chrome");
+            match res {
+                Ok(n) => app.state.borrow_mut().set_toast(
+                    format!("Chrome 북마크 {n}개를 가져왔습니다"),
+                    "success",
+                ),
+                Err(e) => app.state.borrow_mut().set_toast(e, "warn"),
+            }
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+        }
+        "import_edge_bookmarks" => {
+            let res = app.state.borrow_mut().storage.import_chromium_bookmarks("edge");
+            match res {
+                Ok(n) => app.state.borrow_mut().set_toast(
+                    format!("Edge 북마크 {n}개를 가져왔습니다"),
+                    "success",
+                ),
+                Err(e) => app.state.borrow_mut().set_toast(e, "warn"),
+            }
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+        }
+        "import_html_bookmarks" => {
+            if let Some(path) = crate::window::pick_open_file_dialog(
+                app.hwnd.get(),
+                "북마크 HTML 파일 가져오기",
+                &[("HTML 북마크 (*.html;*.htm)", "*.html;*.htm"), ("모든 파일 (*.*)", "*.*")],
+            ) {
+                let res = app.state.borrow_mut().storage.import_bookmarks_html(&path);
+                match res {
+                    Ok(n) => app.state.borrow_mut().set_toast(
+                        format!("HTML에서 북마크 {n}개를 가져왔습니다"),
+                        "success",
+                    ),
+                    Err(e) => app.state.borrow_mut().set_toast(format!("가져오기 실패: {e}"), "warn"),
+                }
+                push_ui_state(app);
+                broadcast_internal_pages(app);
+            }
+        }
+        "export_html_bookmarks" => {
+            let res = app.state.borrow().storage.export_bookmarks_html();
+            match res {
+                Ok(path) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("bookmarks.html")
+                        .to_string();
+                    let path_str = path.to_string_lossy().to_string();
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    {
+                        let mut st = app.state.borrow_mut();
+                        st.storage.downloads.insert(
+                            0,
+                            DownloadRecord {
+                                id: new_id(),
+                                filename: fname.clone(),
+                                url: "bookmarks://export".to_string(),
+                                save_path: path_str,
+                                total_bytes: size,
+                                received_bytes: size,
+                                state: "completed".to_string(),
+                                started_at: now_millis(),
+                            },
+                        );
+                        st.storage.save_downloads();
+                        st.set_toast(format!("북마크 백업 저장됨: {fname}"), "success");
+                    }
+                }
+                Err(e) => {
+                    app.state
+                        .borrow_mut()
+                        .set_toast(format!("북마크 백업 실패: {e}"), "warn");
+                }
+            }
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+        }
+        "code_open_local_file" => {
+            if let Some(path) = crate::window::pick_open_file_dialog(
+                app.hwnd.get(),
+                "로컬 파일 열기 - CrBrowser Code",
+                &[
+                    ("코드 · 텍스트 파일", "*.html;*.htm;*.css;*.js;*.ts;*.tsx;*.jsx;*.json;*.py;*.rs;*.md;*.txt;*.xml;*.svg;*.yaml;*.yml;*.toml"),
+                    ("모든 파일 (*.*)", "*.*"),
+                ],
+            ) {
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file.txt")
+                            .to_string();
+                        let path_str = path.to_string_lossy().to_string();
+                        let wv_opt = app
+                            .state
+                            .borrow()
+                            .tab_by_id(tab_id)
+                            .and_then(|t| t.webview.clone());
+                        if let Some(wv) = wv_opt {
+                            let msg = json!({
+                                "type": "local_file_opened",
+                                "path": path_str,
+                                "name": name,
+                                "content": content,
+                            });
+                            if let Ok(s) = serde_json::to_string(&msg) {
+                                let w = to_wide(&s);
+                                unsafe {
+                                    let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        app.state
+                            .borrow_mut()
+                            .set_toast(format!("파일 열기 실패: {e}"), "warn");
+                        push_ui_state(app);
+                    }
+                }
+            }
+        }
+        "code_save_local_file" => {
+            let content = v["content"].as_str().unwrap_or("");
+            let existing_path = v["path"].as_str().unwrap_or("").trim();
+            let default_name = v["name"].as_str().unwrap_or("untitled.txt");
+            let save_as = v["save_as"].as_bool().unwrap_or(false);
+            let target_path = if !save_as && !existing_path.is_empty() {
+                Some(std::path::PathBuf::from(existing_path))
+            } else {
+                crate::window::pick_save_file_dialog(
+                    app.hwnd.get(),
+                    "다른 이름으로 저장 - CrBrowser Code",
+                    default_name,
+                )
+            };
+            if let Some(path) = target_path {
+                match std::fs::write(&path, content) {
+                    Ok(()) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(default_name)
+                            .to_string();
+                        let path_str = path.to_string_lossy().to_string();
+                        app.state
+                            .borrow_mut()
+                            .set_toast(format!("로컬 파일 저장됨: {name}"), "success");
+                        push_ui_state(app);
+                        let wv_opt = app
+                            .state
+                            .borrow()
+                            .tab_by_id(tab_id)
+                            .and_then(|t| t.webview.clone());
+                        if let Some(wv) = wv_opt {
+                            let msg = json!({
+                                "type": "local_file_saved",
+                                "path": path_str,
+                                "name": name,
+                            });
+                            if let Ok(s) = serde_json::to_string(&msg) {
+                                let w = to_wide(&s);
+                                unsafe {
+                                    let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        app.state
+                            .borrow_mut()
+                            .set_toast(format!("파일 저장 실패: {e}"), "warn");
+                        push_ui_state(app);
+                    }
+                }
+            }
+        }
         _ => {}
+    }
+}
+
+fn toggle_reader_mode(app: &Rc<BrowserApp>, tab_id: u64) {
+    let info = {
+        let st = app.state.borrow();
+        st.tab_by_id(tab_id)
+            .map(|t| (t.webview.clone(), pages::is_internal_url(&t.url)))
+    };
+    let Some((Some(wv), is_internal)) = info else {
+        return;
+    };
+    if is_internal {
+        app.state
+            .borrow_mut()
+            .set_toast("웹페이지에서만 읽기 모드를 사용할 수 있습니다", "info");
+        push_ui_state(app);
+        return;
+    }
+    let w = to_wide(extensions::READER_MODE_JS);
+    unsafe {
+        let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
+    }
+}
+
+fn open_command_palette(app: &BrowserApp) {
+    if app.state.borrow().popup_kind == PopupKind::CommandPalette {
+        app.hide_popup();
+        return;
+    }
+    let payload = {
+        let st = app.state.borrow();
+        let snap = st.ui_snapshot();
+        let hist: Vec<_> = st.storage.history.iter().take(30).cloned().collect();
+        json!({
+            "kind": "command_palette",
+            "tabs": snap.tabs,
+            "bookmarks": st.storage.bookmarks,
+            "history": hist,
+            "split_active": snap.split_active,
+            "force_dark": st.storage.settings.force_dark_web,
+            "theme": st.storage.settings.theme,
+            "accent": st.storage.settings.accent_color,
+        })
+    };
+    let (cw, ch) = app.client_logical_size();
+    let pw = 540.min((cw - 32).max(320));
+    let ph = 430.min((ch - 120).max(260));
+    let x = ((cw - pw) / 2).max(16);
+    let y = 96;
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::CommandPalette, x, y, pw, ph, false, &s);
+    }
+}
+
+fn open_qr_popup(app: &BrowserApp, anchor: Option<(i32, i32)>) {
+    if app.state.borrow().popup_kind == PopupKind::QrCode {
+        app.hide_popup();
+        return;
+    }
+    let (url, title, theme, accent) = {
+        let st = app.state.borrow();
+        let (u, t) = st
+            .focused_tab()
+            .map(|tab| (tab.url.clone(), tab.title.clone()))
+            .unwrap_or_default();
+        (
+            u,
+            t,
+            st.storage.settings.theme.clone(),
+            st.storage.settings.accent_color.clone(),
+        )
+    };
+    if url.is_empty() || pages::is_internal_url(&url) {
+        app.state
+            .borrow_mut()
+            .set_toast("웹페이지에서만 QR 코드를 생성할 수 있습니다", "info");
+        push_ui_state(app);
+        return;
+    }
+    let (cw, _) = app.client_logical_size();
+    let pw = 290;
+    let ph = 355;
+    let (x, y) = match anchor {
+        Some((ax, ay)) => (ax - pw + 24, ay),
+        None => ((cw - pw - 18).max(16), 86),
+    };
+    let payload = json!({
+        "kind": "qr",
+        "url": url,
+        "title": title,
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::QrCode, x, y, pw, ph, false, &s);
+    }
+}
+
+fn open_side_panel(app: &BrowserApp, initial_tab: &str) {
+    if app.state.borrow().popup_kind == PopupKind::SidePanel {
+        app.hide_popup();
+        return;
+    }
+    let payload = {
+        let st = app.state.borrow();
+        let (active_url, active_title) = st
+            .focused_tab()
+            .map(|t| (t.url.clone(), t.title.clone()))
+            .unwrap_or_default();
+        let hist: Vec<_> = st.storage.history.iter().take(40).cloned().collect();
+        json!({
+            "kind": "side_panel",
+            "tab": initial_tab,
+            "note": st.storage.quick_note.content,
+            "bookmarks": st.storage.bookmarks,
+            "history": hist,
+            "active_url": active_url,
+            "active_title": active_title,
+            "theme": st.storage.settings.theme,
+            "accent": st.storage.settings.accent_color,
+        })
+    };
+    let (cw, ch) = app.client_logical_size();
+    let pw = 360.min((cw - 24).max(280));
+    let ph = (ch - 96).max(320);
+    let x = (cw - pw - 6).max(8);
+    let y = 86;
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::SidePanel, x, y, pw, ph, false, &s);
     }
 }
 

@@ -23,6 +23,9 @@ pub enum PopupKind {
     Shield,
     Downloads,
     Update,
+    CommandPalette,
+    QrCode,
+    SidePanel,
 }
 
 pub struct Tab {

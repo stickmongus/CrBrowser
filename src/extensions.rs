@@ -592,3 +592,150 @@ pub const INLINE_TRANSLATE_JS: &str = r##"
   window.addEventListener('scroll', hideBox, { passive: true });
 })();
 "##;
+
+/// Clean Reader Mode overlay script (toggles distraction-free article view with font/theme controls).
+pub const READER_MODE_JS: &str = r##"
+(function() {
+  const existing = document.getElementById('__cr_reader_root');
+  if (existing) {
+    existing.remove();
+    document.documentElement.style.overflow = '';
+    return;
+  }
+
+  function extractArticle() {
+    const selectors = [
+      'article',
+      '#dic_area',
+      '#newsct_article',
+      '.se-main-container',
+      '.article_view',
+      '[role="main"] article',
+      'main',
+      '[role="main"]',
+      '.post-content',
+      '.entry-content',
+      '#content'
+    ];
+    let best = null;
+    let bestScore = 0;
+    for (const sel of selectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        const text = (el.innerText || '').trim();
+        const score = text.length;
+        if (score > bestScore && score > 160) {
+          bestScore = score;
+          best = el;
+        }
+      }
+      if (bestScore > 500) break;
+    }
+    const source = best || document.body;
+    const blocks = [];
+    const seen = new Set();
+    const nodes = source.querySelectorAll('h1,h2,h3,p,blockquote,pre,li,img');
+    for (const n of nodes) {
+      if (n.closest('nav,header,footer,aside,.ad,.ads,[class*="banner"],[class*="comment"]')) continue;
+      if (n.tagName === 'IMG') {
+        const src = n.currentSrc || n.src;
+        if (src && (n.naturalWidth || n.width || 0) >= 180 && !seen.has(src)) {
+          seen.add(src);
+          blocks.push({ tag: 'img', src, alt: n.alt || '' });
+        }
+        continue;
+      }
+      const txt = (n.innerText || '').trim();
+      if (!txt || txt.length < (n.tagName === 'P' ? 24 : 4)) continue;
+      if (seen.has(txt)) continue;
+      seen.add(txt);
+      blocks.push({ tag: n.tagName.toLowerCase(), text: txt });
+    }
+    if (blocks.length === 0) {
+      const raw = (source.innerText || '').split(/\n+/).map(s => s.trim()).filter(s => s.length > 20);
+      for (const line of raw.slice(0, 120)) blocks.push({ tag: 'p', text: line });
+    }
+    return { title: document.title || location.hostname, host: location.hostname, blocks };
+  }
+
+  const art = extractArticle();
+  let fontSize = 17;
+  let theme = 'dark';
+  const themes = {
+    dark: { bg: '#14161c', card: '#1b1e26', text: '#e8ecf4', muted: '#9aa4b6', border: 'rgba(255,255,255,0.1)' },
+    sepia: { bg: '#f4ecd8', card: '#fbf6e9', text: '#3b2f21', muted: '#7a6852', border: 'rgba(59,47,33,0.14)' },
+    light: { bg: '#f6f7f9', card: '#ffffff', text: '#181c24', muted: '#5c6678', border: 'rgba(15,23,42,0.1)' }
+  };
+
+  const root = document.createElement('div');
+  root.id = '__cr_reader_root';
+  root.style.cssText = 'position:fixed;inset:0;z-index:2147483646;overflow-y:auto;font-family:"Segoe UI Variable","Segoe UI","Malgun Gothic",serif;transition:background .18s,color .18s;';
+
+  const bar = document.createElement('div');
+  bar.style.cssText = 'position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;padding:10px 20px;backdrop-filter:blur(12px);border-bottom:1px solid transparent;';
+  bar.innerHTML = `
+    <div style="font-size:13px;font-weight:600;opacity:.85;">CrBrowser 읽기 모드 · ${art.host.replace(/</g,'&lt;')}</div>
+    <div style="display:flex;align-items:center;gap:6px;">
+      <button id="__cr_rd_sm" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">A-</button>
+      <button id="__cr_rd_lg" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">A+</button>
+      <button data-th="dark" class="__cr_rd_th" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">다크</button>
+      <button data-th="sepia" class="__cr_rd_th" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">세피아</button>
+      <button data-th="light" class="__cr_rd_th" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">라이트</button>
+      <button id="__cr_rd_close" style="border:0;background:#4f8cff;color:#fff;border-radius:7px;padding:5px 12px;cursor:pointer;font-size:12px;font-weight:600;">원본 보기 (Esc)</button>
+    </div>
+  `;
+
+  const body = document.createElement('article');
+  body.style.cssText = 'max-width:740px;margin:32px auto 80px;padding:36px 40px;border-radius:18px;border:1px solid transparent;line-height:1.85;word-break:keep-all;';
+  const h1 = document.createElement('h1');
+  h1.textContent = art.title;
+  h1.style.cssText = 'margin:0 0 22px;font-size:1.7em;line-height:1.35;font-weight:700;';
+  body.appendChild(h1);
+
+  for (const b of art.blocks) {
+    if (b.tag === 'img') {
+      const im = document.createElement('img');
+      im.src = b.src;
+      im.alt = b.alt;
+      im.style.cssText = 'max-width:100%;height:auto;border-radius:10px;margin:16px 0;display:block;';
+      body.appendChild(im);
+    } else {
+      const el = document.createElement(b.tag === 'li' ? 'p' : b.tag);
+      el.textContent = b.tag === 'li' ? '• ' + b.text : b.text;
+      if (b.tag === 'blockquote') el.style.cssText = 'margin:16px 0;padding:8px 16px;border-left:3px solid #4f8cff;opacity:.88;';
+      else if (b.tag === 'pre') el.style.cssText = 'overflow-x:auto;padding:12px;border-radius:8px;background:rgba(128,128,128,0.12);font-family:Consolas,monospace;font-size:0.88em;';
+      else el.style.margin = '0 0 14px';
+      body.appendChild(el);
+    }
+  }
+
+  root.append(bar, body);
+  document.documentElement.appendChild(root);
+  document.documentElement.style.overflow = 'hidden';
+
+  const applyTheme = () => {
+    const t = themes[theme];
+    root.style.background = t.bg;
+    root.style.color = t.text;
+    bar.style.background = t.bg + 'e6';
+    bar.style.borderBottomColor = t.border;
+    body.style.background = t.card;
+    body.style.borderColor = t.border;
+    body.style.fontSize = fontSize + 'px';
+  };
+  applyTheme();
+
+  const close = () => {
+    root.remove();
+    document.documentElement.style.overflow = '';
+    window.removeEventListener('keydown', onKey, true);
+  };
+  const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
+  window.addEventListener('keydown', onKey, true);
+  bar.querySelector('#__cr_rd_close').onclick = close;
+  bar.querySelector('#__cr_rd_sm').onclick = () => { fontSize = Math.max(13, fontSize - 2); applyTheme(); };
+  bar.querySelector('#__cr_rd_lg').onclick = () => { fontSize = Math.min(28, fontSize + 2); applyTheme(); };
+  bar.querySelectorAll('.__cr_rd_th').forEach(b => {
+    b.onclick = () => { theme = b.dataset.th; applyTheme(); };
+  });
+})();
+"##;

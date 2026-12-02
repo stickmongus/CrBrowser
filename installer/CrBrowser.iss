@@ -1,7 +1,7 @@
 ; CrBrowser 2.0 Installer Script (Inno Setup 6)
 
 #define MyAppName "CrBrowser"
-#define MyAppVersion "2.0.6"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "CrBrowser"
 #define MyAppExeName "CrBrowser.exe"
 
@@ -47,6 +47,21 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 [Registry]
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName}"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+
+; Windows Default Web Browser Registration (works for both per-user non-admin and all-users installs!)
+Root: HKA; Subkey: "Software\Classes\CrBrowserHTML"; ValueType: string; ValueName: ""; ValueData: "CrBrowser HTML Document"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\CrBrowserHTML\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKA; Subkey: "Software\Classes\CrBrowserHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser"; ValueType: string; ValueName: ""; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "CrBrowser - 빠르고 가벼운 네이티브 Windows 웹 브라우저"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser\Capabilities\URLAssociations"; ValueType: string; ValueName: "http"; ValueData: "CrBrowserHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser\Capabilities\URLAssociations"; ValueType: string; ValueName: "https"; ValueData: "CrBrowserHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".htm"; ValueData: "CrBrowserHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser\Capabilities\FileAssociations"; ValueType: string; ValueName: ".html"; ValueData: "CrBrowserHTML"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"""
+Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "CrBrowser"; ValueData: "Software\Clients\StartMenuInternet\CrBrowser\Capabilities"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

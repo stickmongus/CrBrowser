@@ -307,6 +307,24 @@
     font-size: 13px; display: flex; align-items: center; justify-content: space-between; text-align: left;
   }
   .cmd-item:hover { background: rgba(79,140,255,0.18); }
+  .ide-find-bar {
+    display: none; align-items: center; gap: 6px; padding: 6px 10px;
+    background: #252526; border-bottom: 1px solid rgba(255,255,255,0.08); flex-wrap: wrap;
+  }
+  .ide-find-bar.show { display: flex; }
+  [data-theme="light"] .ide-find-bar { background: #f1f5f9; border-bottom-color: rgba(15,23,42,0.1); }
+  .ide-find-bar input {
+    height: 26px; width: 170px; padding: 0 8px; border-radius: 5px;
+    border: 1px solid rgba(255,255,255,0.14); background: rgba(0,0,0,0.28);
+    color: inherit; font-size: 12px; font-family: Consolas, monospace; outline: none;
+  }
+  [data-theme="light"] .ide-find-bar input { background: #fff; border-color: rgba(15,23,42,0.18); }
+  .ide-find-bar input:focus { border-color: var(--accent); }
+  .ide-st-btn {
+    border: 0; background: rgba(255,255,255,0.16); color: #fff; border-radius: 4px;
+    padding: 1px 6px; font-size: 11px; cursor: pointer; font-family: inherit;
+  }
+  .ide-st-btn:hover { background: rgba(255,255,255,0.28); }
 
   .ide-editor-wrap {
     flex: 1; position: relative; display: flex; min-height: 0; overflow: hidden;
@@ -578,8 +596,12 @@ function renderBookmarks() {
       ${navBar('bookmarks')}
       <div class="page-header">
         <h1 class="page-title">${ic('star', 'ic-lg')}<span>북마크 (${data.bookmarks.length})</span></h1>
-        <div style="display:flex;gap:8px;">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
           <input class="input" id="bm-search" placeholder="북마크 검색..." value="${esc(searchFilter)}">
+          <button class="btn btn-ghost" onclick="post('import_chrome_bookmarks')">Chrome 가져오기</button>
+          <button class="btn btn-ghost" onclick="post('import_edge_bookmarks')">Edge 가져오기</button>
+          <button class="btn btn-ghost" onclick="post('import_html_bookmarks')">HTML 가져오기</button>
+          <button class="btn btn-ghost" onclick="post('export_html_bookmarks')">HTML 백업</button>
           <button class="btn btn-primary" id="bm-add">${ic('plus', 'ic-sm')}<span>북마크 추가</span></button>
         </div>
       </div>
@@ -856,6 +878,8 @@ function renderSettings() {
           <div><span class="kbd">Ctrl+Shift+N</span> 새 시크릿 창</div>
           <div><span class="kbd">Ctrl+M</span> 수동 메모리 최적화</div>
           <div><span class="kbd">Ctrl+Shift+M</span> 모든 탭 음소거</div>
+          <div><span class="kbd">Ctrl+K</span> 통합 탭·명령 팔레트</div>
+          <div><span class="kbd">Alt+N</span> 사이드 패널 (메모장·북마크)</div>
           <div><span class="kbd">Alt+S</span> Google ↔ Naver 전환</div>
           <div><span class="kbd">Alt+T</span> 창 항상 위 토글</div>
           <div><span class="kbd">Ctrl+Shift+F</span> 선택 텍스트 검색</div>
@@ -1051,10 +1075,13 @@ function renderExtensions() {
 /* VS Code-style Built-in Code Workspace (crbrowser://code) */
 let ideState = {
   files: new Map(),
+  localPaths: new Map(),
   dirty: new Set(),
   openTabs: [],
   activeFile: null,
   showPreview: true,
+  findOpen: false,
+  fontSize: 13.5,
   logs: [],
   mounted: false
 };
@@ -1182,12 +1209,14 @@ function renderCodeEditor(forceRebuild = false) {
           <button class="ide-btn" onclick="post('navigate',{input:'crbrowser://extensions'})">${ic('puzzle', 'ic-sm')}<span>확장 기능</span></button>
         </div>
         <div class="ide-top-actions">
-          <button class="ide-btn" id="ide-cmd" title="명령 팔레트 (Ctrl+Shift+P)">${ic('search', 'ic-sm')}<span>명령 팔레트</span></button>
+          <button class="ide-btn" id="ide-open-pc" title="PC에서 로컬 파일 열기">${ic('folder', 'ic-sm')}<span>PC 파일 열기</span></button>
           <button class="ide-btn" id="ide-save">${ic('save', 'ic-sm')}<span>저장 (Ctrl+S)</span></button>
-          <button class="ide-btn" id="ide-to-us">${ic('puzzle', 'ic-sm')}<span>사용자 스크립트로 등록</span></button>
-          <button class="ide-btn" id="ide-folder">${ic('folder', 'ic-sm')}<span>폴더 열기</span></button>
-          <button class="ide-btn ide-btn-primary" id="ide-run">${ic('play', 'ic-sm')}<span>미리보기 실행</span></button>
-          <button class="ide-btn" id="ide-toggle-pv">${ideState.showPreview ? '미리보기 숨김' : '미리보기 표시'}</button>
+          <button class="ide-btn" id="ide-save-as" title="PC에 다른 이름으로 저장">다른 이름으로 저장</button>
+          <button class="ide-btn" id="ide-find-btn" title="찾기 및 바꾸기 (Ctrl+H)">${ic('search', 'ic-sm')}<span>찾기/바꾸기</span></button>
+          <button class="ide-btn" id="ide-cmd" title="명령 팔레트 (Ctrl+Shift+P)"><span>명령</span></button>
+          <button class="ide-btn" id="ide-to-us">${ic('puzzle', 'ic-sm')}<span>스크립트 등록</span></button>
+          <button class="ide-btn ide-btn-primary" id="ide-run">${ic('play', 'ic-sm')}<span>미리보기</span></button>
+          <button class="ide-btn" id="ide-toggle-pv">${ideState.showPreview ? '숨김' : '표시'}</button>
         </div>
       </div>
 
@@ -1220,7 +1249,16 @@ function renderCodeEditor(forceRebuild = false) {
               </div>
             `).join('')}
           </div>
-          <div class="ide-editor-wrap">
+          <div class="ide-find-bar ${ideState.findOpen?'show':''}" id="ide-find-bar">
+            <input id="ide-f-q" placeholder="찾기...">
+            <input id="ide-f-r" placeholder="바꾸기...">
+            <span id="ide-f-cnt" style="font-size:11px;color:var(--muted);min-width:44px;"></span>
+            <button class="ide-btn" id="ide-f-next">다음</button>
+            <button class="ide-btn" id="ide-f-rep">바꾸기</button>
+            <button class="ide-btn" id="ide-f-all">모두 바꾸기</button>
+            <button class="ide-btn" id="ide-f-close">${ic('x', 'ic-sm')}</button>
+          </div>
+          <div class="ide-editor-wrap" id="ide-ed-wrap" style="font-size:${ideState.fontSize}px">
             <div class="ide-gutter" id="ide-gutter"></div>
             <div class="ide-code-host">
               <pre class="ide-hl" id="ide-hl"></pre>
@@ -1246,8 +1284,13 @@ function renderCodeEditor(forceRebuild = false) {
       </div>
 
       <div class="ide-status">
-        <span id="ide-st-left">${esc(activeName || '파일 없음')} ${ideState.dirty.has(activeName) ? '● 수정됨' : '· 저장됨'}</span>
-        <span id="ide-st-right">Ln 1, Col 1 · UTF-8 · Spaces: 2 · ${esc(extTag(activeName || 'TXT'))}</span>
+        <span id="ide-st-left">${esc(ideState.localPaths.get(activeName) || activeName || '파일 없음')} ${ideState.dirty.has(activeName) ? '● 수정됨' : '· 저장됨'}</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="ide-st-btn" id="ide-font-dec" title="글꼴 작게">A-</button>
+          <span id="ide-font-lbl">${Math.round(ideState.fontSize)}px</span>
+          <button class="ide-st-btn" id="ide-font-inc" title="글꼴 크게">A+</button>
+          <span id="ide-st-right">Ln 1, Col 1 · UTF-8 · Spaces: 2 · ${esc(extTag(activeName || 'TXT'))}</span>
+        </div>
       </div>
     </div>
   `;
@@ -1314,9 +1357,23 @@ function renderCodeEditor(forceRebuild = false) {
     if (!activeName) return;
     ideState.files.set(activeName, ta.value);
     ideState.dirty.delete(activeName);
-    post('workspace_save', { name: activeName, content: ta.value, silent });
-    stLeft.textContent = `${activeName} · 저장됨`;
+    const localPath = ideState.localPaths.get(activeName);
+    if (localPath) {
+      post('code_save_local_file', { path: localPath, name: activeName, content: ta.value, save_as: false });
+    } else {
+      post('workspace_save', { name: activeName, content: ta.value, silent });
+    }
+    stLeft.textContent = `${localPath || activeName} · 저장됨`;
     refreshPreview();
+  };
+
+  const toggleIdeFind = (open) => {
+    ideState.findOpen = open;
+    const bar = document.getElementById('ide-find-bar');
+    if (bar) {
+      bar.classList.toggle('show', open);
+      if (open) setTimeout(() => document.getElementById('ide-f-q')?.focus(), 10);
+    }
   };
 
   ta.addEventListener('keydown', (e) => {
@@ -1329,6 +1386,9 @@ function renderCodeEditor(forceRebuild = false) {
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       saveActive(false);
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'h') {
+      e.preventDefault();
+      toggleIdeFind(true);
     } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
       e.preventDefault();
       openCommandPalette();
@@ -1350,8 +1410,11 @@ function renderCodeEditor(forceRebuild = false) {
 
   const openCommandPalette = () => {
     const cmds = [
+      { label: 'PC에서 로컬 파일 열기', key: '', run: () => post('code_open_local_file') },
       { label: '파일 저장', key: 'Ctrl+S', run: () => saveActive(false) },
-      { label: '새 파일 만들기', key: '', run: () => document.getElementById('ide-new-file')?.click() },
+      { label: '다른 이름으로 저장 (PC)', key: '', run: () => post('code_save_local_file', { path: '', name: activeName || 'code.txt', content: ta.value, save_as: true }) },
+      { label: '찾기 및 바꾸기', key: 'Ctrl+H', run: () => toggleIdeFind(true) },
+      { label: '새 워크스페이스 파일 만들기', key: '', run: () => document.getElementById('ide-new-file')?.click() },
       { label: '미리보기 실행 / 새로고침', key: '', run: () => { saveActive(true); refreshPreview(); } },
       { label: '미리보기 패널 표시/숨김', key: '', run: () => { ideState.showPreview = !ideState.showPreview; renderCodeEditor(true); } },
       { label: '콘솔 출력 지우기', key: '', run: () => document.getElementById('ide-clear-log')?.click() },
@@ -1381,10 +1444,14 @@ function renderCodeEditor(forceRebuild = false) {
     setTimeout(() => cq.focus(), 10);
   };
 
-  document.getElementById('ide-cmd').onclick = openCommandPalette;
+  document.getElementById('ide-open-pc').onclick = () => post('code_open_local_file');
   document.getElementById('ide-save').onclick = () => saveActive(false);
+  document.getElementById('ide-save-as').onclick = () => {
+    post('code_save_local_file', { path: '', name: activeName || 'code.txt', content: ta.value, save_as: true });
+  };
+  document.getElementById('ide-find-btn').onclick = () => toggleIdeFind(!ideState.findOpen);
+  document.getElementById('ide-cmd').onclick = openCommandPalette;
   document.getElementById('ide-run').onclick = () => { saveActive(true); refreshPreview(); };
-  document.getElementById('ide-folder').onclick = () => post('workspace_open_folder');
   document.getElementById('ide-clear-log').onclick = () => {
     ideState.logs = [];
     document.getElementById('ide-console-body').innerHTML = '';
@@ -1393,6 +1460,64 @@ function renderCodeEditor(forceRebuild = false) {
     ideState.showPreview = !ideState.showPreview;
     renderCodeEditor(true);
   };
+
+  // Font size controls
+  const setFont = (sz) => {
+    ideState.fontSize = Math.max(10, Math.min(24, sz));
+    document.getElementById('ide-ed-wrap').style.fontSize = ideState.fontSize + 'px';
+    document.getElementById('ide-font-lbl').textContent = Math.round(ideState.fontSize) + 'px';
+  };
+  document.getElementById('ide-font-dec').onclick = () => setFont(ideState.fontSize - 1);
+  document.getElementById('ide-font-inc').onclick = () => setFont(ideState.fontSize + 1);
+
+  // Find & Replace wiring
+  const fq = document.getElementById('ide-f-q');
+  const fr = document.getElementById('ide-f-r');
+  const fcnt = document.getElementById('ide-f-cnt');
+  const updateMatchCount = () => {
+    const needle = fq.value;
+    if (!needle) { fcnt.textContent = ''; return; }
+    let c = 0, pos = 0;
+    while ((pos = ta.value.indexOf(needle, pos)) !== -1) { c++; pos += needle.length; }
+    fcnt.textContent = `${c}개`;
+  };
+  const findNext = () => {
+    const needle = fq.value;
+    if (!needle) return;
+    let idx = ta.value.indexOf(needle, ta.selectionEnd);
+    if (idx === -1) idx = ta.value.indexOf(needle, 0);
+    if (idx !== -1) {
+      ta.focus();
+      ta.setSelectionRange(idx, idx + needle.length);
+      updateCursorStatus();
+    }
+    updateMatchCount();
+  };
+  fq.oninput = updateMatchCount;
+  fq.onkeydown = (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); findNext(); }
+    else if (e.key === 'Escape') toggleIdeFind(false);
+  };
+  document.getElementById('ide-f-next').onclick = findNext;
+  document.getElementById('ide-f-rep').onclick = () => {
+    const needle = fq.value;
+    if (!needle) return;
+    if (ta.value.slice(ta.selectionStart, ta.selectionEnd) === needle) {
+      const s = ta.selectionStart;
+      ta.value = ta.value.slice(0, s) + fr.value + ta.value.slice(ta.selectionEnd);
+      ta.setSelectionRange(s, s + fr.value.length);
+      ta.dispatchEvent(new Event('input'));
+    }
+    findNext();
+  };
+  document.getElementById('ide-f-all').onclick = () => {
+    const needle = fq.value;
+    if (!needle) return;
+    ta.value = ta.value.split(needle).join(fr.value);
+    ta.dispatchEvent(new Event('input'));
+    updateMatchCount();
+  };
+  document.getElementById('ide-f-close').onclick = () => toggleIdeFind(false);
   document.getElementById('ide-to-us').onclick = () => {
     if (!activeName) return;
     const isCss = activeName.toLowerCase().endsWith('.css');
@@ -1485,7 +1610,19 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.0.6 (최신)</h2>
+        <h2>v2.1.0 (최신 · 메이저 업그레이드)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>Windows 기본 브라우저 등록 & 단일 인스턴스(Single Instance)</b>: Windows 기본 앱에서 CrBrowser 선택 가능 + 외부 앱(카톡·디스코드 등) 링크 클릭 시 기존 창의 새 탭으로 즉시 열림<br>
+          • <b>사이트별 확대/축소(Zoom) 자동 기억 + 주소창 배율 배지</b>: 도메인별 줌 배율 자동 복원 및 클릭 원복 배지<br>
+          • <b>Chrome · Edge 북마크 원클릭 가져오기 & HTML 백업/복원</b>: 북마크 관리자에서 기존 브라우저 북마크 즉시 이전<br>
+          • <b>통합 탭 · 북마크 · 명령 빠른 검색 팔레트 (<code>Ctrl+K</code>)</b>: 열린 탭·북마크·방문 기록·브라우저 명령을 키보드 한 번으로 즉시 실행<br>
+          • <b>읽기 모드 (Reader Mode) + 오프라인 QR 코드 공유</b>: 본문 집중 읽기 모드(다크/세피아/라이트·글꼴 조절) 및 주소창 QR 코드 공유 팝업<br>
+          • <b>사이드바 빠른 메모장 · 북마크 · 기록 패널 (<code>Alt+N</code>)</b>: 자동 저장 메모장 + 현재 페이지 링크 원클릭 삽입<br>
+          • <b>코드 에디터(<code>crbrowser://code</code>) 실전 강화</b>: PC 로컬 파일 열기 / 다른 이름으로 저장, 에디터 내 찾기·바꾸기(<code>Ctrl+H</code>), 글꼴 크기 조절
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.0.6</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>크래시 및 안정성 전면 수정</b>: 내부 페이지 스크린샷 호출 시 <code>RefCell</code> 크래시 수정, ClearURLs 리다이렉트 루프 방지 가드 추가, 전체화면 종료 시 누적 광고 차단 통계 보존 및 <code>TIMER_UI_PUSH</code> 정리<br>
           • <b>네트워크 · 메모리 안전성 강화</b>: 업데이터/번역 WinHTTP 타임아웃 설정, GitHub 리다이렉트 시 <code>Content-Length</code> 문자열 파싱으로 다운로드 진행률 정확도 개선, 창 종료 시 백그라운드 메시지 포인터 안전 회수<br>
@@ -1564,9 +1701,26 @@ function render() {
 }
 
 window.chrome?.webview?.addEventListener('message', (ev) => {
-  if (ev.data && ev.data.type === 'page_data') {
-    data = ev.data;
+  const msg = ev.data;
+  if (!msg) return;
+  if (msg.type === 'page_data') {
+    data = msg;
     render();
+  } else if (msg.type === 'local_file_opened') {
+    const key = msg.name;
+    ideState.files.set(key, msg.content || '');
+    ideState.localPaths.set(key, msg.path || '');
+    ideState.dirty.delete(key);
+    if (!ideState.openTabs.includes(key)) ideState.openTabs.push(key);
+    ideState.activeFile = key;
+    if (route === 'code') renderCodeEditor(true);
+  } else if (msg.type === 'local_file_saved') {
+    if (ideState.activeFile && msg.path) {
+      ideState.localPaths.set(ideState.activeFile, msg.path);
+      ideState.dirty.delete(ideState.activeFile);
+      const stLeft = document.getElementById('ide-st-left');
+      if (stLeft) stLeft.textContent = `${msg.path} · 저장됨`;
+    }
   }
 });
 post('request_data');
