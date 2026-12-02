@@ -4382,9 +4382,10 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             let x = v["x"].as_i64().unwrap_or(900) as i32;
             let y = v["y"].as_i64().unwrap_or(82) as i32;
             let snap = app.state.borrow().ui_snapshot();
-            let payload = json!({ "kind": "main_menu", "state": snap });
+            let h = if snap.can_reopen_closed { 548 } else { 516 };
+            let payload = json!({ "kind": "main_menu", "state": snap, "reset": true });
             if let Ok(s) = serde_json::to_string(&payload) {
-                app.show_popup(PopupKind::MainMenu, x - 290, y, 300, 560, false, &s);
+                app.show_popup(PopupKind::MainMenu, x - 284, y, 294, h, false, &s);
             }
         }
         "open_tab_menu" => {

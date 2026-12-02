@@ -66,6 +66,54 @@
     color: var(--muted); letter-spacing: .2px;
   }
 
+  /* Clean 3-dot Menu Quick Tiles & Submenu Navigation */
+  .mm-tiles {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+    padding: 2px 2px 4px;
+  }
+  .mm-tile {
+    border: 1px solid var(--border); background: rgba(255,255,255,0.035);
+    color: var(--text); border-radius: 9px; padding: 8px 4px 7px;
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+    cursor: pointer; font-family: inherit; font-size: 11.5px; font-weight: 500;
+    transition: background .12s, border-color .12s;
+  }
+  [data-theme="light"] .mm-tile { background: rgba(15,23,42,0.03); }
+  .mm-tile:hover { background: var(--bg-hover); border-color: rgba(79,140,255,0.45); }
+  .mm-tile svg {
+    width: 16px; height: 16px; stroke: currentColor; fill: none;
+    stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round;
+  }
+  .mm-sub-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 4px 4px 8px; margin-bottom: 4px;
+    border-bottom: 1px solid var(--border);
+  }
+  .mm-back {
+    border: 0; background: transparent; color: var(--muted);
+    width: 26px; height: 26px; border-radius: 7px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .mm-back:hover { background: var(--bg-hover); color: var(--text); }
+  .mm-back svg, .mm-chev svg {
+    width: 14px; height: 14px; stroke: currentColor; fill: none;
+    stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; display: block;
+  }
+  .mm-sub-title { font-size: 13px; font-weight: 600; color: var(--text); }
+  .mm-right { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .mm-chev { color: var(--muted); display: inline-flex; align-items: center; }
+  .mm-badge {
+    font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 99px;
+    background: rgba(79,140,255,0.18); color: var(--accent); letter-spacing: .2px;
+  }
+  .mm-badge.on { background: rgba(56,193,114,0.2); color: #4ade80; }
+  [data-theme="light"] .mm-badge.on { color: #15803d; }
+  .mm-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+    display: inline-block;
+  }
+  .zoom-sep { width: 1px; height: 16px; background: var(--border); margin: 0 2px; }
+
   .zoom-row {
     display: flex; align-items: center; justify-content: space-between;
     padding: 4px 10px; gap: 6px;
@@ -388,6 +436,8 @@ const ICONS = {
   user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
   folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
   layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+  chevRight: '<polyline points="9 18 15 12 9 6"/>',
+  chevLeft: '<polyline points="15 18 9 12 15 6"/>',
   calc: '<rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="11" x2="10" y2="11"/><line x1="14" y1="11" x2="16" y2="11"/><line x1="8" y1="15" x2="10" y2="15"/><line x1="14" y1="15" x2="16" y2="15"/>'
 };
 
@@ -437,82 +487,154 @@ function renderOmnibox(data) {
   });
 }
 
-function renderMainMenu(s) {
+let mainMenuPage = 'root';
+let lastMainMenuState = null;
+
+function submenuRow(iconName, label, hasActiveDot, onOpen) {
+  const b = document.createElement('button');
+  b.className = 'item';
+  b.innerHTML = `<span class="item-left"><span class="item-icon">${svg(iconName)}</span><span class="item-label">${esc(label)}</span></span>
+    <span class="mm-right">${hasActiveDot ? '<span class="mm-dot"></span>' : ''}<span class="mm-chev">${svg('chevRight')}</span></span>`;
+  b.onclick = onOpen;
+  return b;
+}
+
+function toggleMenuItem(iconName, label, shortcut, action, isOn, pillText = '') {
+  const b = document.createElement('button');
+  b.className = 'item';
+  const badge = pillText
+    ? `<span class="mm-badge">${esc(pillText)}</span>`
+    : (isOn ? '<span class="mm-badge on">ON</span>' : '');
+  const sc = shortcut ? `<span class="shortcut">${esc(shortcut)}</span>` : '';
+  b.innerHTML = `<span class="item-left"><span class="item-icon">${svg(iconName)}</span><span class="item-label">${esc(label)}</span></span>
+    <span class="mm-right">${badge}${sc}</span>`;
+  b.onclick = () => send(action);
+  return b;
+}
+
+function renderSubHeader(title) {
+  const h = document.createElement('div');
+  h.className = 'mm-sub-head';
+  h.innerHTML = `<button class="mm-back" title="뒤로 (Esc)">${svg('chevLeft')}</button><span class="mm-sub-title">${esc(title)}</span>`;
+  h.querySelector('.mm-back').onclick = () => {
+    mainMenuPage = 'root';
+    if (lastMainMenuState) renderMainMenu(lastMainMenuState, false);
+  };
+  return h;
+}
+
+function renderMainMenu(s, resetPage = false) {
+  lastMainMenuState = s;
+  if (resetPage) mainMenuPage = 'root';
   root.innerHTML = '';
   const act = s.active;
-  root.appendChild(menuItem('plus', '새 탭', 'Ctrl+T', 'new_tab'));
-  root.appendChild(menuItem('window', '새 창', 'Ctrl+N', 'new_window'));
-  root.appendChild(menuItem('incognito', '새 시크릿 창', 'Ctrl+Shift+N', 'new_incognito'));
+
+  if (mainMenuPage === 'layout') {
+    root.appendChild(renderSubHeader('탭 · 화면 구성'));
+    root.appendChild(toggleMenuItem('split', '화면 분할 (Split View)', 'Ctrl+Shift+S', 'toggle_split', !!s.split_active));
+    if (s.split_active) {
+      root.appendChild(menuItem('swap', '분할 화면 좌우 바꾸기', '', 'swap_split'));
+    }
+    root.appendChild(toggleMenuItem('sidebar', '세로 탭 모드', '', 'toggle_vertical_tabs', !!s.settings.vertical_tabs));
+    root.appendChild(menuItem('layers', '워크스페이스 · 탭 세트', s.workspace_count ? `${s.workspace_count}개` : '', 'open_workspaces_popup'));
+    root.appendChild(menuItem('sidebar', '사이드 패널 (메모 · 스크랩북)', 'Alt+N', 'open_side_panel'));
+    root.appendChild(sep());
+    root.appendChild(toggleMenuItem('bmbar', '북마크바 표시', 'Ctrl+Shift+B', 'toggle_bookmark_bar', !!s.settings.show_bookmark_bar));
+    root.appendChild(toggleMenuItem('pin', '창 항상 위', 'Alt+T', 'always_on_top', !!s.always_on_top));
+    root.appendChild(menuItem('trash', '중복 탭 한 번에 정리', '', 'dedupe_tabs'));
+    return;
+  }
+
+  if (mainMenuPage === 'page') {
+    root.appendChild(renderSubHeader('페이지 도구'));
+    root.appendChild(menuItem('globe', '현재 페이지 전체 번역 (토글)', '', 'page_translate'));
+    root.appendChild(menuItem('volOn', '페이지 음성으로 듣기 (TTS)', '', 'tts_reader'));
+    root.appendChild(menuItem('book', '읽기 모드 (Reader Mode)', '', 'reader_mode'));
+    root.appendChild(menuItem('filePdf', '현재 페이지 PDF로 저장', '', 'save_page_pdf'));
+    root.appendChild(menuItem('clip', '스크랩북에 저장', '', 'clip_current_page'));
+    root.appendChild(menuItem('qr', 'QR 코드 공유', '', 'open_qr_popup'));
+    root.appendChild(menuItem('camera', '현재 화면 스크린샷', '', 'screenshot_visible'));
+    root.appendChild(menuItem('camera', '전체 페이지 스크린샷', '', 'screenshot_full'));
+    root.appendChild(sep());
+    root.appendChild(menuItem('unlock', '우클릭 · 드래그 방지 해제', '', 'unlock_right_click'));
+    root.appendChild(menuItem('pip', '영상 PiP 모드', '', 'pip'));
+    root.appendChild(toggleMenuItem('mobile', '모바일 뷰', '', 'mobile_view', !!act?.mobile_view));
+    root.appendChild(toggleMenuItem('moon', '웹 강제 다크모드', '', 'toggle_force_dark', !!s.settings.force_dark_web));
+    root.appendChild(toggleMenuItem(s.all_muted ? 'volOn' : 'volOff', '모든 탭 음소거', 'Ctrl+Shift+M', 'mute_all', !!s.all_muted));
+    root.appendChild(menuItem('search', '선택 텍스트 검색', 'Ctrl+Shift+F', 'search_selection'));
+    root.appendChild(toggleMenuItem('swap', '검색 엔진 전환', 'Alt+S', 'cycle_search_engine', false, (s.settings.search_engine || 'google').toUpperCase()));
+    return;
+  }
+
+  if (mainMenuPage === 'more') {
+    root.appendChild(renderSubHeader('도구 더보기'));
+    root.appendChild(menuItem('command', '빠른 검색 · 명령 팔레트', 'Ctrl+K', 'open_command_palette'));
+    root.appendChild(menuItem('terminal', '코드 에디터 (IDE)', '', 'open_code'));
+    root.appendChild(menuItem('zap', '작업 관리자 · 메모리', 'Shift+Esc', 'open_tasks'));
+    root.appendChild(menuItem('zap', '수동 메모리 최적화', 'Ctrl+M', 'optimize_memory'));
+    root.appendChild(sep());
+    root.appendChild(menuItem('code', '개발자 도구', 'F12', 'devtools'));
+    root.appendChild(menuItem('command', '키보드 단축키 안내', 'Ctrl+/', 'open_shortcuts'));
+    root.appendChild(menuItem('list', '업데이트 로그', '', 'open_changelog'));
+    root.appendChild(menuItem('update', '업데이트 확인 (GitHub)', '', 'check_update'));
+    return;
+  }
+
+  // Root View — Clean, scannable, zero-scroll Chrome-grade menu
+  const tiles = document.createElement('div');
+  tiles.className = 'mm-tiles';
+  tiles.innerHTML = `
+    <button class="mm-tile" id="mm-newtab" title="새 탭 (Ctrl+T)">${svg('plus')}<span>새 탭</span></button>
+    <button class="mm-tile" id="mm-newwin" title="새 창 (Ctrl+N)">${svg('window')}<span>새 창</span></button>
+    <button class="mm-tile" id="mm-incog" title="새 시크릿 창 (Ctrl+Shift+N)">${svg('incognito')}<span>시크릿</span></button>
+  `;
+  root.appendChild(tiles);
+  tiles.querySelector('#mm-newtab').onclick = () => send('new_tab');
+  tiles.querySelector('#mm-newwin').onclick = () => send('new_window');
+  tiles.querySelector('#mm-incog').onclick = () => send('new_incognito');
+
   if (s.can_reopen_closed) {
     root.appendChild(menuItem('undo', '닫은 탭 다시 열기', 'Ctrl+Shift+T', 'reopen_closed'));
   }
+
   root.appendChild(sep());
 
-  root.appendChild(menuItem('split', s.split_active ? '화면 분할 해제' : '화면 분할 (Split View)', 'Ctrl+Shift+S', 'toggle_split'));
-  if (s.split_active) {
-    root.appendChild(menuItem('swap', '분할 화면 좌우 바꾸기', '', 'swap_split'));
-  }
-  root.appendChild(menuItem('sidebar', s.settings.vertical_tabs ? '상단 가로 탭으로 전환' : '세로 탭 모드 (Vertical Tabs)', '', 'toggle_vertical_tabs'));
-  root.appendChild(menuItem('layers', '워크스페이스 · 탭 세트', '', 'open_workspaces_popup'));
-  root.appendChild(menuItem('trash', '중복 탭 한 번에 정리', '', 'dedupe_tabs'));
-
-  // Inline Zoom bar
+  // Inline Zoom + Fullscreen row
   const zr = document.createElement('div');
   zr.className = 'zoom-row';
-  zr.innerHTML = `<span style="font-size:12.5px">확대 / 축소</span>
+  zr.innerHTML = `<span style="font-size:12.5px;color:var(--text);">확대 / 축소</span>
     <div class="zoom-controls">
       <button class="mini-btn" id="z-out" title="축소">${svg('minus')}</button>
-      <button class="mini-btn" id="z-rst" title="기본 크기">${act ? act.zoom_percent : 100}%</button>
+      <button class="mini-btn" id="z-rst" title="기본 크기 (100%)" style="min-width:44px;">${act ? act.zoom_percent : 100}%</button>
       <button class="mini-btn" id="z-in" title="확대">${svg('plus')}</button>
+      <span class="zoom-sep"></span>
+      <button class="mini-btn" id="z-fs" title="전체화면 (F11)">${svg('fullscreen')}</button>
     </div>`;
   root.appendChild(zr);
   zr.querySelector('#z-out').onclick = () => send('zoom_out');
   zr.querySelector('#z-rst').onclick = () => send('zoom_reset');
   zr.querySelector('#z-in').onclick = () => send('zoom_in');
+  zr.querySelector('#z-fs').onclick = () => send('fullscreen');
 
   root.appendChild(sep());
-  root.appendChild(menuItem('star', '북마크 관리자', 'Ctrl+Shift+O', 'open_bookmarks'));
-  root.appendChild(menuItem('bmbar', s.settings.show_bookmark_bar ? '북마크바 숨기기' : '북마크바 표시', 'Ctrl+Shift+B', 'toggle_bookmark_bar'));
+
   root.appendChild(menuItem('clock', '방문 기록', 'Ctrl+H', 'open_history'));
   root.appendChild(menuItem('download', '다운로드', 'Ctrl+J', 'open_downloads'));
-  root.appendChild(menuItem('puzzle', '확장 기능 · 스크립트', '', 'open_extensions'));
-  root.appendChild(menuItem('terminal', '코드 에디터 (VS Code)', '', 'open_code'));
-  root.appendChild(menuItem('command', '빠른 검색 · 명령 팔레트', 'Ctrl+K', 'open_command_palette'));
-  root.appendChild(menuItem('sidebar', '사이드 패널 (메모 · 스크랩북)', 'Alt+N', 'open_side_panel'));
+  root.appendChild(menuItem('star', '북마크 관리자', 'Ctrl+Shift+O', 'open_bookmarks'));
+  root.appendChild(toggleMenuItem('puzzle', '확장 프로그램', '', 'open_extensions', false, s.extension_count ? `${s.extension_count}` : ''));
 
   root.appendChild(sep());
-  const sec = document.createElement('div');
-  sec.className = 'section-title';
-  sec.textContent = 'CrBrowser 편의 도구';
-  root.appendChild(sec);
+
+  const layoutActive = !!(s.split_active || s.settings.vertical_tabs || s.always_on_top);
+  const pageActive = !!(act?.mobile_view || s.settings.force_dark_web || s.all_muted);
+  root.appendChild(submenuRow('split', '탭 · 화면 구성', layoutActive, () => { mainMenuPage = 'layout'; renderMainMenu(s, false); }));
+  root.appendChild(submenuRow('globe', '페이지 도구', pageActive, () => { mainMenuPage = 'page'; renderMainMenu(s, false); }));
+  root.appendChild(submenuRow('code', '도구 더보기', false, () => { mainMenuPage = 'more'; renderMainMenu(s, false); }));
+
+  root.appendChild(sep());
 
   root.appendChild(menuItem('search', '페이지에서 찾기', 'Ctrl+F', 'find_in_page'));
-  root.appendChild(menuItem('globe', '현재 페이지 전체 번역 (토글)', '', 'page_translate'));
-  root.appendChild(menuItem('volOn', '페이지 음성으로 듣기 (TTS)', '', 'tts_reader'));
-  root.appendChild(menuItem('book', '읽기 모드 (Reader Mode)', '', 'reader_mode'));
-  root.appendChild(menuItem('filePdf', '현재 페이지 PDF로 저장', '', 'save_page_pdf'));
-  root.appendChild(menuItem('clip', '현재 페이지 스크랩북 저장', '', 'clip_current_page'));
-  root.appendChild(menuItem('qr', '현재 페이지 QR 코드 공유', '', 'open_qr_popup'));
-  root.appendChild(menuItem('camera', '현재 화면 스크린샷', '', 'screenshot_visible'));
-  root.appendChild(menuItem('camera', '전체 페이지 스크린샷', '', 'screenshot_full'));
-  root.appendChild(menuItem('unlock', '우클릭 · 드래그 방지 해제', '', 'unlock_right_click'));
-  root.appendChild(menuItem('pip', '영상 PiP 모드 (화면 속 화면)', '', 'pip'));
-  root.appendChild(menuItem('mobile', act?.mobile_view ? '데스크톱 뷰로 복원' : '모바일 뷰 전환', '', 'mobile_view'));
-  root.appendChild(menuItem(s.all_muted ? 'volOn' : 'volOff', s.all_muted ? '모든 탭 음소거 해제' : '모든 탭 음소거', 'Ctrl+Shift+M', 'mute_all'));
-  root.appendChild(menuItem('search', '선택 텍스트 검색', 'Ctrl+Shift+F', 'search_selection'));
-  root.appendChild(menuItem('swap', `검색 엔진 전환 (${(s.settings.search_engine||'google').toUpperCase()})`, 'Alt+S', 'cycle_search_engine'));
-  root.appendChild(menuItem('pin', s.always_on_top ? '창 항상 위 끄기' : '창 항상 위 켜기', 'Alt+T', 'always_on_top'));
-  root.appendChild(menuItem('moon', s.settings.force_dark_web ? '웹 강제 다크모드 끄기' : '웹 강제 다크모드 켜기', '', 'toggle_force_dark'));
-  root.appendChild(menuItem('zap', '수동 메모리 최적화', 'Ctrl+M', 'optimize_memory'));
-
-  root.appendChild(sep());
-  root.appendChild(menuItem('fullscreen', '전체화면', 'F11', 'fullscreen'));
   root.appendChild(menuItem('printer', '인쇄...', 'Ctrl+P', 'print'));
-  root.appendChild(menuItem('code', '개발자 도구', 'F12', 'devtools'));
-  root.appendChild(menuItem('zap', '작업 관리자 · 메모리 모니터', 'Shift+Esc', 'open_tasks'));
-  root.appendChild(menuItem('command', '키보드 단축키 안내', 'Ctrl+/', 'open_shortcuts'));
-  root.appendChild(menuItem('list', '업데이트 로그', '', 'open_changelog'));
-  root.appendChild(menuItem('update', '업데이트 확인 (GitHub)', '', 'check_update'));
   root.appendChild(menuItem('settings', '설정', 'Ctrl+,', 'open_settings'));
   root.appendChild(menuItem('x', '종료', '', 'exit', {}, true));
 }
@@ -1797,7 +1919,7 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
       if (sel) el.scrollIntoView({ block: 'nearest' });
     });
   }
-  else if (data.kind === 'main_menu') renderMainMenu(data.state);
+  else if (data.kind === 'main_menu') renderMainMenu(data.state, !!data.reset);
   else if (data.kind === 'tab_menu') renderTabMenu(data);
   else if (data.kind === 'shield') renderShield(data.state);
   else if (data.kind === 'downloads') renderDownloads(data.downloads);
@@ -1821,6 +1943,12 @@ window.addEventListener('blur', () => {
   if (spState.flushNote) spState.flushNote();
 });
 window.addEventListener('keydown', (e) => {
+  if ((e.key === 'Escape' || e.key === 'ArrowLeft') && mainMenuPage !== 'root' && lastMainMenuState && root.querySelector('.mm-sub-head')) {
+    e.preventDefault();
+    mainMenuPage = 'root';
+    renderMainMenu(lastMainMenuState, false);
+    return;
+  }
   if (e.key === 'Escape') {
     if (spState.flushNote) spState.flushNote();
     send('close_popup');
