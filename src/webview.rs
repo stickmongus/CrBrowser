@@ -1,8 +1,11 @@
 use crate::adblock;
+use crate::code_runner;
 use crate::extensions;
 use crate::pages;
 use crate::state::{ActivePane, ClosedTab, PopupKind};
-use crate::storage::{new_id, now_millis, Bookmark, DownloadRecord, SpeedDialItem, TabGroup};
+use crate::storage::{
+    new_id, now_millis, Bookmark, DownloadRecord, ScrapItem, SpeedDialItem, TabGroup,
+};
 use crate::window::{BrowserApp, DeferredAction};
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -12,7 +15,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment, ICoreWebView2Environment9,
     ICoreWebView2EnvironmentOptions, ICoreWebView2Profile2, ICoreWebView2Settings2,
     ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_2,
-    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_COLOR,
+    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
@@ -47,9 +50,9 @@ use webview2_com::{
     FaviconChangedEventHandler, FocusChangedEventHandler, GetCookiesCompletedHandler,
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
-    WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, PrintToPdfCompletedHandler,
+    ProcessFailedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
     ZoomFactorChangedEventHandler,
 };
 use windows::core::{s, w, Interface, PCWSTR, PWSTR};
@@ -1906,6 +1909,18 @@ fn configure_content_webview(
                     push_sub("읽기 모드 (Reader Mode)", Box::new(move || {
                         toggle_reader_mode(&app_rd, tab_id);
                     }));
+                    let app_tr = Rc::clone(&app_c);
+                    push_sub("현재 페이지 전체 번역 (토글)", Box::new(move || {
+                        toggle_page_translate(&app_tr, tab_id);
+                    }));
+                    let app_tts = Rc::clone(&app_c);
+                    push_sub("페이지 음성으로 듣기 (TTS)", Box::new(move || {
+                        toggle_tts_reader(&app_tts, tab_id);
+                    }));
+                    let app_clip = Rc::clone(&app_c);
+                    push_sub("스크랩북에 저장 (Web Clipper)", Box::new(move || {
+                        start_clip_current_page(&app_clip, tab_id, String::new());
+                    }));
                     if let Some(sep) = make_sep() {
                         unsafe {
                             let mut c = 0u32;
@@ -1913,6 +1928,10 @@ fn configure_content_webview(
                             let _ = children.InsertValueAtIndex(c, &sep);
                         }
                     }
+                    let app_pdf = Rc::clone(&app_c);
+                    push_sub("현재 페이지 PDF로 저장", Box::new(move || {
+                        request_save_page_pdf(&app_pdf, tab_id);
+                    }));
                     let app_sc1 = Rc::clone(&app_c);
                     push_sub("현재 화면 스크린샷 저장", Box::new(move || {
                         capture_tab_screenshot(&app_sc1, tab_id, false);
@@ -2010,6 +2029,30 @@ fn configure_content_webview(
                                     );
                                 }
                             }
+                        }
+                        Some("page_translate_batch") => {
+                            if let (Some(req_id), Some(arr)) =
+                                (v["req_id"].as_u64(), v["items"].as_array())
+                            {
+                                let items: Vec<String> = arr
+                                    .iter()
+                                    .filter_map(|x| x.as_str())
+                                    .take(20)
+                                    .map(|s| s.chars().take(500).collect())
+                                    .collect();
+                                if !items.is_empty() {
+                                    extensions::spawn_batch_translate(
+                                        app_c.hwnd.get(),
+                                        crate::window::WM_APP_TRANSLATE_BATCH_RESULT,
+                                        tab_id,
+                                        req_id,
+                                        items,
+                                    );
+                                }
+                            }
+                        }
+                        Some("toggle_tts_from_page") => {
+                            toggle_tts_reader(&app_c, tab_id);
                         }
                         _ => {}
                     }
@@ -4029,6 +4072,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             };
             let x = v["x"].as_i64().unwrap_or(100) as i32;
             let y = v["y"].as_i64().unwrap_or(42) as i32;
+            let has_other_win = !crate::window::find_other_crbrowser_windows(app.hwnd.get()).is_empty();
             let tab_info = {
                 let st = app.state.borrow();
                 st.tab_by_id(tab_id).map(|t| {
@@ -4045,6 +4089,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                         "groups": st.groups,
                         "can_reopen": !st.closed_tabs.is_empty(),
                         "split_active": st.right_tab_id.is_some(),
+                        "has_other_window": has_other_win,
                         "theme": st.storage.settings.theme,
                         "accent": st.storage.settings.accent_color,
                     })
@@ -4052,7 +4097,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             };
             if let Some(payload) = tab_info {
                 if let Ok(s) = serde_json::to_string(&payload) {
-                    app.show_popup(PopupKind::TabMenu(tab_id), x, y, 260, 480, false, &s);
+                    app.show_popup(PopupKind::TabMenu(tab_id), x, y, 260, 520, false, &s);
                 }
             }
         }
@@ -4110,10 +4155,33 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             open_update_popup(app, Some((x, y)));
         }
         "zoom_reset" => set_zoom(app, 1.0),
+        "page_translate" => {
+            let focused = app.state.borrow().focused_tab_id();
+            if let Some(id) = focused {
+                toggle_page_translate(app, id);
+            }
+        }
+        "tts_reader" => {
+            let focused = app.state.borrow().focused_tab_id();
+            if let Some(id) = focused {
+                toggle_tts_reader(app, id);
+            }
+        }
         "reader_mode" => {
             let focused = app.state.borrow().focused_tab_id();
             if let Some(id) = focused {
                 toggle_reader_mode(app, id);
+            }
+        }
+        "tab_drag_move" => {
+            if let Some(id) = v["id"].as_u64() {
+                handle_tab_drag_move(app, id);
+            }
+        }
+        "tab_drag_end" => {
+            if let Some(id) = v["id"].as_u64() {
+                let dropped_inside = v["dropped_inside"].as_bool().unwrap_or(false);
+                handle_tab_drag_end(app, id, dropped_inside);
             }
         }
         "open_qr_popup" => {
@@ -4156,6 +4224,7 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         return;
     };
     let action = v["action"].as_str().unwrap_or("");
+    let in_side_panel = app.state.borrow().popup_kind == PopupKind::SidePanel;
     let keep_open = matches!(
         action,
         "zoom_in"
@@ -4168,7 +4237,8 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             | "toggle_https_first"
             | "toggle_block_notifications"
             | "delete_profile"
-    );
+            | "delete_scrap"
+    ) || (in_side_panel && action == "clip_current_page");
     if !keep_open {
         app.hide_popup();
     }
@@ -4213,6 +4283,39 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         "reader_mode" => {
             if let Some(id) = target_tab {
                 toggle_reader_mode(app, id);
+            }
+        }
+        "page_translate" => {
+            if let Some(id) = target_tab {
+                toggle_page_translate(app, id);
+            }
+        }
+        "tts_reader" => {
+            if let Some(id) = target_tab {
+                toggle_tts_reader(app, id);
+            }
+        }
+        "save_page_pdf" => {
+            if let Some(id) = target_tab {
+                request_save_page_pdf(app, id);
+            }
+        }
+        "clip_current_page" => {
+            if let Some(id) = target_tab {
+                let tag = v["tag"].as_str().unwrap_or("").trim().to_string();
+                start_clip_current_page(app, id, tag);
+            }
+        }
+        "delete_scrap" => {
+            if let Some(sid) = v["id"].as_str() {
+                {
+                    let mut st = app.state.borrow_mut();
+                    st.storage.scraps.retain(|s| s.id != sid);
+                    st.storage.save_scraps();
+                    st.set_toast("스크랩이 삭제되었습니다", "info");
+                }
+                push_ui_state(app);
+                refresh_side_panel_if_open(app, "scraps");
             }
         }
         "open_qr_popup" => open_qr_popup(app, None),
@@ -4418,6 +4521,27 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         "tab_open_split" => {
             if let Some(id) = target_tab {
                 open_tab_in_split(app, id);
+            }
+        }
+        "tab_detach_window" => {
+            if let Some(id) = target_tab {
+                detach_tab_to_new_window(app, id, None);
+            }
+        }
+        "tab_merge_other" => {
+            if let Some(id) = target_tab {
+                if let Some((other_hwnd, _)) =
+                    crate::window::find_other_crbrowser_windows(app.hwnd.get())
+                        .into_iter()
+                        .next()
+                {
+                    merge_tab_into_window(app, id, other_hwnd);
+                } else {
+                    app.state
+                        .borrow_mut()
+                        .set_toast("합칠 다른 CrBrowser 창이 열려 있지 않습니다", "info");
+                    push_ui_state(app);
+                }
             }
         }
         "tab_close" => {
@@ -5105,6 +5229,26 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
         "code_open_local_file" => {
             app.post_deferred(DeferredAction::CodeOpenLocalFile { tab_id });
         }
+        "code_open_folder" => {
+            app.post_deferred(DeferredAction::CodeOpenFolder { tab_id });
+        }
+        "code_run_local" => {
+            let name = v["name"].as_str().unwrap_or("main.txt").to_string();
+            let content = v["content"].as_str().unwrap_or("").to_string();
+            let local_path = v["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            code_runner::spawn_run_code(
+                app.hwnd.get(),
+                crate::window::WM_APP_CODE_RUN_RESULT,
+                tab_id,
+                name,
+                content,
+                local_path,
+            );
+        }
         "code_save_local_file" => {
             let content = v["content"].as_str().unwrap_or("").to_string();
             let existing_path = v["path"].as_str().unwrap_or("").trim().to_string();
@@ -5218,30 +5362,48 @@ fn open_qr_popup(app: &BrowserApp, anchor: Option<(i32, i32)>) {
     }
 }
 
+fn build_side_panel_payload(app: &BrowserApp, initial_tab: &str) -> Value {
+    let st = app.state.borrow();
+    let (active_url, active_title) = st
+        .focused_tab()
+        .map(|t| (t.url.clone(), t.title.clone()))
+        .unwrap_or_default();
+    let hist: Vec<_> = st.storage.history.iter().take(40).cloned().collect();
+    json!({
+        "kind": "side_panel",
+        "tab": initial_tab,
+        "note": st.storage.quick_note.content,
+        "scraps": st.storage.scraps,
+        "bookmarks": st.storage.bookmarks,
+        "history": hist,
+        "active_url": active_url,
+        "active_title": active_title,
+        "theme": st.storage.settings.theme,
+        "accent": st.storage.settings.accent_color,
+    })
+}
+
+fn refresh_side_panel_if_open(app: &BrowserApp, tab: &str) {
+    if app.state.borrow().popup_kind != PopupKind::SidePanel {
+        return;
+    }
+    let payload = build_side_panel_payload(app, tab);
+    if let Ok(s) = serde_json::to_string(&payload) {
+        if let Some(wv) = app.popup_wv.borrow().clone() {
+            let w = to_wide(&s);
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+            }
+        }
+    }
+}
+
 fn open_side_panel(app: &BrowserApp, initial_tab: &str) {
     if app.state.borrow().popup_kind == PopupKind::SidePanel {
         app.hide_popup();
         return;
     }
-    let payload = {
-        let st = app.state.borrow();
-        let (active_url, active_title) = st
-            .focused_tab()
-            .map(|t| (t.url.clone(), t.title.clone()))
-            .unwrap_or_default();
-        let hist: Vec<_> = st.storage.history.iter().take(40).cloned().collect();
-        json!({
-            "kind": "side_panel",
-            "tab": initial_tab,
-            "note": st.storage.quick_note.content,
-            "bookmarks": st.storage.bookmarks,
-            "history": hist,
-            "active_url": active_url,
-            "active_title": active_title,
-            "theme": st.storage.settings.theme,
-            "accent": st.storage.settings.accent_color,
-        })
-    };
+    let payload = build_side_panel_payload(app, initial_tab);
     let (cw, ch) = app.client_logical_size();
     let pw = 360.min((cw - 24).max(280));
     let ph = (ch - 96).max(320);
@@ -5769,6 +5931,47 @@ pub fn handle_deferred_action(app: &Rc<BrowserApp>, action: DeferredAction) {
                 }
             }
         }
+        DeferredAction::CodeOpenFolder { tab_id } => {
+            if let Some(dir) =
+                crate::window::pick_folder_dialog(app.hwnd.get(), "프로젝트 폴더 열기 - CrBrowser Code")
+            {
+                let files = code_runner::scan_project_folder(&dir, 120);
+                let folder_str = dir.to_string_lossy().to_string();
+                let count = files.len();
+                let wv_opt = app
+                    .state
+                    .borrow()
+                    .tab_by_id(tab_id)
+                    .and_then(|t| t.webview.clone());
+                if let Some(wv) = wv_opt {
+                    let msg = json!({
+                        "type": "local_folder_opened",
+                        "folder": folder_str,
+                        "files": files,
+                    });
+                    if let Ok(s) = serde_json::to_string(&msg) {
+                        let w = to_wide(&s);
+                        unsafe {
+                            let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+                        }
+                    }
+                }
+                app.state.borrow_mut().set_toast(
+                    format!("폴더 열림: 소스 파일 {count}개 로드됨"),
+                    "success",
+                );
+                push_ui_state(app);
+            }
+        }
+        DeferredAction::SavePagePdf {
+            tab_id,
+            suggested_name,
+        } => {
+            if let Some(path) = crate::window::pick_save_pdf_dialog(app.hwnd.get(), &suggested_name)
+            {
+                save_page_pdf_to_path(app, tab_id, path);
+            }
+        }
         DeferredAction::CodeSaveLocalFile {
             tab_id,
             content,
@@ -5826,5 +6029,429 @@ pub fn handle_deferred_action(app: &Rc<BrowserApp>, action: DeferredAction) {
                 }
             }
         }
+    }
+}
+
+fn toggle_page_translate(app: &Rc<BrowserApp>, tab_id: u64) {
+    let info = {
+        let st = app.state.borrow();
+        st.tab_by_id(tab_id)
+            .map(|t| (t.webview.clone(), pages::is_internal_url(&t.url)))
+    };
+    let Some((Some(wv), is_internal)) = info else {
+        return;
+    };
+    if is_internal {
+        app.state
+            .borrow_mut()
+            .set_toast("외부 웹페이지에서만 전체 번역을 사용할 수 있습니다", "info");
+        push_ui_state(app);
+        return;
+    }
+    let w = to_wide(extensions::FULL_PAGE_TRANSLATE_JS);
+    unsafe {
+        let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
+    }
+}
+
+fn toggle_tts_reader(app: &Rc<BrowserApp>, tab_id: u64) {
+    let info = {
+        let st = app.state.borrow();
+        st.tab_by_id(tab_id)
+            .map(|t| (t.webview.clone(), pages::is_internal_url(&t.url)))
+    };
+    let Some((Some(wv), is_internal)) = info else {
+        return;
+    };
+    if is_internal {
+        app.state
+            .borrow_mut()
+            .set_toast("웹페이지에서만 음성 읽기를 사용할 수 있습니다", "info");
+        push_ui_state(app);
+        return;
+    }
+    let w = to_wide(extensions::TTS_READER_JS);
+    unsafe {
+        let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
+    }
+}
+
+pub fn handle_batch_translate_outcome(
+    app: &Rc<BrowserApp>,
+    outcome: extensions::BatchTranslateOutcome,
+) {
+    let wv_opt = app
+        .state
+        .borrow()
+        .tab_by_id(outcome.tab_id)
+        .and_then(|t| t.webview.clone());
+    let Some(wv) = wv_opt else {
+        return;
+    };
+    let (res_json, err_json) = match outcome.results {
+        Ok(list) => (
+            serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
+            "null".to_string(),
+        ),
+        Err(e) => (
+            "null".to_string(),
+            serde_json::to_string(&e).unwrap_or_else(|_| "\"번역 실패\"".into()),
+        ),
+    };
+    let js = format!(
+        "window.__crPageTranslateBatchDone && window.__crPageTranslateBatchDone({}, {}, {});",
+        outcome.req_id, res_json, err_json
+    );
+    let w = to_wide(&js);
+    unsafe {
+        let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
+    }
+}
+
+pub fn handle_code_run_outcome(app: &Rc<BrowserApp>, outcome: code_runner::CodeRunOutcome) {
+    let wv_opt = app
+        .state
+        .borrow()
+        .tab_by_id(outcome.tab_id)
+        .and_then(|t| t.webview.clone());
+    let Some(wv) = wv_opt else {
+        return;
+    };
+    let msg = json!({
+        "type": "code_run_result",
+        "filename": outcome.filename,
+        "runner": outcome.runner,
+        "ok": outcome.ok,
+        "exit_code": outcome.exit_code,
+        "elapsed_ms": outcome.elapsed_ms,
+        "stdout": outcome.stdout,
+        "stderr": outcome.stderr,
+    });
+    if let Ok(s) = serde_json::to_string(&msg) {
+        let w = to_wide(&s);
+        unsafe {
+            let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+        }
+    }
+}
+
+fn request_save_page_pdf(app: &Rc<BrowserApp>, tab_id: u64) {
+    let title = app
+        .state
+        .borrow()
+        .tab_by_id(tab_id)
+        .map(|t| t.title.clone())
+        .unwrap_or_else(|| "page".to_string());
+    let clean: String = title
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(64)
+        .collect();
+    let suggested = format!(
+        "{}.pdf",
+        if clean.trim().is_empty() {
+            "page"
+        } else {
+            clean.trim()
+        }
+    );
+    app.post_deferred(DeferredAction::SavePagePdf {
+        tab_id,
+        suggested_name: suggested,
+    });
+}
+
+fn save_page_pdf_to_path(app: &Rc<BrowserApp>, tab_id: u64, path: std::path::PathBuf) {
+    let wv_opt = app
+        .state
+        .borrow()
+        .tab_by_id(tab_id)
+        .and_then(|t| t.webview.clone());
+    let Some(wv) = wv_opt else {
+        return;
+    };
+    let Ok(wv7) = wv.cast::<ICoreWebView2_7>() else {
+        app.state
+            .borrow_mut()
+            .set_toast("현재 WebView2 런타임에서 PDF 저장을 지원하지 않습니다", "warn");
+        push_ui_state(app);
+        return;
+    };
+    let path_str = path.to_string_lossy().to_string();
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("page.pdf")
+        .to_string();
+    let path_w = to_wide(&path_str);
+    let app_c = Rc::clone(app);
+    let handler = PrintToPdfCompletedHandler::create(Box::new(move |hr, ok| {
+        if hr.is_ok() && ok {
+            let size = std::fs::metadata(&path_str).map(|m| m.len()).unwrap_or(0);
+            {
+                let mut st = app_c.state.borrow_mut();
+                st.storage.downloads.insert(
+                    0,
+                    DownloadRecord {
+                        id: new_id(),
+                        filename: fname.clone(),
+                        url: "pdf://export".to_string(),
+                        save_path: path_str.clone(),
+                        total_bytes: size,
+                        received_bytes: size,
+                        state: "completed".to_string(),
+                        started_at: now_millis(),
+                    },
+                );
+                st.storage.save_downloads();
+                st.set_toast(format!("PDF 저장 완료: {fname}"), "success");
+            }
+            push_ui_state(&app_c);
+            broadcast_internal_pages(&app_c);
+        } else {
+            app_c
+                .state
+                .borrow_mut()
+                .set_toast("PDF 저장에 실패했습니다", "warn");
+            push_ui_state(&app_c);
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = wv7.PrintToPdf(PCWSTR(path_w.as_ptr()), None, &handler);
+    }
+}
+
+fn start_clip_current_page(app: &Rc<BrowserApp>, tab_id: u64, tag: String) {
+    let info = {
+        let st = app.state.borrow();
+        st.tab_by_id(tab_id).map(|t| {
+            (
+                t.webview.clone(),
+                t.url.clone(),
+                t.title.clone(),
+                pages::is_internal_url(&t.url),
+            )
+        })
+    };
+    let Some((wv_opt, url, title, is_internal)) = info else {
+        return;
+    };
+    if is_internal || url.is_empty() {
+        app.state
+            .borrow_mut()
+            .set_toast("외부 웹페이지에서만 스크랩할 수 있습니다", "info");
+        push_ui_state(app);
+        return;
+    }
+    let host = adblock::extract_host(&url).unwrap_or_default();
+    let Some(wv) = wv_opt else {
+        return;
+    };
+    let app_c = Rc::clone(app);
+    let script = w!(
+        "(function(){const s=(window.getSelection?window.getSelection().toString():'').trim();if(s)return s.slice(0,360);const m=document.querySelector('meta[name=\"description\"],meta[property=\"og:description\"]');if(m&&m.content&&m.content.trim())return m.content.trim().slice(0,360);const p=Array.from(document.querySelectorAll('article p, main p, p')).map(x=>(x.innerText||'').trim()).find(x=>x.length>30);return (p||'').slice(0,360);})()"
+    );
+    let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, res_json| {
+        let excerpt = if hr.is_ok() {
+            serde_json::from_str::<String>(&res_json).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let clean_title = if title.trim().is_empty() {
+            url.clone()
+        } else {
+            title.clone()
+        };
+        {
+            let mut st = app_c.state.borrow_mut();
+            st.storage.scraps.insert(
+                0,
+                ScrapItem {
+                    id: new_id(),
+                    title: clean_title,
+                    url: url.clone(),
+                    host: host.clone(),
+                    excerpt: excerpt.trim().to_string(),
+                    tag: tag.clone(),
+                    created_at: now_millis(),
+                },
+            );
+            if st.storage.scraps.len() > 300 {
+                st.storage.scraps.truncate(300);
+            }
+            st.storage.save_scraps();
+            st.set_toast("스크랩북에 저장되었습니다", "success");
+        }
+        push_ui_state(&app_c);
+        refresh_side_panel_if_open(&app_c, "scraps");
+        Ok(())
+    }));
+    unsafe {
+        let _ = wv.ExecuteScript(script, &handler);
+    }
+}
+
+pub fn set_merge_preview(app: &BrowserApp, active: bool) {
+    if let Some(wv) = app.chrome_wv.borrow().clone() {
+        let msg = json!({ "type": "merge_preview", "active": active });
+        if let Ok(s) = serde_json::to_string(&msg) {
+            let w = to_wide(&s);
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+            }
+        }
+    }
+}
+
+pub fn accept_merged_tab(app: &Rc<BrowserApp>, url: &str, title: &str, pinned: bool) {
+    create_tab(app, url, title, pinned, true, false);
+    app.state
+        .borrow_mut()
+        .set_toast("다른 창의 탭을 합쳤습니다", "success");
+    push_ui_state(app);
+}
+
+fn detach_tab_to_new_window(app: &Rc<BrowserApp>, tab_id: u64, pos: Option<(i32, i32)>) {
+    let (tab_count, tab_url, incognito) = {
+        let st = app.state.borrow();
+        let Some(t) = st.tab_by_id(tab_id) else {
+            return;
+        };
+        (st.tabs.len(), t.url.clone(), st.storage.incognito)
+    };
+    if tab_count <= 1 {
+        if let Some((px, py)) = pos {
+            // Single-tab window dragged to empty space: smoothly move this window to drop point!
+            let hwnd = app.hwnd.get();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    hwnd,
+                    windows::Win32::Foundation::HWND::default(),
+                    px - 160,
+                    py - 24,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+                );
+            }
+        } else {
+            app.state
+                .borrow_mut()
+                .set_toast("탭이 1개일 때는 새 창으로 분리할 수 없습니다", "info");
+            push_ui_state(app);
+        }
+        return;
+    }
+    app.spawn_new_window_at(incognito, Some(&tab_url), pos);
+    close_tab(app, tab_id);
+}
+
+fn merge_tab_into_window(
+    app: &Rc<BrowserApp>,
+    tab_id: u64,
+    target_hwnd: windows::Win32::Foundation::HWND,
+) -> bool {
+    let payload_opt = {
+        let st = app.state.borrow();
+        st.tab_by_id(tab_id).map(|t| {
+            json!({
+                "url": t.url,
+                "title": t.title,
+                "pinned": t.pinned,
+                "incognito": st.storage.incognito,
+                "profile_id": st.storage.profile_id,
+            })
+        })
+    };
+    let Some(payload) = payload_opt else {
+        return false;
+    };
+    let Ok(json_str) = serde_json::to_string(&payload) else {
+        return false;
+    };
+    if !crate::window::send_merge_tab(target_hwnd, &json_str) {
+        app.state.borrow_mut().set_toast(
+            "대상 창과 모드가 달라 합칠 수 없습니다 (일반↔시크릿 분리)",
+            "warn",
+        );
+        push_ui_state(app);
+        return false;
+    }
+    let remaining_tabs = app.state.borrow().tabs.len();
+    if remaining_tabs <= 1 {
+        // Last tab moved into target window -> close this window cleanly to finish merge!
+        app.post_deferred(DeferredAction::CloseWindow);
+    } else {
+        close_tab(app, tab_id);
+        app.state
+            .borrow_mut()
+            .set_toast("탭을 다른 창으로 합쳤습니다", "success");
+        push_ui_state(app);
+    }
+    true
+}
+
+fn handle_tab_drag_move(app: &BrowserApp, _tab_id: u64) {
+    let Some(pt) = crate::window::cursor_screen_pos() else {
+        return;
+    };
+    let hover = crate::window::find_crbrowser_window_at_point(app.hwnd.get(), pt)
+        .unwrap_or_default();
+    let prev = app.merge_hover_hwnd.get();
+    if prev != hover {
+        if !prev.0.is_null() {
+            crate::window::send_merge_preview(prev, false);
+        }
+        if !hover.0.is_null() {
+            crate::window::send_merge_preview(hover, true);
+        }
+        app.merge_hover_hwnd.set(hover);
+    }
+}
+
+fn handle_tab_drag_end(app: &Rc<BrowserApp>, tab_id: u64, dropped_inside: bool) {
+    // Always clear any merge highlight on other windows
+    let prev_hover = app.merge_hover_hwnd.replace(windows::Win32::Foundation::HWND::default());
+    if !prev_hover.0.is_null() {
+        crate::window::send_merge_preview(prev_hover, false);
+    }
+    if dropped_inside {
+        return;
+    }
+    let Some(pt) = crate::window::cursor_screen_pos() else {
+        return;
+    };
+
+    // 1. Dropped onto another live CrBrowser window -> MERGE!
+    if let Some(other_hwnd) = crate::window::find_crbrowser_window_at_point(app.hwnd.get(), pt) {
+        let _ = merge_tab_into_window(app, tab_id, other_hwnd);
+        return;
+    }
+
+    // 2. Check whether cursor left our own tabstrip (dragged outside window OR below tabstrip by >= 44px)
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    let self_hwnd = app.hwnd.get();
+    let outside_tabstrip = if unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self_hwnd, &mut rc).is_ok()
+    } {
+        let tabstrip_bottom = rc.top + app.scale(84);
+        pt.x < rc.left
+            || pt.x > rc.right
+            || pt.y < rc.top - 10
+            || pt.y > tabstrip_bottom
+    } else {
+        true
+    };
+
+    if outside_tabstrip {
+        detach_tab_to_new_window(app, tab_id, Some((pt.x, pt.y)));
     }
 }

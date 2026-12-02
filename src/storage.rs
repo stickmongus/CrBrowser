@@ -199,6 +199,18 @@ pub struct QuickNote {
     pub updated_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrapItem {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub host: String,
+    pub excerpt: String,
+    #[serde(default)]
+    pub tag: String,
+    pub created_at: u64,
+}
+
 pub struct Storage {
     pub base_dir: PathBuf,
     pub profile_id: String,
@@ -213,6 +225,7 @@ pub struct Storage {
     pub downloads: Vec<DownloadRecord>,
     pub userscripts: Vec<UserScript>,
     pub quick_note: QuickNote,
+    pub scraps: Vec<ScrapItem>,
 }
 
 pub fn sanitize_profile_id(raw: &str) -> String {
@@ -354,6 +367,7 @@ impl Storage {
             read_json(&v2_dir.join("userscripts.json")).unwrap_or_default();
 
         let quick_note: QuickNote = read_json(&v2_dir.join("notes.json")).unwrap_or_default();
+        let scraps: Vec<ScrapItem> = read_json(&v2_dir.join("scraps.json")).unwrap_or_default();
 
         let storage = Self {
             base_dir,
@@ -369,6 +383,7 @@ impl Storage {
             downloads,
             userscripts,
             quick_note,
+            scraps,
         };
         if !incognito {
             storage.save_settings();
@@ -709,6 +724,12 @@ impl Storage {
     pub fn save_downloads(&self) {
         if !self.incognito {
             write_json_compact(&self.v2_dir.join("downloads.json"), &self.downloads);
+        }
+    }
+
+    pub fn save_scraps(&self) {
+        if !self.incognito {
+            write_json(&self.v2_dir.join("scraps.json"), &self.scraps);
         }
     }
 

@@ -28,6 +28,13 @@ pub struct TranslateOutcome {
     pub translated: Result<String, String>,
 }
 
+#[derive(Debug)]
+pub struct BatchTranslateOutcome {
+    pub tab_id: u64,
+    pub req_id: u64,
+    pub results: Result<Vec<String>, String>,
+}
+
 /// Checks if a user script's pattern matches the given URL.
 pub fn matches_pattern(pattern: &str, url_str: &str) -> bool {
     let p = pattern.trim().to_lowercase();
@@ -193,7 +200,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 pub fn spawn_inline_translate(hwnd: HWND, msg_id: u32, tab_id: u64, req_id: u64, text: String) {
     let hwnd_raw = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let translated = translate_to_korean(&text);
+        let translated = translate_to_korean(&text, 600);
         let boxed = Box::new(TranslateOutcome {
             tab_id,
             req_id,
@@ -215,12 +222,86 @@ pub fn spawn_inline_translate(hwnd: HWND, msg_id: u32, tab_id: u64, req_id: u64,
     });
 }
 
-fn translate_to_korean(text: &str) -> Result<String, String> {
+/// Translates a batch of DOM text segments for full-page translation on a background thread.
+pub fn spawn_batch_translate(
+    hwnd: HWND,
+    msg_id: u32,
+    tab_id: u64,
+    req_id: u64,
+    items: Vec<String>,
+) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let sep = "\n@@CRSEP91@@\n";
+        let joined = items
+            .iter()
+            .map(|s| s.replace("@@CRSEP91@@", " "))
+            .collect::<Vec<_>>()
+            .join(sep);
+
+        let results: Result<Vec<String>, String> = if items.is_empty() {
+            Ok(Vec::new())
+        } else if joined.chars().count() <= 3200 {
+            match translate_to_korean(&joined, 3400) {
+                Ok(tr) => {
+                    let parts: Vec<String> = tr
+                        .split("@@CRSEP91@@")
+                        .map(|s| s.trim().to_string())
+                        .collect();
+                    if parts.len() == items.len() {
+                        Ok(parts)
+                    } else {
+                        // Fallback: translate item-by-item if separator was altered
+                        let mut out = Vec::with_capacity(items.len());
+                        for it in &items {
+                            match translate_to_korean(it, 600) {
+                                Ok(t) => out.push(t),
+                                Err(_) => out.push(it.clone()),
+                            }
+                        }
+                        Ok(out)
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let mut out = Vec::with_capacity(items.len());
+            for it in &items {
+                match translate_to_korean(it, 600) {
+                    Ok(t) => out.push(t),
+                    Err(_) => out.push(it.clone()),
+                }
+            }
+            Ok(out)
+        };
+
+        let boxed = Box::new(BatchTranslateOutcome {
+            tab_id,
+            req_id,
+            results,
+        });
+        let ptr = Box::into_raw(boxed);
+        unsafe {
+            if PostMessageW(
+                HWND(hwnd_raw as *mut std::ffi::c_void),
+                msg_id,
+                WPARAM(0),
+                LPARAM(ptr as isize),
+            )
+            .is_err()
+            {
+                drop(Box::from_raw(ptr));
+            }
+        }
+    });
+}
+
+fn translate_to_korean(text: &str, max_chars: usize) -> Result<String, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("빈 텍스트입니다".to_string());
     }
-    let truncated: String = trimmed.chars().take(600).collect();
+    let truncated: String = trimmed.chars().take(max_chars).collect();
     let encoded: String = url::form_urlencoded::byte_serialize(truncated.as_bytes()).collect();
     let path = format!("/translate_a/single?client=gtx&sl=auto&tl=ko&dt=t&q={encoded}");
     let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) CrBrowser");
@@ -678,6 +759,7 @@ pub const READER_MODE_JS: &str = r##"
     <div style="display:flex;align-items:center;gap:6px;">
       <button id="__cr_rd_sm" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">A-</button>
       <button id="__cr_rd_lg" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">A+</button>
+      <button id="__cr_rd_tts" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">음성 읽기</button>
       <button data-th="dark" class="__cr_rd_th" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">다크</button>
       <button data-th="sepia" class="__cr_rd_th" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">세피아</button>
       <button data-th="light" class="__cr_rd_th" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">라이트</button>
@@ -738,8 +820,305 @@ pub const READER_MODE_JS: &str = r##"
   bar.querySelector('#__cr_rd_close').onclick = close;
   bar.querySelector('#__cr_rd_sm').onclick = () => { fontSize = Math.max(13, fontSize - 2); applyTheme(); };
   bar.querySelector('#__cr_rd_lg').onclick = () => { fontSize = Math.min(28, fontSize + 2); applyTheme(); };
+  bar.querySelector('#__cr_rd_tts').onclick = () => {
+    window.chrome?.webview?.postMessage({ __cr_ext: 'toggle_tts_from_page' });
+  };
   bar.querySelectorAll('.__cr_rd_th').forEach(b => {
     b.onclick = () => { theme = b.dataset.th; applyTheme(); };
   });
+})();
+"##;
+
+/// Full-page non-destructive Korean translator with original-text restore toggle.
+pub const FULL_PAGE_TRANSLATE_JS: &str = r##"
+(function() {
+  if (window.__crPageTrState && window.__crPageTrState.active) {
+    window.__crPageTrRestore();
+    return;
+  }
+
+  const SKIP_TAGS = new Set(['SCRIPT','STYLE','NOSCRIPT','CODE','PRE','TEXTAREA','INPUT','SELECT','OPTION','SVG','MATH','CANVAS','IFRAME']);
+
+  function isMostlyKorean(s) {
+    let ko = 0, letters = 0;
+    for (const ch of s) {
+      const c = ch.charCodeAt(0);
+      if ((c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x3131 && c <= 0x318E)) { ko++; letters++; }
+      else if ((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c >= 0x00C0) { letters++; }
+    }
+    return letters === 0 || (ko / letters) >= 0.65;
+  }
+
+  function showBar(text, showRestore) {
+    let bar = document.getElementById('__cr_page_tr_bar');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = '__cr_page_tr_bar';
+      bar.style.cssText = 'position:fixed;top:14px;right:16px;z-index:2147483647;display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:11px;background:rgba(24,27,36,0.94);color:#eef1f7;border:1px solid rgba(255,255,255,0.16);box-shadow:0 12px 32px rgba(0,0,0,0.45);backdrop-filter:blur(12px);font:12.5px/1.3 "Segoe UI Variable","Segoe UI","Malgun Gothic",sans-serif;';
+      document.documentElement.appendChild(bar);
+    }
+    bar.innerHTML = `<span id="__cr_ptr_msg">${text}</span>`
+      + (showRestore ? `<button id="__cr_ptr_orig" style="border:1px solid rgba(255,255,255,0.22);background:rgba(79,140,255,0.22);color:#cfe0ff;border-radius:6px;padding:3px 9px;cursor:pointer;font-size:11.5px;font-weight:600;">원문 보기</button>` : '')
+      + `<button id="__cr_ptr_x" style="border:0;background:transparent;color:#9aa4b6;cursor:pointer;font-size:14px;line-height:1;padding:2px 4px;">✕</button>`;
+    const origBtn = bar.querySelector('#__cr_ptr_orig');
+    if (origBtn) origBtn.onclick = () => window.__crPageTrRestore();
+    bar.querySelector('#__cr_ptr_x').onclick = () => bar.remove();
+  }
+
+  window.__crPageTrRestore = function() {
+    const st = window.__crPageTrState;
+    if (st && st.entries) {
+      for (const e of st.entries) {
+        if (e.node && e.node.parentNode) e.node.nodeValue = e.orig;
+      }
+    }
+    window.__crPageTrState = { active: false, entries: [], pending: new Map(), seq: 1 };
+    const bar = document.getElementById('__cr_page_tr_bar');
+    if (bar) bar.remove();
+  };
+
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const p = node.parentElement;
+      if (!p) return NodeFilter.FILTER_REJECT;
+      if (SKIP_TAGS.has(p.tagName) || p.closest('#__cr_page_tr_bar,#__cr_tts_bar,#__cr_tr_pop,script,style,code,pre,svg,noscript')) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      const txt = (node.nodeValue || '').trim();
+      if (txt.length < 2 || txt.length > 500) return NodeFilter.FILTER_REJECT;
+      if (isMostlyKorean(txt)) return NodeFilter.FILTER_REJECT;
+      const cs = getComputedStyle(p);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+
+  const entries = [];
+  let n;
+  while ((n = walker.nextNode()) && entries.length < 160) {
+    entries.push({ node: n, orig: n.nodeValue });
+  }
+
+  if (entries.length === 0) {
+    showBar('번역할 외국어 텍스트가 없습니다', false);
+    setTimeout(() => document.getElementById('__cr_page_tr_bar')?.remove(), 2200);
+    return;
+  }
+
+  const st = { active: true, entries, pending: new Map(), seq: 1, doneBatches: 0, totalBatches: 0 };
+  window.__crPageTrState = st;
+
+  window.__crPageTranslateBatchDone = function(reqId, results, err) {
+    const cur = window.__crPageTrState;
+    if (!cur || !cur.active) return;
+    const batch = cur.pending.get(reqId);
+    if (!batch) return;
+    cur.pending.delete(reqId);
+    cur.doneBatches++;
+    if (!err && Array.isArray(results)) {
+      for (let i = 0; i < batch.length && i < results.length; i++) {
+        const entry = batch[i];
+        const tr = results[i];
+        if (tr && entry.node && entry.node.parentNode) {
+          const lead = (entry.orig.match(/^\s*/) || [''])[0];
+          const trail = (entry.orig.match(/\s*$/) || [''])[0];
+          entry.node.nodeValue = lead + tr + trail;
+        }
+      }
+    }
+    if (cur.doneBatches >= cur.totalBatches) {
+      showBar(`페이지 번역 완료 (${cur.entries.length}개 영역)`, true);
+    } else {
+      showBar(`페이지 번역 중 (${cur.doneBatches}/${cur.totalBatches})...`, true);
+    }
+  };
+
+  // Group into batches of up to 14 items / 2200 chars
+  const batches = [];
+  let curBatch = [], curLen = 0;
+  for (const e of entries) {
+    const t = e.orig.trim();
+    if (curBatch.length >= 14 || (curBatch.length > 0 && curLen + t.length > 2200)) {
+      batches.push(curBatch);
+      curBatch = [];
+      curLen = 0;
+    }
+    curBatch.push(e);
+    curLen += t.length + 18;
+  }
+  if (curBatch.length) batches.push(curBatch);
+
+  st.totalBatches = batches.length;
+  showBar(`페이지 번역 중 (0/${batches.length})...`, true);
+
+  for (const batch of batches) {
+    const reqId = st.seq++;
+    st.pending.set(reqId, batch);
+    window.chrome?.webview?.postMessage({
+      __cr_ext: 'page_translate_batch',
+      req_id: reqId,
+      items: batch.map(e => e.orig.trim())
+    });
+  }
+})();
+"##;
+
+/// Floating TTS (Text-to-Speech) reader with play/pause, sentence navigation, and speed control.
+pub const TTS_READER_JS: &str = r##"
+(function() {
+  if (typeof window.__crTtsClose === 'function') {
+    window.__crTtsClose();
+    return;
+  }
+  if (!('speechSynthesis' in window)) {
+    alert('이 페이지에서는 음성 읽기를 사용할 수 없습니다.');
+    return;
+  }
+
+  function extractChunks() {
+    const sel = (window.getSelection?.()?.toString() || '').trim();
+    let raw = sel;
+    if (!raw) {
+      const reader = document.getElementById('__cr_reader_root');
+      if (reader) {
+        const art = reader.querySelector('article');
+        raw = (art ? art.innerText : reader.innerText) || '';
+      }
+    }
+    if (!raw) {
+      const sels = ['article', '#dic_area', '#newsct_article', '.se-main-container', 'main', '[role="main"]', '.post-content', '#content'];
+      let best = '';
+      for (const s of sels) {
+        for (const el of document.querySelectorAll(s)) {
+          const t = (el.innerText || '').trim();
+          if (t.length > best.length) best = t;
+        }
+        if (best.length > 400) break;
+      }
+      raw = best || (document.body?.innerText || '');
+    }
+    const cleaned = raw.replace(/\s+/g, ' ').trim();
+    if (!cleaned) return [];
+    const sentences = cleaned.split(/(?<=[.!?。？！])\s+|\n+/).map(s => s.trim()).filter(s => s.length >= 2);
+    const chunks = [];
+    for (const s of sentences) {
+      if (s.length <= 180) {
+        chunks.push(s);
+      } else {
+        for (let i = 0; i < s.length; i += 160) {
+          chunks.push(s.slice(i, i + 160));
+        }
+      }
+    }
+    return chunks.slice(0, 250);
+  }
+
+  const chunks = extractChunks();
+  if (!chunks.length) return;
+
+  let idx = 0;
+  let playing = false;
+  const rates = [1.0, 1.25, 1.5, 2.0, 0.8];
+  let rateIdx = 0;
+  let closed = false;
+
+  const bar = document.createElement('div');
+  bar.id = '__cr_tts_bar';
+  bar.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:2147483647;display:flex;flex-direction:column;gap:8px;width:320px;padding:12px 14px;border-radius:14px;background:rgba(22,25,33,0.95);color:#eef1f7;border:1px solid rgba(255,255,255,0.16);box-shadow:0 16px 40px rgba(0,0,0,0.52);backdrop-filter:blur(14px);font:12.5px/1.45 "Segoe UI Variable","Segoe UI","Malgun Gothic",sans-serif;';
+  bar.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <span style="font-weight:700;font-size:12.5px;color:#8cb8ff;">CrBrowser 음성 읽기</span>
+      <span id="__cr_tts_cnt" style="font-size:11px;color:#9aa4b6;">1 / ${chunks.length}</span>
+      <button id="__cr_tts_x" style="border:0;background:transparent;color:#9aa4b6;cursor:pointer;font-size:14px;padding:0 4px;">✕</button>
+    </div>
+    <div id="__cr_tts_txt" style="font-size:12px;color:#dce2ee;max-height:54px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;"></div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button id="__cr_tts_prev" style="border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.06);color:#fff;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">이전</button>
+        <button id="__cr_tts_play" style="border:0;background:#4f8cff;color:#fff;border-radius:7px;padding:5px 14px;cursor:pointer;font-size:12px;font-weight:600;">일시정지</button>
+        <button id="__cr_tts_next" style="border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.06);color:#fff;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:12px;">다음</button>
+      </div>
+      <button id="__cr_tts_rate" style="border:1px solid rgba(255,255,255,0.16);background:rgba(255,255,255,0.08);color:#cfe0ff;border-radius:7px;padding:4px 9px;cursor:pointer;font-size:11.5px;font-weight:600;">1.0x</button>
+    </div>
+  `;
+  document.documentElement.appendChild(bar);
+
+  const cntEl = bar.querySelector('#__cr_tts_cnt');
+  const txtEl = bar.querySelector('#__cr_tts_txt');
+  const playBtn = bar.querySelector('#__cr_tts_play');
+  const rateBtn = bar.querySelector('#__cr_tts_rate');
+
+  function detectLang(s) {
+    return /[\uAC00-\uD7A3]/.test(s) ? 'ko-KR' : 'en-US';
+  }
+
+  function updateUi() {
+    cntEl.textContent = `${Math.min(idx + 1, chunks.length)} / ${chunks.length}`;
+    txtEl.textContent = chunks[idx] || '';
+    playBtn.textContent = playing ? '일시정지' : '재생';
+    rateBtn.textContent = rates[rateIdx].toFixed(rates[rateIdx] % 1 === 0 ? 1 : 2).replace(/0$/, '') + 'x';
+  }
+
+  function speakCurrent() {
+    if (closed) return;
+    speechSynthesis.cancel();
+    if (idx >= chunks.length) {
+      playing = false;
+      idx = 0;
+      updateUi();
+      return;
+    }
+    playing = true;
+    updateUi();
+    const u = new SpeechSynthesisUtterance(chunks[idx]);
+    u.lang = detectLang(chunks[idx]);
+    u.rate = rates[rateIdx];
+    u.onend = () => {
+      if (closed || !playing) return;
+      idx++;
+      speakCurrent();
+    };
+    u.onerror = () => {
+      if (closed || !playing) return;
+      idx++;
+      if (idx < chunks.length) speakCurrent();
+      else { playing = false; updateUi(); }
+    };
+    speechSynthesis.speak(u);
+  }
+
+  const close = () => {
+    closed = true;
+    playing = false;
+    speechSynthesis.cancel();
+    bar.remove();
+    delete window.__crTtsClose;
+  };
+  window.__crTtsClose = close;
+
+  bar.querySelector('#__cr_tts_x').onclick = close;
+  playBtn.onclick = () => {
+    if (playing) {
+      playing = false;
+      speechSynthesis.cancel();
+      updateUi();
+    } else {
+      speakCurrent();
+    }
+  };
+  bar.querySelector('#__cr_tts_prev').onclick = () => {
+    idx = Math.max(0, idx - 1);
+    speakCurrent();
+  };
+  bar.querySelector('#__cr_tts_next').onclick = () => {
+    idx = Math.min(chunks.length - 1, idx + 1);
+    speakCurrent();
+  };
+  rateBtn.onclick = () => {
+    rateIdx = (rateIdx + 1) % rates.length;
+    if (playing) speakCurrent(); else updateUi();
+  };
+
+  speakCurrent();
 })();
 "##;

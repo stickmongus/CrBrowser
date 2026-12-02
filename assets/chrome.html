@@ -420,9 +420,31 @@
   #toast.show { opacity: 1; transform: translateY(0); }
   #toast.success { border-color: rgba(48,164,108,0.65); }
   #toast.warn { border-color: rgba(245,165,36,0.7); }
+  #tabstrip.merge-target {
+    box-shadow: inset 0 0 0 2px var(--accent);
+    background: rgba(79,140,255,0.18);
+  }
+  #merge-hint {
+    display: none;
+    position: fixed;
+    left: 50%;
+    top: 6px;
+    transform: translateX(-50%);
+    padding: 3px 12px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 11.5px;
+    font-weight: 600;
+    pointer-events: none;
+    z-index: 120;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.4);
+  }
+  #merge-hint.show { display: inline-flex; align-items: center; }
 </style>
 </head>
 <body>
+  <div id="merge-hint">여기에 놓아 창 합치기</div>
   <div id="tabstrip">
     <div id="incognito-badge" class="incognito-pill" style="display:none">시크릿</div>
     <div id="tabs-wrap"></div>
@@ -469,6 +491,12 @@
       <button id="btn-popup-warn" class="omni-pill popup-warn" style="display:none" title="차단된 팝업 확인">팝업 차단</button>
       <button id="btn-shield" class="omni-pill shield-on" title="광고 차단 및 사이트 보호 설정">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span id="shield-count"></span>
+      </button>
+      <button id="btn-translate" class="omni-icon-btn" style="display:none" title="현재 페이지 전체 번역 (토글)">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg>
+      </button>
+      <button id="btn-tts" class="omni-icon-btn" style="display:none" title="페이지 음성으로 듣기 (TTS)">
+        <svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
       </button>
       <button id="btn-reader" class="omni-icon-btn" style="display:none" title="읽기 모드 (Reader Mode)">
         <svg viewBox="0 0 24 24"><path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2z"/><path d="M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z"/></svg>
@@ -548,6 +576,8 @@ const VOL_ON_SVG = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 
 const VOL_OFF_SVG = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
 const MOBILE_SVG = '<svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>';
 const tabNodes = new Map();
+let tabDropInside = false;
+let lastDragPingMs = 0;
 let lastFocusedTabId = null;
 let lastBookmarksJson = '';
 let lastMaximized = null;
@@ -617,20 +647,35 @@ function createTabElement(id) {
     post({ type: 'open_tab_menu', id, x: Math.round(e.clientX), y: Math.round(e.clientY + 6) });
   });
 
-  // Drag reorder (ignore drags originating on buttons)
+  // Drag reorder + Chrome-style Tear-off to New Window & Merge into Another Window
   el.addEventListener('dragstart', (e) => {
     if (e.target && e.target.closest && e.target.closest('button')) {
       e.preventDefault();
       return;
     }
     draggingTabId = id;
+    tabDropInside = false;
+    lastDragPingMs = 0;
     el.classList.add('dragging');
     e.dataTransfer.effectAllowed = 'move';
     try { e.dataTransfer.setData('text/plain', String(id)); } catch {}
   });
+  el.addEventListener('drag', () => {
+    const now = Date.now();
+    if (draggingTabId && now - lastDragPingMs >= 90) {
+      lastDragPingMs = now;
+      post({ type: 'tab_drag_move', id: draggingTabId });
+    }
+  });
   el.addEventListener('dragend', () => {
+    const tid = draggingTabId;
+    const wasInside = tabDropInside;
     draggingTabId = null;
+    tabDropInside = false;
     document.querySelectorAll('.tab').forEach(x => x.classList.remove('dragging', 'drag-over'));
+    if (tid) {
+      post({ type: 'tab_drag_end', id: tid, dropped_inside: wasInside });
+    }
   });
   el.addEventListener('dragover', (e) => {
     e.preventDefault();
@@ -641,7 +686,9 @@ function createTabElement(id) {
   el.addEventListener('dragleave', () => el.classList.remove('drag-over'));
   el.addEventListener('drop', (e) => {
     e.preventDefault();
+    e.stopPropagation();
     el.classList.remove('drag-over');
+    tabDropInside = true;
     if (draggingTabId && draggingTabId !== id) {
       post({ type: 'reorder_tab', from: draggingTabId, to: id });
     }
@@ -827,6 +874,8 @@ function renderState(s) {
     zoomPill.style.display = 'none';
   }
   const showWebTools = !!(act && !act.is_internal && act.url && act.url.startsWith('http'));
+  $('btn-translate').style.display = showWebTools ? 'flex' : 'none';
+  $('btn-tts').style.display = showWebTools ? 'flex' : 'none';
   $('btn-reader').style.display = showWebTools ? 'flex' : 'none';
   $('btn-qr').style.display = showWebTools ? 'flex' : 'none';
 
@@ -958,7 +1007,18 @@ $('btn-reload').onclick = () => post({ type: 'reload' });
 $('btn-home').onclick = () => post({ type: 'home' });
 $('btn-star').onclick = () => post({ type: 'toggle_bookmark' });
 $('btn-zoom-pill').onclick = () => post({ type: 'zoom_reset' });
+$('btn-translate').onclick = () => post({ type: 'page_translate' });
+$('btn-tts').onclick = () => post({ type: 'tts_reader' });
 $('btn-reader').onclick = () => post({ type: 'reader_mode' });
+$('tabstrip').addEventListener('dragover', (e) => {
+  if (draggingTabId) e.preventDefault();
+});
+$('tabstrip').addEventListener('drop', (e) => {
+  if (draggingTabId) {
+    e.preventDefault();
+    tabDropInside = true;
+  }
+});
 $('btn-qr').onclick = () => {
   const p = anchorPos($('btn-qr'));
   post({ type: 'open_qr_popup', x: p.x, y: p.y });
@@ -1081,6 +1141,10 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   } else if (msg.type === 'focus_find') {
     findInput.focus();
     findInput.select();
+  } else if (msg.type === 'merge_preview') {
+    const active = !!msg.active;
+    $('tabstrip').classList.toggle('merge-target', active);
+    $('merge-hint').classList.toggle('show', active);
   }
 });
 

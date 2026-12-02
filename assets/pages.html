@@ -1123,6 +1123,8 @@ let ideState = {
   dirty: new Set(),
   openTabs: [],
   activeFile: null,
+  openFolder: '',
+  running: false,
   showPreview: true,
   findOpen: false,
   fontSize: 13.5,
@@ -1130,6 +1132,28 @@ let ideState = {
   mounted: false,
   userClosedAllTabs: false
 };
+
+function localRunnerLabel(name) {
+  const ext = ((name || '').split('.').pop() || '').toLowerCase();
+  if (ext === 'rs') return 'Rust';
+  if (ext === 'c') return 'C';
+  if (ext === 'cpp' || ext === 'cc' || ext === 'cxx') return 'C++';
+  if (ext === 'py') return 'Python';
+  if (ext === 'js' || ext === 'mjs' || ext === 'cjs') return 'Node';
+  return null;
+}
+
+function appendConsoleLine(text, cls = '') {
+  const body = document.getElementById('ide-console-body');
+  if (!body) return;
+  const div = document.createElement('div');
+  if (cls) div.className = cls;
+  div.style.whiteSpace = 'pre-wrap';
+  div.style.wordBreak = 'break-word';
+  div.textContent = text;
+  body.appendChild(div);
+  body.scrollTop = body.scrollHeight;
+}
 
 function highlightCode(src, filename) {
   const ext = (filename.split('.').pop() || '').toLowerCase();
@@ -1213,8 +1237,8 @@ function renderCodeEditor(forceRebuild = false) {
   document.title = '코드 에디터 (VS Code)';
   const hadUsableFile = Boolean(ideState.activeFile && ideState.files.has(ideState.activeFile));
   const incoming = data.workspace_files || [];
-  // Sync clean files from disk without clobbering dirty edits
-  if (incoming.length > 0) {
+  // Sync clean workspace files from disk unless a local project folder is currently open
+  if (incoming.length > 0 && !ideState.openFolder) {
     const diskNames = new Set(incoming.map(f => f.name));
     for (const f of incoming) {
       if (!ideState.dirty.has(f.name)) {
@@ -1259,13 +1283,14 @@ function renderCodeEditor(forceRebuild = false) {
           <button class="ide-btn" onclick="post('navigate',{input:'crbrowser://extensions'})">${ic('puzzle', 'ic-sm')}<span>확장 기능</span></button>
         </div>
         <div class="ide-top-actions">
-          <button class="ide-btn" id="ide-open-pc" title="PC에서 로컬 파일 열기">${ic('folder', 'ic-sm')}<span>PC 파일 열기</span></button>
+          <button class="ide-btn" id="ide-open-folder" title="로컬 프로젝트 폴더 통째로 열기">${ic('folder', 'ic-sm')}<span>폴더 열기</span></button>
+          <button class="ide-btn" id="ide-open-pc" title="PC에서 로컬 파일 열기"><span>파일 열기</span></button>
           <button class="ide-btn" id="ide-save">${ic('save', 'ic-sm')}<span>저장 (Ctrl+S)</span></button>
           <button class="ide-btn" id="ide-save-as" title="PC에 다른 이름으로 저장">다른 이름으로 저장</button>
           <button class="ide-btn" id="ide-find-btn" title="찾기 및 바꾸기 (Ctrl+H)">${ic('search', 'ic-sm')}<span>찾기/바꾸기</span></button>
           <button class="ide-btn" id="ide-cmd" title="명령 팔레트 (Ctrl+Shift+P)"><span>명령</span></button>
           <button class="ide-btn" id="ide-to-us">${ic('puzzle', 'ic-sm')}<span>스크립트 등록</span></button>
-          <button class="ide-btn ide-btn-primary" id="ide-run">${ic('play', 'ic-sm')}<span>미리보기</span></button>
+          <button class="ide-btn ide-btn-primary" id="ide-run" title="코드 실행 / 미리보기 (F5)">${ic('play', 'ic-sm')}<span>${localRunnerLabel(activeName) ? '실행 (' + localRunnerLabel(activeName) + ')' : '미리보기'}</span></button>
           <button class="ide-btn" id="ide-toggle-pv">${ideState.showPreview ? '숨김' : '표시'}</button>
         </div>
       </div>
@@ -1273,7 +1298,7 @@ function renderCodeEditor(forceRebuild = false) {
       <div class="ide-main">
         <aside class="ide-side">
           <div class="ide-side-head">
-            <span>EXPLORER</span>
+            <span title="${esc(ideState.openFolder || '워크스페이스')}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(ideState.openFolder ? ideState.openFolder.split(/[\\/]/).filter(Boolean).pop() : 'EXPLORER')}</span>
             <button class="ide-btn" id="ide-new-file" style="height:22px;padding:0 7px;" title="새 파일">${ic('plus', 'ic-sm')}</button>
           </div>
           <div class="ide-files" id="ide-files">
@@ -1458,15 +1483,39 @@ function renderCodeEditor(forceRebuild = false) {
     }
   });
 
+  const runActiveCode = () => {
+    saveActive(true);
+    const runner = localRunnerLabel(activeName);
+    if (runner) {
+      if (!ideState.showPreview) {
+        ideState.showPreview = true;
+        renderCodeEditor(true);
+      }
+      const cb = document.getElementById('ide-console-body');
+      if (cb) cb.innerHTML = '';
+      appendConsoleLine(`▶ [${runner}] ${activeName} 컴파일 · 실행 중...`, 'ide-log-warn');
+      ideState.running = true;
+      post('code_run_local', {
+        name: activeName,
+        content: ta.value,
+        path: ideState.localPaths.get(activeName) || ''
+      });
+    } else {
+      refreshPreview();
+    }
+  };
+
   const openCommandPalette = () => {
     const cmds = [
+      { label: '로컬 프로젝트 폴더 열기', key: '', run: () => post('code_open_folder') },
       { label: 'PC에서 로컬 파일 열기', key: '', run: () => post('code_open_local_file') },
+      { label: '현재 코드 실행 (Rust/C/C++/Python/Node)', key: 'F5', run: runActiveCode },
       { label: '파일 저장', key: 'Ctrl+S', run: () => saveActive(false) },
       { label: '다른 이름으로 저장 (PC)', key: '', run: () => post('code_save_local_file', { path: '', name: activeName || 'code.txt', content: ta.value, save_as: true }) },
       { label: '찾기 및 바꾸기', key: 'Ctrl+H', run: () => toggleIdeFind(true) },
       { label: '새 워크스페이스 파일 만들기', key: '', run: () => document.getElementById('ide-new-file')?.click() },
-      { label: '미리보기 실행 / 새로고침', key: '', run: () => { saveActive(true); refreshPreview(); } },
-      { label: '미리보기 패널 표시/숨김', key: '', run: () => { ideState.showPreview = !ideState.showPreview; renderCodeEditor(true); } },
+      { label: 'HTML/CSS/JS 미리보기 새로고침', key: '', run: () => { saveActive(true); refreshPreview(); } },
+      { label: '미리보기 · 콘솔 패널 표시/숨김', key: '', run: () => { ideState.showPreview = !ideState.showPreview; renderCodeEditor(true); } },
       { label: '콘솔 출력 지우기', key: '', run: () => document.getElementById('ide-clear-log')?.click() },
       { label: '현재 파일을 사용자 스크립트로 등록', key: '', run: () => document.getElementById('ide-to-us')?.click() },
       { label: '워크스페이스 폴더 탐색기에서 열기', key: '', run: () => post('workspace_open_folder') },
@@ -1494,6 +1543,7 @@ function renderCodeEditor(forceRebuild = false) {
     setTimeout(() => cq.focus(), 10);
   };
 
+  document.getElementById('ide-open-folder').onclick = () => post('code_open_folder');
   document.getElementById('ide-open-pc').onclick = () => post('code_open_local_file');
   document.getElementById('ide-save').onclick = () => saveActive(false);
   document.getElementById('ide-save-as').onclick = () => {
@@ -1501,7 +1551,7 @@ function renderCodeEditor(forceRebuild = false) {
   };
   document.getElementById('ide-find-btn').onclick = () => toggleIdeFind(!ideState.findOpen);
   document.getElementById('ide-cmd').onclick = openCommandPalette;
-  document.getElementById('ide-run').onclick = () => { saveActive(true); refreshPreview(); };
+  document.getElementById('ide-run').onclick = runActiveCode;
   document.getElementById('ide-clear-log').onclick = () => {
     ideState.logs = [];
     document.getElementById('ide-console-body').innerHTML = '';
@@ -1676,7 +1726,16 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.2.1 (최신 · 기본 내장 페이지 완전 인메모리 렌더링 전환)</h2>
+        <h2>v2.3.0 (최신 · 전체 번역 · TTS · 로컬 코드 실행 · PDF · 스크랩북 · 탭 떼어내기/합치기)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>크롬 스타일 탭 떼어내기 &amp; 창 합치기</b>: 탭을 창 밖 빈 곳에 드래그하면 그 위치에 새 창으로 즉시 분리되고, 반대로 다른 CrBrowser 창 위로 끌어다 놓으면 실시간 하이라이트와 함께 두 창이 하나로 합쳐짐 (탭 우클릭 메뉴에서도 지원)<br>
+          • <b>페이지 전체 번역(원문 토글) &amp; 음성 읽기(TTS)</b>: 주소창 버튼 한 번으로 현재 웹페이지 전체를 비파괴 한국어 번역(원문 복원 지원) + 본문·읽기 모드 음성 듣기(재생/일시정지·이전/다음 문장·0.8x~2.0x 속도 조절)<br>
+          • <b><code>crbrowser://code</code> 로컬 컴파일·실행 &amp; 폴더 열기</b>: PC의 Rust(<code>rustc</code>)·C(<code>gcc/clang</code>)·C++(<code>g++</code>)·Python·Node.js를 자동 감지해 <code>F5</code>/실행 버튼 한 번으로 컴파일·실행 결과를 하단 콘솔에 출력 + 로컬 프로젝트 폴더 통째로 열기 지원<br>
+          • <b>원클릭 PDF 저장 &amp; 사이드 패널 웹 스크랩북 (Web Clipper)</b>: 현재 페이지를 배경 포함 PDF로 바로 저장(<code>PrintToPdf</code>) + 사이드 패널 스크랩북 탭과 우클릭 메뉴에서 웹 문장·링크·태그 원클릭 저장 및 검색
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.2.1 (기본 내장 페이지 완전 인메모리 렌더링 전환)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>새 탭 · 코드 에디터 · 설정 · 북마크 등 내장 페이지 빈 화면 완전 해결</b>: 가상 호스트(<code>cbrowser.example</code>)와 디스크 <code>app.html</code> 매핑을 전면 제거하고, 상단 UI와 동일한 <b>100% 인메모리 <code>NavigateToString</code> + 부트 데이터 내장 방식</b>으로 전환해 첫 프레임(0ms)부터 즉시 렌더링<br>
           • <b>프로세스 전용 브리지 토큰 보안 검증</b>: 인메모리 내장 페이지와 Rust 백엔드 간 통신을 프로세스별 고유 토큰으로 검증해 보안성 강화<br>
@@ -1877,6 +1936,36 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
       const stLeft = document.getElementById('ide-st-left');
       if (stLeft) stLeft.textContent = `${msg.path} · 저장됨`;
     }
+  } else if (msg.type === 'local_folder_opened') {
+    ideState.openFolder = msg.folder || '';
+    ideState.files.clear();
+    ideState.localPaths.clear();
+    ideState.dirty.clear();
+    ideState.openTabs = [];
+    ideState.userClosedAllTabs = false;
+    const files = Array.isArray(msg.files) ? msg.files : [];
+    for (const f of files) {
+      ideState.files.set(f.name, f.content || '');
+      ideState.localPaths.set(f.name, f.path || '');
+    }
+    ideState.activeFile = files.length > 0 ? files[0].name : null;
+    if (ideState.activeFile) ideState.openTabs.push(ideState.activeFile);
+    if (route === 'code') renderCodeEditor(true);
+  } else if (msg.type === 'code_run_result') {
+    ideState.running = false;
+    const body = document.getElementById('ide-console-body');
+    if (body) {
+      body.innerHTML = '';
+      const statusTxt = msg.ok
+        ? `✓ [${msg.runner}] ${msg.filename} 완료 (종료 코드 ${msg.exit_code} · ${msg.elapsed_ms}ms)`
+        : `✕ [${msg.runner}] ${msg.filename} 실패 (종료 코드 ${msg.exit_code} · ${msg.elapsed_ms}ms)`;
+      appendConsoleLine(statusTxt, msg.ok ? '' : 'ide-log-err');
+      if (msg.stdout) appendConsoleLine(msg.stdout);
+      if (msg.stderr) appendConsoleLine(msg.stderr, 'ide-log-err');
+      if (!msg.stdout && !msg.stderr && msg.ok) {
+        appendConsoleLine('(표준 출력 없음)', 'ide-log-warn');
+      }
+    }
   }
 });
 window.addEventListener('keydown', (e) => {
@@ -1888,6 +1977,9 @@ window.addEventListener('keydown', (e) => {
       bar.classList.add('show');
       setTimeout(() => document.getElementById('ide-f-q')?.focus(), 10);
     }
+  } else if (route === 'code' && e.key === 'F5') {
+    e.preventDefault();
+    document.getElementById('ide-run')?.click();
   }
 });
 if (data) {
