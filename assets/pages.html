@@ -1469,6 +1469,10 @@ function renderCodeEditor(forceRebuild = false) {
   const pv = document.getElementById('ide-pv');
   const stRight = document.getElementById('ide-st-right');
   const stLeft = document.getElementById('ide-st-left');
+  const stdinBox = document.getElementById('ide-stdin');
+  if (stdinBox) {
+    stdinBox.oninput = () => { ideState.stdinText = stdinBox.value; };
+  }
 
   let pvTimer = null;
   const refreshPreview = () => {
@@ -1844,7 +1848,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.4.0 (최신 · 세로 탭 · 작업 관리자 · 다운로드 속도/일시정지 · 북마크/IDE 완성도 업그레이드)</h2>
+        <h2>v2.4.1 (최신 · 다운로드 일시정지/재개 · 세로 탭 · 작업 관리자 6가지 버그 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>다운로드 일시정지(Pause) 시 중단·재개 불가 버그 수정</b>: WebView2 <code>USER_PAUSED</code> / <code>CanResume</code> 상태를 정확히 구분해 일시정지 후에도 COM 핸들을 유지하고 원클릭 재개가 완벽 동작하도록 수정<br>
+          • <b>세로 탭 우클릭 메뉴 좌표 &amp; 탭 떼어내기/합치기 수정</b>: 북마크바·찾기바 표시 상태에 맞춰 세로 탭 우클릭 메뉴 Y좌표를 정확히 계산하고, 세로 탭 모드에서도 탭을 바깥으로 끌어 새 창 분리 / 다른 창 합치기가 동작하도록 보강<br>
+          • <b>세로 탭 테마 배경 동기화 &amp; 작업 관리자 실시간 갱신</b>: 다크↔라이트 전환 시 세로 탭 사이드바 배경색 동기화, 메모리 최적화·절전 전환 직후 <code>crbrowser://tasks</code> 수치·배지 즉시 갱신, 코드 에디터 <code>STDIN</code> 입력값 파일 전환 시 유실 방지
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.4.0 (세로 탭 · 작업 관리자 · 다운로드 속도/일시정지 · 북마크/IDE 완성도 업그레이드)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>세로 탭(Vertical Tabs) &amp; 중복 탭 원클릭 정리</b>: 왼쪽 사이드 세로 탭 모드(접기/펼치기·실시간 탭 검색·탭 그룹·드래그 정렬) + 메뉴/우클릭/세로 탭에서 같은 URL 중복 탭 한 번에 정리<br>
           • <b>브라우저 작업 관리자 &amp; 메모리 모니터 (<code>crbrowser://tasks</code>, <code>Shift+Esc</code>)</b>: 실시간 CrBrowser + WebView2 RAM 사용량, 탭별 활성/절전 상태 확인, 개별 탭 이동·절전·종료 및 비활성 탭 전체 절전<br>

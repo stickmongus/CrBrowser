@@ -190,6 +190,8 @@ const CLOSE_SVG = '<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/
 let lastState = null;
 let filterText = '';
 let dragId = null;
+let dropInside = false;
+let lastPingMs = 0;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -289,12 +291,21 @@ function render(s) {
     };
     row.oncontextmenu = (e) => {
       e.preventDefault();
-      post({ type: 'open_tab_menu', id: t.id, x: Math.round(e.clientX + 6), y: Math.round(e.clientY + 86) });
+      post({ type: 'open_tab_menu', id: t.id, x: Math.round(e.clientX + 6), y: Math.round(e.clientY), from_vtabs: true });
     };
     row.ondragstart = (e) => {
       dragId = t.id;
+      dropInside = false;
+      lastPingMs = 0;
       e.dataTransfer.effectAllowed = 'move';
       try { e.dataTransfer.setData('text/plain', String(t.id)); } catch {}
+    };
+    row.ondrag = () => {
+      const now = Date.now();
+      if (dragId && now - lastPingMs >= 90) {
+        lastPingMs = now;
+        post({ type: 'tab_drag_move', id: dragId });
+      }
     };
     row.ondragover = (e) => {
       if (dragId && dragId !== t.id) {
@@ -305,19 +316,36 @@ function render(s) {
     row.ondragleave = () => row.classList.remove('drag-over');
     row.ondrop = (e) => {
       e.preventDefault();
+      e.stopPropagation();
       row.classList.remove('drag-over');
+      dropInside = true;
       if (dragId && dragId !== t.id) {
         post({ type: 'reorder_tab', from: dragId, to: t.id });
       }
-      dragId = null;
     };
     row.ondragend = () => {
+      const tid = dragId;
+      const wasInside = dropInside;
       dragId = null;
+      dropInside = false;
       list.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+      if (tid) {
+        post({ type: 'tab_drag_end', id: tid, dropped_inside: wasInside });
+      }
     };
     list.appendChild(row);
   }
 }
+
+document.getElementById('vt-list').addEventListener('dragover', (e) => {
+  if (dragId) e.preventDefault();
+});
+document.getElementById('vt-list').addEventListener('drop', (e) => {
+  if (dragId) {
+    e.preventDefault();
+    dropInside = true;
+  }
+});
 
 document.getElementById('vt-q').oninput = (e) => { filterText = e.target.value; render(lastState); };
 document.getElementById('btn-new').onclick = () => post({ type: 'new_tab', url: 'crbrowser://newtab' });

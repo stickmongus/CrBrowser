@@ -18,6 +18,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
@@ -279,9 +280,13 @@ fn sync_adblock_to_all_tabs(app: &BrowserApp) {
 fn apply_theme_to_all_webviews(app: &BrowserApp) {
     app.apply_window_theme();
     let ui_color = theme_bg_color(app);
-    for ctrl in [app.chrome_ctrl.borrow().clone(), app.popup_ctrl.borrow().clone()]
-        .into_iter()
-        .flatten()
+    for ctrl in [
+        app.chrome_ctrl.borrow().clone(),
+        app.vtabs_ctrl.borrow().clone(),
+        app.popup_ctrl.borrow().clone(),
+    ]
+    .into_iter()
+    .flatten()
     {
         if let Ok(c2) = ctrl.cast::<ICoreWebView2Controller2>() {
             unsafe {
@@ -1710,16 +1715,24 @@ fn configure_content_webview(
                     if let Some(op) = op_opt {
                         let mut state_val = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
                         let mut rec: i64 = 0;
+                        let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON(0);
+                        let mut can_resume = windows::Win32::Foundation::BOOL(0);
                         unsafe {
                             let _ = op.State(&mut state_val);
                             let _ = op.BytesReceived(&mut rec);
+                            let _ = op.InterruptReason(&mut reason);
+                            let _ = op.CanResume(&mut can_resume);
                         }
+                        let is_paused = state_val == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                            && (reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
+                                || can_resume.as_bool());
                         let new_state = if state_val == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                             "completed"
-                        } else if state_val == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                            "interrupted"
-                        } else {
+                        } else if is_paused || state_val == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS
+                        {
                             "in_progress"
+                        } else {
+                            "interrupted"
                         };
                         {
                             let mut st = app_s.state.borrow_mut();
@@ -1728,6 +1741,10 @@ fn configure_content_webview(
                                 d.received_bytes = rec.max(0) as u64;
                                 if d.state != "cancelled" {
                                     d.state = new_state.to_string();
+                                }
+                                d.paused = is_paused && d.state == "in_progress";
+                                if d.paused || new_state != "in_progress" {
+                                    d.speed_bps = 0;
                                 }
                                 fname = d.filename.clone();
                             }
@@ -1743,6 +1760,7 @@ fn configure_content_webview(
                         }
                         push_ui_state(&app_s);
                         broadcast_internal_pages(&app_s);
+                        refresh_downloads_popup_if_open(&app_s);
                     }
                     Ok(())
                 }));
@@ -3842,6 +3860,7 @@ fn optimize_memory_now(app: &Rc<BrowserApp>) {
         "success",
     );
     push_ui_state(app);
+    broadcast_internal_pages(app);
 }
 
 fn suspend_tab_wv(app: &Rc<BrowserApp>, tab_id: u64, wv: &ICoreWebView2) {
@@ -3853,6 +3872,7 @@ fn suspend_tab_wv(app: &Rc<BrowserApp>, tab_id: u64, wv: &ICoreWebView2) {
                     t.suspended = true;
                 }
                 push_ui_state(&app_c);
+                broadcast_internal_pages(&app_c);
             }
             Ok(())
         }));
@@ -4250,7 +4270,12 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 return;
             };
             let x = v["x"].as_i64().unwrap_or(100) as i32;
-            let y = v["y"].as_i64().unwrap_or(42) as i32;
+            let raw_y = v["y"].as_i64().unwrap_or(42) as i32;
+            let y = if v["from_vtabs"].as_bool().unwrap_or(false) {
+                app.state.borrow().chrome_height_logical() + raw_y
+            } else {
+                raw_y
+            };
             let has_other_win = !crate::window::find_other_crbrowser_windows(app.hwnd.get()).is_empty();
             let tab_info = {
                 let st = app.state.borrow();
@@ -6855,7 +6880,7 @@ fn merge_tab_into_window(
     };
     if !crate::window::send_merge_tab(target_hwnd, &json_str) {
         app.state.borrow_mut().set_toast(
-            "대상 창과 모드가 달라 합칠 수 없습니다 (일반↔시크릿 분리)",
+            "대상 창과 프로필/모드가 달라 합칠 수 없습니다",
             "warn",
         );
         push_ui_state(app);
@@ -6917,17 +6942,25 @@ fn handle_tab_drag_end(app: &Rc<BrowserApp>, tab_id: u64, dropped_inside: bool) 
         return;
     }
 
-    // 2. Check whether cursor left our own tabstrip (dragged outside window OR below tabstrip by >= 44px)
+    // 2. Check whether cursor left our own tabstrip (horizontal top bar OR left vertical sidebar)
     let mut rc = windows::Win32::Foundation::RECT::default();
     let self_hwnd = app.hwnd.get();
+    let vtabs_w = app.scale(app.state.borrow().vertical_tabs_width_logical());
     let outside_tabstrip = if unsafe {
         windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self_hwnd, &mut rc).is_ok()
     } {
-        let tabstrip_bottom = rc.top + app.scale(84);
-        pt.x < rc.left
-            || pt.x > rc.right
-            || pt.y < rc.top - 10
-            || pt.y > tabstrip_bottom
+        if vtabs_w > 0 {
+            pt.x < rc.left - 8
+                || pt.x > rc.left + vtabs_w + 24
+                || pt.y < rc.top - 10
+                || pt.y > rc.bottom + 8
+        } else {
+            let tabstrip_bottom = rc.top + app.scale(84);
+            pt.x < rc.left
+                || pt.x > rc.right
+                || pt.y < rc.top - 10
+                || pt.y > tabstrip_bottom
+        }
     } else {
         true
     };
