@@ -398,7 +398,7 @@
 <script>
 const post = (action, extra = {}) => window.chrome?.webview?.postMessage({ action, ...extra });
 function currentRoute() {
-  const h = (location.hash || '').replace(/^#\/?/, '').trim();
+  const h = (location.hash || '').replace(/^#\/?/, '').split('?')[0].trim();
   if (h) return h.toLowerCase();
   const p = location.pathname.replace(/^\/+/, '').replace(/^app\.html\/?/, '');
   return (p || 'newtab').toLowerCase();
@@ -409,6 +409,10 @@ let searchFilter = '';
 window.addEventListener('hashchange', () => {
   route = currentRoute();
   searchFilter = '';
+  if (route === 'code') {
+    ideState.mounted = false;
+    post('request_data', { route: 'code' });
+  }
   render();
 });
 
@@ -551,7 +555,7 @@ function renderNewTab() {
   };
 
   const grid = document.getElementById('dial-grid');
-  for (const item of data.speed_dial) {
+  for (const item of (data.speed_dial || [])) {
     const c = document.createElement('div');
     c.className = 'dial-card';
     const fav = favUrl(item.url);
@@ -1166,6 +1170,7 @@ window.addEventListener('message', (ev) => {
 
 function renderCodeEditor(forceRebuild = false) {
   document.title = '코드 에디터 (VS Code)';
+  const hadUsableFile = Boolean(ideState.activeFile && ideState.files.has(ideState.activeFile));
   const incoming = data.workspace_files || [];
   // Sync clean files from disk without clobbering dirty edits
   if (incoming.length > 0) {
@@ -1181,8 +1186,12 @@ function renderCodeEditor(forceRebuild = false) {
       }
     }
   }
+  // If workspace files just arrived for an empty mounted shell, force a rebuild so files & preview show immediately!
+  if (!hadUsableFile && ideState.files.size > 0) {
+    forceRebuild = true;
+  }
   // Never wipe the live editor DOM (preserves cursor, selection & scroll!) when background broadcasts arrive
-  if (ideState.mounted && !forceRebuild && document.getElementById('ide-ta')) {
+  if (ideState.mounted && !forceRebuild && document.getElementById('ide-ta') && ideState.activeFile && ideState.files.has(ideState.activeFile)) {
     return;
   }
   ideState.mounted = true;
@@ -1610,7 +1619,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.1.1 (최신 · 안정성 핫픽스)</h2>
+        <h2>v2.1.2 (최신 · 코드 에디터 및 내부 페이지 로딩 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>새 탭·설정·북마크에서 코드 에디터(<code>crbrowser://code</code>) 이동 시 빈 화면 수정</b>: 동일 문서 해시 전환(<code>hashchange</code>) 직후 워크스페이스 파일 도착 시 에디터·탐색기·미리보기가 즉시 재렌더링되도록 수정<br>
+          • <b>내부 페이지 캐시 무효화 (<code>?v=2.1.2</code>) &amp; 자동 재요청</b>: 업데이트 직후 기존 프로필의 구버전 캐시 <code>app.html</code>이 로드되는 현상을 원천 차단하고, 내부 탭 전환·분할 시 최신 데이터 자동 갱신<br>
+          • <b>레거시 홈 주소 정규화</b>: 구버전 <code>cbrowser://newtab</code> 주소를 <code>crbrowser://newtab</code>으로 자동 정규화
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.1.1</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>창 사라짐 · 백그라운드 좀비 프로세스 완전 해결</b>: 창 닫기(✕)·창 드래그·PC 파일 열기/저장·HTML 북마크 가져오기 대화상자를 WebView2 콜백 밖의 최상위 메시지 루프(<code>WM_APP_DEFERRED_ACTION</code>)로 안전하게 지연 실행<br>
           • <b>종료 시 WebView2 컨트롤러 완전 정리</b>: 종료 직전 모든 탭/팝업/상단바 컨트롤러를 순서대로 닫고 디스크 쓰기를 완료해 잔여 프로세스 없이 즉시 종료<br>
@@ -1742,7 +1759,9 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
     }
   }
 });
-post('request_data');
+post('request_data', { route });
+setTimeout(() => { if (!data) post('request_data', { route: currentRoute() }); }, 200);
+setTimeout(() => { if (!data) post('request_data', { route: currentRoute() }); }, 750);
 </script>
 </body>
 </html>

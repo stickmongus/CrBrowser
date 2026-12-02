@@ -638,9 +638,10 @@ pub fn create_tab(
     activate: bool,
     in_right_split: bool,
 ) -> u64 {
+    let normalized_url = pages::to_display_url(url);
     let tab_id = {
         let mut st = app.state.borrow_mut();
-        let id = st.alloc_tab(url.to_string(), title.to_string(), pinned);
+        let id = st.alloc_tab(normalized_url, title.to_string(), pinned);
         if in_right_split {
             st.right_tab_id = Some(id);
             st.active_pane = ActivePane::Right;
@@ -2394,6 +2395,20 @@ pub fn activate_tab(app: &Rc<BrowserApp>, tab_id: u64) {
         st.save_session();
     }
     ensure_tab_webview(app, tab_id);
+    // Refresh internal page data whenever switching back to an already-loaded internal tab
+    let refresh_internal = {
+        let st = app.state.borrow();
+        st.tab_by_id(tab_id).and_then(|t| {
+            if pages::is_internal_url(&t.url) {
+                Some((t.webview.clone()?, t.url.contains("crbrowser://code")))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((wv, is_code)) = refresh_internal {
+        push_internal_page_data(app, &wv, is_code);
+    }
     app.layout_webviews();
     app.update_window_title();
     push_ui_state(app);
@@ -2576,6 +2591,10 @@ pub fn navigate_tab(app: &Rc<BrowserApp>, tab_id: u64, display_url: &str) {
         let w = to_wide(&real_url);
         unsafe {
             let _ = wv.Navigate(PCWSTR(w.as_ptr()));
+        }
+        let norm = pages::to_display_url(display_url);
+        if pages::is_internal_url(&norm) {
+            push_internal_page_data(app, &wv, norm.contains("crbrowser://code"));
         }
     } else {
         ensure_tab_webview(app, tab_id);
@@ -3051,6 +3070,20 @@ fn open_tab_in_split(app: &Rc<BrowserApp>, tab_id: u64) {
         st.save_session();
     }
     ensure_tab_webview(app, tab_id);
+    // Refresh internal page data whenever switching back to an already-loaded internal tab
+    let refresh_internal = {
+        let st = app.state.borrow();
+        st.tab_by_id(tab_id).and_then(|t| {
+            if pages::is_internal_url(&t.url) {
+                Some((t.webview.clone()?, t.url.contains("crbrowser://code")))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((wv, is_code)) = refresh_internal {
+        push_internal_page_data(app, &wv, is_code);
+    }
     app.layout_webviews();
     app.update_window_title();
     push_ui_state(app);
@@ -4020,8 +4053,12 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
     let action = v["action"].as_str().unwrap_or("");
     match action {
         "request_data" => {
+            let req_is_code = v["route"].as_str() == Some("code");
             let target = app.state.borrow().tab_by_id(tab_id).and_then(|t| {
-                Some((t.webview.clone()?, t.url.contains("crbrowser://code")))
+                Some((
+                    t.webview.clone()?,
+                    req_is_code || t.url.contains("crbrowser://code"),
+                ))
             });
             if let Some((wv, is_code)) = target {
                 push_internal_page_data(app, &wv, is_code);

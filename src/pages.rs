@@ -14,7 +14,8 @@ pub fn to_webview_url(display_url: &str) -> String {
     {
         let route = rest.trim_matches('/');
         let route = if route.is_empty() { "newtab" } else { route };
-        return format!("{INTERNAL_HOST}/app.html#{route}");
+        let ver = crate::updater::APP_VERSION;
+        return format!("{INTERNAL_HOST}/app.html?v={ver}#{route}");
     }
     trimmed.to_string()
 }
@@ -24,7 +25,9 @@ pub fn to_display_url(webview_url: &str) -> String {
         let route = if let Some((_, hash)) = rest.split_once('#') {
             hash.trim_start_matches('/')
         } else {
-            rest.trim_start_matches('/')
+            let no_query = rest.split('?').next().unwrap_or(rest);
+            no_query
+                .trim_start_matches('/')
                 .trim_start_matches("app.html")
                 .trim_start_matches('/')
         };
