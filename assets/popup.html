@@ -380,6 +380,8 @@ const ICONS = {
   qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M18 18h3v3h-3z"/><path d="M14 20h2"/>',
   filePdf: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 15h1a2 2 0 0 0 0-4H9v6"/>',
   clip: '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/>',
+  folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+  edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/>',
   sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/>',
   command: '<path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/>',
   lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
@@ -1392,6 +1394,119 @@ function renderProfile(d) {
   root.querySelector('#np-name').onkeydown = (e) => { if (e.key === 'Enter') doCreate(); };
 }
 
+/* Chrome-style Star Bookmark Editor Popover */
+function renderBookmarkEditor(d) {
+  root.innerHTML = '';
+  const bm = d.bookmark || {};
+  const folders = d.folders || [];
+  const curFolder = (bm.folder || '').trim();
+  root.innerHTML = `
+    <div style="padding:10px 12px;display:flex;flex-direction:column;gap:9px;">
+      <div class="card-head" style="padding:0;">
+        <div class="card-title">${svg('star')}<span>${d.newly_added ? '북마크가 추가되었습니다' : '북마크 편집'}</span></div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;">
+        <label style="font-size:11px;color:var(--muted);">이름</label>
+        <input class="grp-inp" id="bme-title" value="${esc(bm.title || '')}" placeholder="북마크 이름">
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;">
+        <label style="font-size:11px;color:var(--muted);">주소 (URL)</label>
+        <input class="grp-inp" id="bme-url" value="${esc(bm.url || '')}" placeholder="https://...">
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;">
+        <label style="font-size:11px;color:var(--muted);">폴더</label>
+        <select class="perm-sel" id="bme-folder-sel" style="height:30px;width:100%;">
+          <option value="" ${!curFolder ? 'selected' : ''}>북마크바 (최상위)</option>
+          ${folders.map(f => `<option value="${esc(f)}" ${curFolder === f ? 'selected' : ''}>${esc(f)}</option>`).join('')}
+          <option value="__new__">+ 새 폴더 만들기...</option>
+        </select>
+        <input class="grp-inp" id="bme-folder-new" placeholder="새 폴더 이름 (예: 개발, 뉴스)" style="display:none;margin-top:4px;">
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;gap:6px;">
+        <button class="btn-ui btn-ui-ghost" id="bme-del" style="color:var(--danger);">삭제</button>
+        <div style="display:flex;gap:6px;">
+          <button class="btn-ui btn-ui-ghost" id="bme-mgr">관리자</button>
+          <button class="btn-ui btn-ui-primary" id="bme-save">완료</button>
+        </div>
+      </div>
+    </div>
+  `;
+  const sel = root.querySelector('#bme-folder-sel');
+  const newInp = root.querySelector('#bme-folder-new');
+  sel.onchange = () => {
+    const isNew = sel.value === '__new__';
+    newInp.style.display = isNew ? 'block' : 'none';
+    if (isNew) newInp.focus();
+  };
+  const doSave = () => {
+    const folder = sel.value === '__new__' ? newInp.value.trim() : sel.value;
+    send('popup_edit_bookmark', {
+      id: bm.id,
+      title: root.querySelector('#bme-title').value.trim(),
+      url: root.querySelector('#bme-url').value.trim(),
+      folder
+    });
+  };
+  root.querySelector('#bme-save').onclick = doSave;
+  root.querySelector('#bme-title').onkeydown = (e) => { if (e.key === 'Enter') doSave(); };
+  newInp.onkeydown = (e) => { if (e.key === 'Enter') doSave(); };
+  root.querySelector('#bme-del').onclick = () => send('popup_delete_bookmark', { id: bm.id });
+  root.querySelector('#bme-mgr').onclick = () => send('open_bookmarks');
+  setTimeout(() => {
+    const t = root.querySelector('#bme-title');
+    if (t) { t.focus(); t.select(); }
+  }, 15);
+}
+
+/* Bookmark Bar Folder Dropdown */
+function renderBookmarkFolder(d) {
+  root.innerHTML = '';
+  const items = d.items || [];
+  const head = document.createElement('div');
+  head.className = 'card-head';
+  head.innerHTML = `<div class="card-title">${svg('folder')}<span>${esc(d.folder || '폴더')} (${items.length})</span></div><button class="mini-btn" id="bmf-all">모두 열기</button>`;
+  root.appendChild(head);
+  head.querySelector('#bmf-all').onclick = () => send('open_bookmark_folder_all', { folder: d.folder });
+  root.appendChild(sep());
+  if (!items.length) {
+    const em = document.createElement('div');
+    em.className = 'empty';
+    em.textContent = '폴더에 북마크가 없습니다.';
+    root.appendChild(em);
+    return;
+  }
+  for (const bm of items) {
+    const b = document.createElement('button');
+    b.className = 'item';
+    b.innerHTML = `<span class="item-left"><span class="item-icon">${svg('star')}</span><span style="min-width:0;flex:1;"><div class="omni-title">${esc(bm.title)}</div><div class="omni-url">${esc(bm.url)}</div></span></span>`;
+    b.onclick = () => send('side_open_url', { url: bm.url, new_tab: false });
+    b.onmousedown = (e) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        send('side_open_url', { url: bm.url, new_tab: true });
+      }
+    };
+    root.appendChild(b);
+  }
+}
+
+/* Safe Bookmark Bar Right-Click Context Menu */
+function renderBookmarkMenu(d) {
+  root.innerHTML = '';
+  const bm = d.bookmark || {};
+  root.appendChild(menuItem('ext', '새 탭에서 열기', '', 'side_open_url', { url: bm.url, new_tab: true }));
+  root.appendChild(menuItem('edit', '북마크 편집 (이름 · 폴더)', '', 'popup_open_bookmark_editor_by_id', { id: bm.id }));
+  const copyBtn = menuItem('copy', 'URL 복사', '', 'close_popup');
+  copyBtn.onclick = () => {
+    try { navigator.clipboard.writeText(bm.url || ''); } catch {}
+    send('copy_toast', { message: '북마크 주소가 복사되었습니다' });
+    send('close_popup');
+  };
+  root.appendChild(copyBtn);
+  root.appendChild(sep());
+  root.appendChild(menuItem('trash', '북마크 삭제', '', 'popup_delete_bookmark', { id: bm.id }, true));
+}
+
 window.chrome?.webview?.addEventListener('message', (ev) => {
   const data = ev.data;
   if (!data) return;
@@ -1418,6 +1533,9 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   else if (data.kind === 'side_panel') renderSidePanel(data);
   else if (data.kind === 'site_info') renderSiteInfo(data);
   else if (data.kind === 'profile') renderProfile(data);
+  else if (data.kind === 'bookmark_editor') renderBookmarkEditor(data);
+  else if (data.kind === 'bookmark_folder') renderBookmarkFolder(data);
+  else if (data.kind === 'bookmark_menu') renderBookmarkMenu(data);
 });
 
 window.addEventListener('blur', () => {

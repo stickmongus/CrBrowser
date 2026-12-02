@@ -30,6 +30,9 @@ pub enum PopupKind {
     SidePanel,
     SiteInfo,
     Profile,
+    BookmarkEditor,
+    BookmarkFolder,
+    BookmarkMenu,
 }
 
 pub struct Tab {

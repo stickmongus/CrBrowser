@@ -12,7 +12,7 @@ use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Controller2, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
-    ICoreWebView2Environment, ICoreWebView2Environment9,
+    ICoreWebView2Environment, ICoreWebView2Environment6, ICoreWebView2Environment9,
     ICoreWebView2EnvironmentOptions, ICoreWebView2Profile2, ICoreWebView2Settings2,
     ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_2,
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8, COREWEBVIEW2_COLOR,
@@ -3279,33 +3279,7 @@ fn search_selected_text(app: &Rc<BrowserApp>) {
 }
 
 fn toggle_current_bookmark(app: &Rc<BrowserApp>) {
-    let added = {
-        let mut st = app.state.borrow_mut();
-        let Some((title, url)) = st
-            .focused_tab()
-            .map(|t| (t.title.clone(), t.url.clone()))
-        else {
-            return;
-        };
-        if pages::is_internal_url(&url) {
-            st.set_toast("내부 페이지는 북마크할 수 없습니다", "info");
-            None
-        } else {
-            let now_bm = st.storage.toggle_bookmark(&title, &url);
-            st.set_toast(
-                if now_bm {
-                    "북마크에 추가되었습니다"
-                } else {
-                    "북마크에서 삭제되었습니다"
-                },
-                "success",
-            );
-            Some(now_bm)
-        }
-    };
-    let _ = added;
-    push_ui_state(app);
-    broadcast_internal_pages(app);
+    open_bookmark_editor_popup(app, None);
 }
 
 fn toggle_bookmark_bar(app: &Rc<BrowserApp>) {
@@ -3927,6 +3901,33 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             navigate_active(app, &home);
         }
         "toggle_bookmark" => toggle_current_bookmark(app),
+        "open_bookmark_editor_popup" => {
+            let x = v["x"].as_i64().unwrap_or(760) as i32;
+            let y = v["y"].as_i64().unwrap_or(82) as i32;
+            open_bookmark_editor_popup(app, Some((x, y)));
+        }
+        "open_bookmark_folder_popup" => {
+            if let Some(folder) = v["folder"].as_str() {
+                let x = v["x"].as_i64().unwrap_or(80) as i32;
+                let y = v["y"].as_i64().unwrap_or(114) as i32;
+                open_bookmark_folder_popup(app, folder, x, y);
+            }
+        }
+        "open_bookmark_menu" => {
+            if let Some(id) = v["id"].as_str() {
+                let x = v["x"].as_i64().unwrap_or(120) as i32;
+                let y = v["y"].as_i64().unwrap_or(114) as i32;
+                open_bookmark_menu(app, id, x, y);
+            }
+        }
+        "reorder_bookmark" => {
+            if let (Some(from), Some(to)) = (v["from"].as_str(), v["to"].as_str()) {
+                if app.state.borrow_mut().storage.reorder_bookmark(from, to) {
+                    push_ui_state(app);
+                    broadcast_internal_pages(app);
+                }
+            }
+        }
         "open_bookmark" => {
             if let Some(url) = v["url"].as_str() {
                 let new_tab = v["new_tab"].as_bool().unwrap_or(false);
@@ -4316,6 +4317,51 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 }
                 push_ui_state(app);
                 refresh_side_panel_if_open(app, "scraps");
+            }
+        }
+        "popup_edit_bookmark" => {
+            if let Some(id) = v["id"].as_str() {
+                let title = v["title"].as_str().unwrap_or("").trim().to_string();
+                let url = v["url"].as_str().unwrap_or("").trim().to_string();
+                let folder = v["folder"].as_str().unwrap_or("").trim().to_string();
+                {
+                    let mut st = app.state.borrow_mut();
+                    if let Some(b) = st.storage.bookmarks.iter_mut().find(|b| b.id == id) {
+                        if !title.is_empty() {
+                            b.title = title;
+                        }
+                        if !url.is_empty() {
+                            b.url = url;
+                        }
+                        b.folder = folder;
+                    }
+                    st.storage.save_bookmarks();
+                    st.set_toast("북마크가 저장되었습니다", "success");
+                }
+                push_ui_state(app);
+                broadcast_internal_pages(app);
+            }
+        }
+        "popup_delete_bookmark" => {
+            if let Some(id) = v["id"].as_str() {
+                {
+                    let mut st = app.state.borrow_mut();
+                    st.storage.bookmarks.retain(|b| b.id != id);
+                    st.storage.save_bookmarks();
+                    st.set_toast("북마크가 삭제되었습니다", "info");
+                }
+                push_ui_state(app);
+                broadcast_internal_pages(app);
+            }
+        }
+        "popup_open_bookmark_editor_by_id" => {
+            if let Some(id) = v["id"].as_str() {
+                open_bookmark_editor_by_id(app, id);
+            }
+        }
+        "open_bookmark_folder_all" => {
+            if let Some(folder) = v["folder"].as_str() {
+                open_all_bookmarks_in_folder(app, folder);
             }
         }
         "open_qr_popup" => open_qr_popup(app, None),
@@ -4838,6 +4884,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
         "add_bookmark" => {
             let title = v["title"].as_str().unwrap_or("").trim().to_string();
             let raw_url = v["url"].as_str().unwrap_or("").trim().to_string();
+            let folder = v["folder"].as_str().unwrap_or("").trim().to_string();
             if !raw_url.is_empty() {
                 let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
                     raw_url
@@ -4849,6 +4896,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     id: new_id(),
                     title: if title.is_empty() { url.clone() } else { title },
                     url,
+                    folder,
                     created_at: now_millis(),
                 });
                 st.storage.save_bookmarks();
@@ -4860,6 +4908,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             if let Some(id) = v["id"].as_str() {
                 let title = v["title"].as_str().unwrap_or("").trim().to_string();
                 let url = v["url"].as_str().unwrap_or("").trim().to_string();
+                let folder = v["folder"].as_str().map(|s| s.trim().to_string());
                 let mut st = app.state.borrow_mut();
                 if let Some(b) = st.storage.bookmarks.iter_mut().find(|b| b.id == id) {
                     if !title.is_empty() {
@@ -4868,11 +4917,33 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     if !url.is_empty() {
                         b.url = url;
                     }
+                    if let Some(f) = folder {
+                        b.folder = f;
+                    }
                 }
                 st.storage.save_bookmarks();
+                st.set_toast("북마크가 수정되었습니다", "success");
             }
             push_ui_state(app);
             broadcast_internal_pages(app);
+        }
+        "dedupe_bookmarks" => {
+            let removed = app.state.borrow_mut().storage.dedupe_bookmarks();
+            {
+                let mut st = app.state.borrow_mut();
+                if removed > 0 {
+                    st.set_toast(format!("중복 북마크 {removed}개를 정리했습니다"), "success");
+                } else {
+                    st.set_toast("중복된 북마크가 없습니다", "info");
+                }
+            }
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+        }
+        "open_bookmark_folder_all" => {
+            if let Some(folder) = v["folder"].as_str() {
+                open_all_bookmarks_in_folder(app, folder);
+            }
         }
         "delete_bookmark" => {
             if let Some(id) = v["id"].as_str() {
@@ -6223,8 +6294,23 @@ fn save_page_pdf_to_path(app: &Rc<BrowserApp>, tab_id: u64, path: std::path::Pat
         }
         Ok(())
     }));
+    let print_settings = app
+        .env
+        .borrow()
+        .as_ref()
+        .and_then(|env| env.cast::<ICoreWebView2Environment6>().ok())
+        .and_then(|env6| unsafe { env6.CreatePrintSettings().ok() });
+    if let Some(ref ps) = print_settings {
+        unsafe {
+            let _ = ps.SetShouldPrintBackgrounds(true);
+        }
+    }
     unsafe {
-        let _ = wv7.PrintToPdf(PCWSTR(path_w.as_ptr()), None, &handler);
+        let _ = wv7.PrintToPdf(
+            PCWSTR(path_w.as_ptr()),
+            print_settings.as_ref(),
+            &handler,
+        );
     }
 }
 
@@ -6328,14 +6414,46 @@ fn detach_tab_to_new_window(app: &Rc<BrowserApp>, tab_id: u64, pos: Option<(i32,
     };
     if tab_count <= 1 {
         if let Some((px, py)) = pos {
-            // Single-tab window dragged to empty space: smoothly move this window to drop point!
+            // Single-tab window dragged to empty space: restore if maximized, then move safely inside monitor!
             let hwnd = app.hwnd.get();
             unsafe {
+                if windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                    );
+                }
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc);
+                let w = (rc.right - rc.left).max(520);
+                let h = (rc.bottom - rc.top).max(380);
+                let mut nx = px - 160;
+                let mut ny = py - 24;
+                let probe = windows::Win32::Foundation::RECT {
+                    left: nx,
+                    top: ny,
+                    right: nx + w,
+                    bottom: ny + h,
+                };
+                let mon = windows::Win32::Graphics::Gdi::MonitorFromRect(
+                    &probe,
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                );
+                let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+                    cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>()
+                        as u32,
+                    ..Default::default()
+                };
+                if windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let work = mi.rcWork;
+                    nx = nx.clamp(work.left, (work.right - w).max(work.left));
+                    ny = ny.clamp(work.top, (work.bottom - h).max(work.top));
+                }
                 let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                     hwnd,
                     windows::Win32::Foundation::HWND::default(),
-                    px - 160,
-                    py - 24,
+                    nx,
+                    ny,
                     0,
                     0,
                     windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
@@ -6351,7 +6469,13 @@ fn detach_tab_to_new_window(app: &Rc<BrowserApp>, tab_id: u64, pos: Option<(i32,
         return;
     }
     app.spawn_new_window_at(incognito, Some(&tab_url), pos);
+    let prev_closed = app.state.borrow().closed_tabs.len();
     close_tab(app, tab_id);
+    // Moved tab is NOT closed — don't pollute Ctrl+Shift+T reopen stack!
+    let mut st = app.state.borrow_mut();
+    if st.closed_tabs.len() > prev_closed {
+        st.closed_tabs.pop();
+    }
 }
 
 fn merge_tab_into_window(
@@ -6390,10 +6514,15 @@ fn merge_tab_into_window(
         // Last tab moved into target window -> close this window cleanly to finish merge!
         app.post_deferred(DeferredAction::CloseWindow);
     } else {
+        let prev_closed = app.state.borrow().closed_tabs.len();
         close_tab(app, tab_id);
-        app.state
-            .borrow_mut()
-            .set_toast("탭을 다른 창으로 합쳤습니다", "success");
+        {
+            let mut st = app.state.borrow_mut();
+            if st.closed_tabs.len() > prev_closed {
+                st.closed_tabs.pop();
+            }
+            st.set_toast("탭을 다른 창으로 합쳤습니다", "success");
+        }
         push_ui_state(app);
     }
     true
@@ -6454,4 +6583,174 @@ fn handle_tab_drag_end(app: &Rc<BrowserApp>, tab_id: u64, dropped_inside: bool) 
     if outside_tabstrip {
         detach_tab_to_new_window(app, tab_id, Some((pt.x, pt.y)));
     }
+}
+
+fn open_bookmark_editor_popup(app: &Rc<BrowserApp>, anchor: Option<(i32, i32)>) {
+    if app.state.borrow().popup_kind == PopupKind::BookmarkEditor {
+        app.hide_popup();
+        return;
+    }
+    let ensured = {
+        let mut st = app.state.borrow_mut();
+        let Some((title, url)) = st
+            .focused_tab()
+            .map(|t| (t.title.clone(), t.url.clone()))
+        else {
+            return;
+        };
+        if pages::is_internal_url(&url) {
+            st.set_toast("내부 페이지는 북마크할 수 없습니다", "info");
+            None
+        } else {
+            let res = st.storage.ensure_bookmarked(&title, &url);
+            res.map(|(bm, newly_added)| {
+                let folders = st.storage.bookmark_folders();
+                let theme = st.storage.settings.theme.clone();
+                let accent = st.storage.settings.accent_color.clone();
+                (bm, newly_added, folders, theme, accent)
+            })
+        }
+    };
+    let Some((bm, newly_added, folders, theme, accent)) = ensured else {
+        push_ui_state(app);
+        return;
+    };
+    if newly_added {
+        push_ui_state(app);
+        broadcast_internal_pages(app);
+    }
+    let (cw, _) = app.client_logical_size();
+    let pw = 320;
+    let ph = 310;
+    let (x, y) = match anchor {
+        Some((ax, ay)) => ((ax - pw + 24).max(12), ay),
+        None => ((cw - pw - 28).max(12), 86),
+    };
+    let payload = json!({
+        "kind": "bookmark_editor",
+        "bookmark": bm,
+        "newly_added": newly_added,
+        "folders": folders,
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::BookmarkEditor, x, y, pw, ph, false, &s);
+    }
+}
+
+fn open_bookmark_editor_by_id(app: &BrowserApp, id: &str) {
+    let info = {
+        let st = app.state.borrow();
+        st.storage.bookmarks.iter().find(|b| b.id == id).cloned().map(|bm| {
+            (
+                bm,
+                st.storage.bookmark_folders(),
+                st.storage.settings.theme.clone(),
+                st.storage.settings.accent_color.clone(),
+            )
+        })
+    };
+    let Some((bm, folders, theme, accent)) = info else {
+        return;
+    };
+    let (cw, _) = app.client_logical_size();
+    let pw = 320;
+    let ph = 310;
+    let x = ((cw - pw) / 2).max(16);
+    let y = 104;
+    let payload = json!({
+        "kind": "bookmark_editor",
+        "bookmark": bm,
+        "newly_added": false,
+        "folders": folders,
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::BookmarkEditor, x, y, pw, ph, false, &s);
+    }
+}
+
+fn open_bookmark_folder_popup(app: &BrowserApp, folder: &str, x: i32, y: i32) {
+    if app.state.borrow().popup_kind == PopupKind::BookmarkFolder {
+        app.hide_popup();
+        return;
+    }
+    let (items, theme, accent): (Vec<Bookmark>, String, String) = {
+        let st = app.state.borrow();
+        let list = st
+            .storage
+            .bookmarks
+            .iter()
+            .filter(|b| b.folder.trim() == folder.trim())
+            .cloned()
+            .collect();
+        (
+            list,
+            st.storage.settings.theme.clone(),
+            st.storage.settings.accent_color.clone(),
+        )
+    };
+    let pw = 300;
+    let ph = (78 + items.len() * 44).clamp(130, 420) as i32;
+    let payload = json!({
+        "kind": "bookmark_folder",
+        "folder": folder,
+        "items": items,
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::BookmarkFolder, x, y, pw, ph, false, &s);
+    }
+}
+
+fn open_bookmark_menu(app: &BrowserApp, id: &str, x: i32, y: i32) {
+    let info = {
+        let st = app.state.borrow();
+        st.storage.bookmarks.iter().find(|b| b.id == id).cloned().map(|bm| {
+            (
+                bm,
+                st.storage.settings.theme.clone(),
+                st.storage.settings.accent_color.clone(),
+            )
+        })
+    };
+    let Some((bm, theme, accent)) = info else {
+        return;
+    };
+    let payload = json!({
+        "kind": "bookmark_menu",
+        "bookmark": bm,
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::BookmarkMenu, x, y, 220, 168, false, &s);
+    }
+}
+
+fn open_all_bookmarks_in_folder(app: &Rc<BrowserApp>, folder: &str) {
+    let urls: Vec<(String, String)> = {
+        let st = app.state.borrow();
+        st.storage
+            .bookmarks
+            .iter()
+            .filter(|b| b.folder.trim() == folder.trim())
+            .take(15)
+            .map(|b| (b.url.clone(), b.title.clone()))
+            .collect()
+    };
+    if urls.is_empty() {
+        return;
+    }
+    let count = urls.len();
+    for (idx, (u, t)) in urls.into_iter().enumerate() {
+        create_tab(app, &u, &t, false, idx == 0, false);
+    }
+    app.state
+        .borrow_mut()
+        .set_toast(format!("'{folder}' 폴더의 북마크 {count}개를 열었습니다"), "info");
+    push_ui_state(app);
 }

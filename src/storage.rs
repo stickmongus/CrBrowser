@@ -120,6 +120,8 @@ pub struct Bookmark {
     pub id: String,
     pub title: String,
     pub url: String,
+    #[serde(default)]
+    pub folder: String,
     pub created_at: u64,
 }
 
@@ -338,6 +340,7 @@ impl Storage {
                             id: new_id(),
                             title: title.trim().to_string(),
                             url: url.trim().to_string(),
+                            folder: String::new(),
                             created_at: now_millis(),
                         });
                     }
@@ -475,8 +478,13 @@ impl Storage {
         let root: serde_json::Value =
             serde_json::from_str(&text).map_err(|_| "북마크 JSON 파싱 실패".to_string())?;
 
-        let mut collected: Vec<(String, String)> = Vec::new();
-        fn walk(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+        let mut collected: Vec<(String, String, String)> = Vec::new();
+        fn walk(
+            node: &serde_json::Value,
+            folder: &str,
+            depth: usize,
+            out: &mut Vec<(String, String, String)>,
+        ) {
             if let Some(t) = node.get("type").and_then(|v| v.as_str()) {
                 if t == "url" {
                     if let Some(u) = node.get("url").and_then(|v| v.as_str()) {
@@ -487,32 +495,46 @@ impl Storage {
                                 .unwrap_or(u)
                                 .trim()
                                 .to_string();
-                            out.push((if name.is_empty() { u.to_string() } else { name }, u.to_string()));
+                            out.push((
+                                if name.is_empty() { u.to_string() } else { name },
+                                u.to_string(),
+                                folder.to_string(),
+                            ));
                         }
                     }
                     return;
                 }
             }
+            let next_folder = if depth >= 1 {
+                node.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(folder)
+            } else {
+                ""
+            };
             if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
                 for ch in children {
-                    walk(ch, out);
+                    walk(ch, next_folder, depth + 1, out);
                 }
             }
         }
 
         if let Some(roots) = root.get("roots").and_then(|v| v.as_object()) {
             for (_, v) in roots {
-                walk(v, &mut collected);
+                walk(v, "", 0, &mut collected);
             }
         }
         let mut added = 0usize;
         let now = now_millis();
-        for (title, url) in collected {
+        for (title, url, folder) in collected {
             if !self.bookmarks.iter().any(|b| b.url == url) {
                 self.bookmarks.push(Bookmark {
                     id: new_id(),
                     title,
                     url,
+                    folder,
                     created_at: now,
                 });
                 added += 1;
@@ -572,6 +594,7 @@ impl Storage {
                         id: new_id(),
                         title,
                         url: url_val.to_string(),
+                        folder: String::new(),
                         created_at: now,
                     });
                     added += 1;
@@ -597,19 +620,37 @@ impl Storage {
              <H1>CrBrowser Bookmarks</H1>\n\
              <DL><p>\n",
         );
-        for b in &self.bookmarks {
+        let esc_html = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        for b in self.bookmarks.iter().filter(|b| b.folder.trim().is_empty()) {
             let u = b
                 .url
                 .replace('&', "&amp;")
                 .replace('"', "&quot;")
                 .replace('<', "&lt;");
-            let t = b
-                .title
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
+            let t = esc_html(&b.title);
             let ts = b.created_at / 1000;
             out.push_str(&format!("    <DT><A HREF=\"{u}\" ADD_DATE=\"{ts}\">{t}</A>\n"));
+        }
+        for folder in self.bookmark_folders() {
+            let f_esc = esc_html(&folder);
+            out.push_str(&format!("    <DT><H3>{f_esc}</H3>\n    <DL><p>\n"));
+            for b in self.bookmarks.iter().filter(|b| b.folder.trim() == folder) {
+                let u = b
+                    .url
+                    .replace('&', "&amp;")
+                    .replace('"', "&quot;")
+                    .replace('<', "&lt;");
+                let t = esc_html(&b.title);
+                let ts = b.created_at / 1000;
+                out.push_str(&format!(
+                    "        <DT><A HREF=\"{u}\" ADD_DATE=\"{ts}\">{t}</A>\n"
+                ));
+            }
+            out.push_str("    </DL><p>\n");
         }
         out.push_str("</DL><p>\n");
         fs::write(&path, out).map_err(|e| e.to_string())?;
@@ -791,32 +832,73 @@ impl Storage {
         self.bookmarks.iter().any(|b| b.url == url)
     }
 
-    pub fn toggle_bookmark(&mut self, title: &str, url: &str) -> bool {
+    pub fn bookmark_folders(&self) -> Vec<String> {
+        let mut folders: Vec<String> = Vec::new();
+        for b in &self.bookmarks {
+            let f = b.folder.trim();
+            if !f.is_empty() && !folders.iter().any(|x| x == f) {
+                folders.push(f.to_string());
+            }
+        }
+        folders
+    }
+
+    pub fn ensure_bookmarked(&mut self, title: &str, url: &str) -> Option<(Bookmark, bool)> {
         if url.is_empty()
             || url.starts_with("crbrowser://")
             || url.starts_with("cbrowser://")
             || url.starts_with("https://cbrowser.example")
         {
+            return None;
+        }
+        if let Some(existing) = self.bookmarks.iter().find(|b| b.url == url) {
+            return Some((existing.clone(), false));
+        }
+        let bm = Bookmark {
+            id: new_id(),
+            title: if title.trim().is_empty() {
+                url.to_string()
+            } else {
+                title.to_string()
+            },
+            url: url.to_string(),
+            folder: String::new(),
+            created_at: now_millis(),
+        };
+        self.bookmarks.push(bm.clone());
+        self.save_bookmarks();
+        Some((bm, true))
+    }
+
+    pub fn reorder_bookmark(&mut self, from_id: &str, to_id: &str) -> bool {
+        if from_id == to_id {
             return false;
         }
-        if let Some(idx) = self.bookmarks.iter().position(|b| b.url == url) {
-            self.bookmarks.remove(idx);
+        let Some(from_idx) = self.bookmarks.iter().position(|b| b.id == from_id) else {
+            return false;
+        };
+        let Some(to_idx) = self.bookmarks.iter().position(|b| b.id == to_id) else {
+            return false;
+        };
+        let item = self.bookmarks.remove(from_idx);
+        let insert_idx = to_idx.min(self.bookmarks.len());
+        self.bookmarks.insert(insert_idx, item);
+        self.save_bookmarks();
+        true
+    }
+
+    pub fn dedupe_bookmarks(&mut self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let before = self.bookmarks.len();
+        self.bookmarks.retain(|b| {
+            let key = b.url.trim().trim_end_matches('/').to_ascii_lowercase();
+            seen.insert(key)
+        });
+        let removed = before.saturating_sub(self.bookmarks.len());
+        if removed > 0 {
             self.save_bookmarks();
-            false
-        } else {
-            self.bookmarks.push(Bookmark {
-                id: new_id(),
-                title: if title.trim().is_empty() {
-                    url.to_string()
-                } else {
-                    title.to_string()
-                },
-                url: url.to_string(),
-                created_at: now_millis(),
-            });
-            self.save_bookmarks();
-            true
         }
+        removed
     }
 
     pub fn cleanup_incognito(&self) {
@@ -829,10 +911,10 @@ impl Storage {
 fn default_bookmarks() -> Vec<Bookmark> {
     let now = now_millis();
     vec![
-        Bookmark { id: "bm_google".into(), title: "Google".into(), url: "https://www.google.com".into(), created_at: now },
-        Bookmark { id: "bm_youtube".into(), title: "YouTube".into(), url: "https://www.youtube.com".into(), created_at: now },
-        Bookmark { id: "bm_naver".into(), title: "Naver".into(), url: "https://www.naver.com".into(), created_at: now },
-        Bookmark { id: "bm_github".into(), title: "GitHub".into(), url: "https://github.com".into(), created_at: now },
+        Bookmark { id: "bm_google".into(), title: "Google".into(), url: "https://www.google.com".into(), folder: String::new(), created_at: now },
+        Bookmark { id: "bm_youtube".into(), title: "YouTube".into(), url: "https://www.youtube.com".into(), folder: String::new(), created_at: now },
+        Bookmark { id: "bm_naver".into(), title: "Naver".into(), url: "https://www.naver.com".into(), folder: String::new(), created_at: now },
+        Bookmark { id: "bm_github".into(), title: "GitHub".into(), url: "https://github.com".into(), folder: String::new(), created_at: now },
     ]
 }
 

@@ -441,6 +441,8 @@
     box-shadow: 0 4px 16px rgba(0,0,0,0.4);
   }
   #merge-hint.show { display: inline-flex; align-items: center; }
+  .bm-item.bm-folder svg { width: 13px; height: 13px; stroke: var(--accent); fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+  .bm-item.bm-drag-over { box-shadow: inset 2px 0 0 var(--accent); }
 </style>
 </head>
 <body>
@@ -908,21 +910,50 @@ function renderState(s) {
     dlProg.style.display = 'none';
   }
 
-  // Bookmark bar (only re-render when bookmarks actually change so clicks never drop!)
+  // Bookmark bar (folders + draggable root bookmarks + safe right-click context menu!)
   const bmBar = $('bookmark-bar');
   bmBar.classList.toggle('hidden', !s.settings.show_bookmark_bar);
   const bmJson = JSON.stringify(s.bookmarks);
   if (bmJson !== lastBookmarksJson) {
     lastBookmarksJson = bmJson;
     bmBar.innerHTML = '';
+    let draggingBmId = null;
+
+    // 1. Folder dropdown buttons first (preserving folder appearance order)
+    const folderOrder = [];
+    const folderCounts = new Map();
     for (const bm of s.bookmarks) {
+      const f = (bm.folder || '').trim();
+      if (f) {
+        if (!folderCounts.has(f)) folderOrder.push(f);
+        folderCounts.set(f, (folderCounts.get(f) || 0) + 1);
+      }
+    }
+    for (const fname of folderOrder) {
+      const fb = document.createElement('button');
+      fb.className = 'bm-item bm-folder';
+      fb.title = `${fname} 폴더 (${folderCounts.get(fname)}개)`;
+      fb.innerHTML = `<svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span></span>`;
+      fb.querySelector('span').textContent = fname;
+      fb.onclick = () => {
+        const r = fb.getBoundingClientRect();
+        post({ type: 'open_bookmark_folder_popup', folder: fname, x: Math.round(r.left), y: Math.round(r.bottom + 4) });
+      };
+      bmBar.appendChild(fb);
+    }
+
+    // 2. Root bookmarks (draggable reorder + safe right-click menu)
+    for (const bm of s.bookmarks) {
+      if ((bm.folder || '').trim()) continue;
       const b = document.createElement('button');
       b.className = 'bm-item';
-      b.title = `${bm.title}\n${bm.url}\n(우클릭: 삭제 / 휠클릭: 새 탭)`;
+      b.draggable = true;
+      b.title = `${bm.title}\n${bm.url}\n(드래그: 순서 변경 / 휠클릭: 새 탭 / 우클릭: 메뉴)`;
       const fav = faviconForUrl(bm.url);
       if (fav) {
         const img = document.createElement('img');
         img.src = fav;
+        img.draggable = false;
         img.onerror = () => img.remove();
         b.appendChild(img);
       }
@@ -938,7 +969,31 @@ function renderState(s) {
       };
       b.oncontextmenu = (e) => {
         e.preventDefault();
-        post({ type: 'delete_bookmark', id: bm.id });
+        post({ type: 'open_bookmark_menu', id: bm.id, x: Math.round(e.clientX), y: Math.round(e.clientY + 6) });
+      };
+      b.ondragstart = (e) => {
+        draggingBmId = bm.id;
+        e.dataTransfer.effectAllowed = 'move';
+        try { e.dataTransfer.setData('text/plain', bm.id); } catch {}
+      };
+      b.ondragover = (e) => {
+        if (draggingBmId && draggingBmId !== bm.id) {
+          e.preventDefault();
+          b.classList.add('bm-drag-over');
+        }
+      };
+      b.ondragleave = () => b.classList.remove('bm-drag-over');
+      b.ondrop = (e) => {
+        e.preventDefault();
+        b.classList.remove('bm-drag-over');
+        if (draggingBmId && draggingBmId !== bm.id) {
+          post({ type: 'reorder_bookmark', from: draggingBmId, to: bm.id });
+        }
+        draggingBmId = null;
+      };
+      b.ondragend = () => {
+        draggingBmId = null;
+        bmBar.querySelectorAll('.bm-drag-over').forEach(x => x.classList.remove('bm-drag-over'));
       };
       bmBar.appendChild(b);
     }
@@ -1005,7 +1060,10 @@ $('btn-back').onclick = () => post({ type: 'back' });
 $('btn-fwd').onclick = () => post({ type: 'forward' });
 $('btn-reload').onclick = () => post({ type: 'reload' });
 $('btn-home').onclick = () => post({ type: 'home' });
-$('btn-star').onclick = () => post({ type: 'toggle_bookmark' });
+$('btn-star').onclick = () => {
+  const p = anchorPos($('btn-star'));
+  post({ type: 'open_bookmark_editor_popup', x: p.x, y: p.y });
+};
 $('btn-zoom-pill').onclick = () => post({ type: 'zoom_reset' });
 $('btn-translate').onclick = () => post({ type: 'page_translate' });
 $('btn-tts').onclick = () => post({ type: 'tts_reader' });

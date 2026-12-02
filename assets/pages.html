@@ -601,15 +601,34 @@ function renderNewTab() {
   grid.appendChild(add);
 }
 
+let bmFolderFilter = '__all__';
 function renderBookmarks() {
   document.title = '북마크';
+  const allBms = data.bookmarks || [];
+  const folders = [];
+  const folderCounts = new Map();
+  let rootCount = 0;
+  for (const b of allBms) {
+    const f = (b.folder || '').trim();
+    if (f) {
+      if (!folderCounts.has(f)) folders.push(f);
+      folderCounts.set(f, (folderCounts.get(f) || 0) + 1);
+    } else {
+      rootCount++;
+    }
+  }
+  if (bmFolderFilter !== '__all__' && bmFolderFilter !== '__root__' && !folderCounts.has(bmFolderFilter)) {
+    bmFolderFilter = '__all__';
+  }
+
   document.getElementById('app').innerHTML = `
     <div class="page">
       ${navBar('bookmarks')}
       <div class="page-header">
-        <h1 class="page-title">${ic('star', 'ic-lg')}<span>북마크 (${data.bookmarks.length})</span></h1>
+        <h1 class="page-title">${ic('star', 'ic-lg')}<span>북마크 (${allBms.length})</span></h1>
         <div style="display:flex;flex-wrap:wrap;gap:8px;">
-          <input class="input" id="bm-search" placeholder="북마크 검색..." value="${esc(searchFilter)}">
+          <input class="input" id="bm-search" placeholder="북마크 · 폴더 검색..." value="${esc(searchFilter)}">
+          <button class="btn btn-ghost" onclick="post('dedupe_bookmarks')">중복 정리</button>
           <button class="btn btn-ghost" onclick="post('import_chrome_bookmarks')">Chrome 가져오기</button>
           <button class="btn btn-ghost" onclick="post('import_edge_bookmarks')">Edge 가져오기</button>
           <button class="btn btn-ghost" onclick="post('import_html_bookmarks')">HTML 가져오기</button>
@@ -617,12 +636,59 @@ function renderBookmarks() {
           <button class="btn btn-primary" id="bm-add">${ic('plus', 'ic-sm')}<span>북마크 추가</span></button>
         </div>
       </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px;align-items:center;" id="bm-folder-bar">
+        <button class="nav-pill ${bmFolderFilter==='__all__'?'active':''}" data-f="__all__">전체 (${allBms.length})</button>
+        <button class="nav-pill ${bmFolderFilter==='__root__'?'active':''}" data-f="__root__">북마크바 (${rootCount})</button>
+        ${folders.map(f => `<button class="nav-pill ${bmFolderFilter===f?'active':''}" data-f="${esc(f)}">${ic('folder', 'ic-sm')}<span>${esc(f)} (${folderCounts.get(f)})</span></button>`).join('')}
+        ${bmFolderFilter !== '__all__' && bmFolderFilter !== '__root__' ? `<button class="btn btn-ghost" id="bm-open-folder-all" style="margin-left:auto;height:30px;padding:0 12px;font-size:12px;">이 폴더 모두 열기</button>` : ''}
+      </div>
       <div class="panel" id="bm-list"></div>
     </div>
   `;
+
+  const openBmModal = (existing = null) => {
+    const curF = existing ? (existing.folder || '').trim() : (bmFolderFilter !== '__all__' && bmFolderFilter !== '__root__' ? bmFolderFilter : '');
+    openModal(`
+      <h3 style="margin:0">${existing ? '북마크 편집' : '새 북마크'}</h3>
+      <input class="input" id="nb-t" placeholder="제목" value="${esc(existing ? existing.title : '')}">
+      <input class="input" id="nb-u" placeholder="URL (https://...)" value="${esc(existing ? existing.url : '')}">
+      <input class="input" id="nb-f" list="bm-folder-dl" placeholder="폴더 이름 (비우면 북마크바 최상위)" value="${esc(curF)}">
+      <datalist id="bm-folder-dl">${folders.map(f => `<option value="${esc(f)}">`).join('')}</datalist>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn btn-ghost" onclick="closeModal()">취소</button>
+        <button class="btn btn-primary" id="nb-ok">저장</button>
+      </div>
+    `);
+    document.getElementById('nb-ok').onclick = () => {
+      const u = document.getElementById('nb-u').value.trim();
+      const t = document.getElementById('nb-t').value.trim();
+      const f = document.getElementById('nb-f').value.trim();
+      if (!u) return;
+      if (existing) {
+        post('edit_bookmark', { id: existing.id, title: t, url: u, folder: f });
+      } else {
+        post('add_bookmark', { title: t, url: u, folder: f });
+      }
+      closeModal();
+    };
+  };
+
+  document.querySelectorAll('#bm-folder-bar [data-f]').forEach(btn => {
+    btn.onclick = () => { bmFolderFilter = btn.dataset.f; renderBookmarks(); };
+  });
+  const openAllBtn = document.getElementById('bm-open-folder-all');
+  if (openAllBtn) {
+    openAllBtn.onclick = () => post('open_bookmark_folder_all', { folder: bmFolderFilter });
+  }
+
   const renderList = () => {
     const q = searchFilter.toLowerCase();
-    const list = data.bookmarks.filter(b => !q || b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q));
+    const list = allBms.filter(b => {
+      const f = (b.folder || '').trim();
+      if (bmFolderFilter === '__root__' && f) return false;
+      if (bmFolderFilter !== '__all__' && bmFolderFilter !== '__root__' && f !== bmFolderFilter) return false;
+      return !q || b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q) || f.toLowerCase().includes(q);
+    });
     const cont = document.getElementById('bm-list');
     cont.innerHTML = '';
     if (!list.length) {
@@ -630,19 +696,28 @@ function renderBookmarks() {
       return;
     }
     for (const b of list) {
+      const fav = favUrl(b.url);
       const r = document.createElement('div');
       r.className = 'row';
       r.innerHTML = `
-        <div class="row-info">
-          <div class="row-title"><a href="#" class="bm-link">${esc(b.title)}</a></div>
-          <div class="row-sub">${esc(b.url)}</div>
+        <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+          ${fav ? `<img src="${fav}" width="18" height="18" style="border-radius:4px;flex-shrink:0;" onerror="this.remove()">` : ''}
+          <div class="row-info">
+            <div class="row-title" style="display:flex;align-items:center;gap:6px;">
+              <a href="#" class="bm-link">${esc(b.title)}</a>
+              ${b.folder ? `<span class="badge">${esc(b.folder)}</span>` : ''}
+            </div>
+            <div class="row-sub">${esc(b.url)}</div>
+          </div>
         </div>
         <div class="row-actions">
+          <button class="btn btn-ghost bm-edit">편집</button>
           <button class="btn btn-ghost bm-newtab">새 탭</button>
           <button class="btn btn-danger bm-del">삭제</button>
         </div>
       `;
       r.querySelector('.bm-link').onclick = (e) => { e.preventDefault(); post('navigate', { input: b.url }); };
+      r.querySelector('.bm-edit').onclick = () => openBmModal(b);
       r.querySelector('.bm-newtab').onclick = () => post('navigate', { input: b.url, new_tab: true });
       r.querySelector('.bm-del').onclick = () => post('delete_bookmark', { id: b.id });
       cont.appendChild(r);
@@ -650,19 +725,7 @@ function renderBookmarks() {
   };
   const inp = document.getElementById('bm-search');
   inp.oninput = () => { searchFilter = inp.value; renderList(); };
-  document.getElementById('bm-add').onclick = () => openModal(`
-    <h3 style="margin:0">새 북마크</h3>
-    <input class="input" id="nb-t" placeholder="제목">
-    <input class="input" id="nb-u" placeholder="URL (https://...)">
-    <div style="display:flex;justify-content:flex-end;gap:8px;">
-      <button class="btn btn-ghost" onclick="closeModal()">취소</button>
-      <button class="btn btn-primary" onclick="
-        const u=document.getElementById('nb-u').value.trim();
-        const t=document.getElementById('nb-t').value.trim();
-        if(u){ post('add_bookmark',{title:t,url:u}); closeModal(); }
-      ">저장</button>
-    </div>
-  `);
+  document.getElementById('bm-add').onclick = () => openBmModal(null);
   renderList();
 }
 
@@ -1299,7 +1362,10 @@ function renderCodeEditor(forceRebuild = false) {
         <aside class="ide-side">
           <div class="ide-side-head">
             <span title="${esc(ideState.openFolder || '워크스페이스')}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(ideState.openFolder ? ideState.openFolder.split(/[\\/]/).filter(Boolean).pop() : 'EXPLORER')}</span>
-            <button class="ide-btn" id="ide-new-file" style="height:22px;padding:0 7px;" title="새 파일">${ic('plus', 'ic-sm')}</button>
+            <div style="display:flex;gap:4px;">
+              ${ideState.openFolder ? `<button class="ide-btn" id="ide-close-folder" style="height:22px;padding:0 6px;font-size:10.5px;" title="로컬 폴더 닫고 기본 워크스페이스로 복귀">닫기</button>` : ''}
+              <button class="ide-btn" id="ide-new-file" style="height:22px;padding:0 7px;" title="새 파일">${ic('plus', 'ic-sm')}</button>
+            </div>
           </div>
           <div class="ide-files" id="ide-files">
             ${[...ideState.files.keys()].sort().map(n => `
@@ -1487,6 +1553,7 @@ function renderCodeEditor(forceRebuild = false) {
     saveActive(true);
     const runner = localRunnerLabel(activeName);
     if (runner) {
+      if (ideState.running) return;
       if (!ideState.showPreview) {
         ideState.showPreview = true;
         renderCodeEditor(true);
@@ -1544,6 +1611,19 @@ function renderCodeEditor(forceRebuild = false) {
   };
 
   document.getElementById('ide-open-folder').onclick = () => post('code_open_folder');
+  const closeFolderBtn = document.getElementById('ide-close-folder');
+  if (closeFolderBtn) {
+    closeFolderBtn.onclick = () => {
+      ideState.openFolder = '';
+      ideState.files.clear();
+      ideState.localPaths.clear();
+      ideState.dirty.clear();
+      ideState.openTabs = [];
+      ideState.activeFile = null;
+      ideState.userClosedAllTabs = false;
+      post('request_data', { route: 'code' });
+    };
+  }
   document.getElementById('ide-open-pc').onclick = () => post('code_open_local_file');
   document.getElementById('ide-save').onclick = () => saveActive(false);
   document.getElementById('ide-save-as').onclick = () => {
@@ -1726,7 +1806,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.3.0 (최신 · 전체 번역 · TTS · 로컬 코드 실행 · PDF · 스크랩북 · 탭 떼어내기/합치기)</h2>
+        <h2>v2.3.1 (최신 · 북마크 폴더/편집/드래그 개편 &amp; 6가지 버그 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>크롬 스타일 북마크 전면 개편</b>: 북마크 폴더 지원(북마크바 폴더 드롭다운 + 폴더 전체 열기), 주소창 별표(★) 클릭 시 이름·URL·폴더 편집 팝오버, 북마크바 드래그 순서 변경 및 안전한 우클릭 컨텍스트 메뉴(실수 즉시 삭제 방지), <code>crbrowser://bookmarks</code> 폴더 필터·파비콘·편집 모달·중복 북마크 원클릭 정리<br>
+          • <b>6가지 버그 수정</b>: 로컬 코드 실행 64KB 초과 출력 시 파이프 데드락 방지, PDF 저장 시 배경색/다크모드 보존(<code>ShouldPrintBackgrounds</code>), 최대화 단일 탭 창 드래그 이동 시 자동 복원·모니터 경계 보정, 탭 분리/합치기 시 닫은 탭 스택(<code>Ctrl+Shift+T</code>) 오염 방지, 코드 에디터 중복 실행 가드 및 로컬 폴더 닫기 버튼 추가
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.3.0 (전체 번역 · TTS · 로컬 코드 실행 · PDF · 스크랩북 · 탭 떼어내기/합치기)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>크롬 스타일 탭 떼어내기 &amp; 창 합치기</b>: 탭을 창 밖 빈 곳에 드래그하면 그 위치에 새 창으로 즉시 분리되고, 반대로 다른 CrBrowser 창 위로 끌어다 놓으면 실시간 하이라이트와 함께 두 창이 하나로 합쳐짐 (탭 우클릭 메뉴에서도 지원)<br>
           • <b>페이지 전체 번역(원문 토글) &amp; 음성 읽기(TTS)</b>: 주소창 버튼 한 번으로 현재 웹페이지 전체를 비파괴 한국어 번역(원문 복원 지원) + 본문·읽기 모드 음성 듣기(재생/일시정지·이전/다음 문장·0.8x~2.0x 속도 조절)<br>

@@ -60,19 +60,55 @@ fn run_with_timeout(
 
     let t_out = std::thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut truncated = false;
         if let Some(ref mut r) = stdout_pipe {
-            let mut limited = r.take(MAX_OUTPUT_BYTES as u64);
-            let _ = limited.read_to_end(&mut buf);
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < MAX_OUTPUT_BYTES {
+                    let take = (MAX_OUTPUT_BYTES - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
         }
-        String::from_utf8_lossy(&buf).to_string()
+        let mut s = String::from_utf8_lossy(&buf).to_string();
+        if truncated {
+            s.push_str("\n[CrBrowser] 출력이 64KB를 초과하여 일부 생략되었습니다.");
+        }
+        s
     });
     let t_err = std::thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut truncated = false;
         if let Some(ref mut r) = stderr_pipe {
-            let mut limited = r.take(MAX_OUTPUT_BYTES as u64);
-            let _ = limited.read_to_end(&mut buf);
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < MAX_OUTPUT_BYTES {
+                    let take = (MAX_OUTPUT_BYTES - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
         }
-        String::from_utf8_lossy(&buf).to_string()
+        let mut s = String::from_utf8_lossy(&buf).to_string();
+        if truncated {
+            s.push_str("\n[CrBrowser] 오류 출력이 64KB를 초과하여 일부 생략되었습니다.");
+        }
+        s
     });
 
     let start = Instant::now();
