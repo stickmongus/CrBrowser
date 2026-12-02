@@ -844,6 +844,23 @@ function renderSettings() {
           <label class="switch"><input type="checkbox" id="s-popup" ${s.popup_blocker_enabled?'checked':''}><span class="slider"></span></label>
         </div>
         ${s.popup_whitelist.length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">팝업 허용 도메인:</div><div class="tag-list" id="wl-pop"></div></div>` : ''}
+        <div class="row">
+          <div class="row-info"><div class="row-title">사이트 알림 요청 자동 차단</div><div class="row-sub">웹사이트의 알림 허용 스팸 팝업을 기본 차단합니다 (주소창 자물쇠에서 사이트별 허용 가능)</div></div>
+          <label class="switch"><input type="checkbox" id="s-block-notif" ${s.block_notifications_by_default!==false?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">HTTPS 우선 모드 (HTTPS-First)</div><div class="row-sub">http:// 접속 시 자동으로 https:// 암호화 연결로 업그레이드하며, 미지원 사이트는 자동 복귀합니다</div></div>
+          <label class="switch"><input type="checkbox" id="s-https-first" ${s.https_first?'checked':''}><span class="slider"></span></label>
+        </div>
+        ${Object.keys(s.site_permissions || {}).length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">사이트별 권한 규칙 설정된 도메인:</div><div class="tag-list" id="wl-perm"></div></div>` : ''}
+      </div>
+
+      <div class="panel">
+        <h2>${ic('search', 'ic-md')}<span>주소창 빠른 검색 (Bang) &amp; 즉석 계산기</span></h2>
+        <div style="font-size:12.5px;color:var(--muted);line-height:1.8;">
+          • <span class="kbd">y 검색어</span> YouTube &nbsp;·&nbsp; <span class="kbd">n 검색어</span> Naver &nbsp;·&nbsp; <span class="kbd">g 검색어</span> Google &nbsp;·&nbsp; <span class="kbd">gh 검색어</span> GitHub &nbsp;·&nbsp; <span class="kbd">w 검색어</span> 위키백과 &nbsp;·&nbsp; <span class="kbd">d 검색어</span> Daum &nbsp;·&nbsp; <span class="kbd">m 장소</span> 네이버 지도<br>
+          • 주소창에 <span class="kbd">12,800 * 1.1</span> 또는 <span class="kbd">(1920 + 1080) / 2</span> 같은 수식을 입력하면 드롭다운 맨 위에 즉석 계산 결과가 표시됩니다.
+        </div>
       </div>
 
       <div class="panel">
@@ -909,6 +926,8 @@ function renderSettings() {
   document.getElementById('s-bmbar').onchange = (e) => post('update_settings', { show_bookmark_bar: e.target.checked });
   document.getElementById('s-adblock').onchange = (e) => post('update_settings', { adblock_enabled: e.target.checked });
   document.getElementById('s-popup').onchange = (e) => post('update_settings', { popup_blocker_enabled: e.target.checked });
+  document.getElementById('s-block-notif').onchange = (e) => post('update_settings', { block_notifications_by_default: e.target.checked });
+  document.getElementById('s-https-first').onchange = (e) => post('update_settings', { https_first: e.target.checked });
   document.getElementById('s-sleep').onchange = (e) => post('update_settings', { auto_sleep_minutes: Number(e.target.value) });
 
   const wlAd = document.getElementById('wl-ad');
@@ -935,6 +954,19 @@ function renderSettings() {
       btn.onclick = () => post('remove_popup_whitelist', { host: h });
       sp.appendChild(btn);
       wlPop.appendChild(sp);
+    }
+  }
+  const wlPerm = document.getElementById('wl-perm');
+  if (wlPerm) {
+    for (const h of Object.keys(s.site_permissions || {})) {
+      const sp = document.createElement('span');
+      sp.className = 'tag';
+      sp.textContent = h;
+      const btn = document.createElement('button');
+      btn.innerHTML = ic('x', 'ic-sm');
+      btn.onclick = () => post('remove_site_permission', { host: h });
+      sp.appendChild(btn);
+      wlPerm.appendChild(sp);
     }
   }
 }
@@ -1636,7 +1668,18 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.1.5 (최신 · UTF-8 패닉 방지 &amp; 읽기 모드·QR·Clippy 무경고 정리)</h2>
+        <h2>v2.2.0 (최신 · 메이저 업그레이드 — 6대 핵심 기능 탑재)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>탭 그룹 (Tab Groups)</b>: 탭 우클릭에서 색상별 그룹 생성·할당·제거 + 그룹 배지 클릭으로 원클릭 접기/펼치기 및 세션 자동 복원<br>
+          • <b>사이트 권한 관리</b>: 귀찮은 사이트 알림 요청 자동 차단 + 주소창 자물쇠 팝업에서 사이트별 알림·위치·카메라·마이크·클립보드 허용/차단 관리<br>
+          • <b>주소창 뱅(Bang) 키워드 검색 &amp; 즉석 계산기</b>: <code>y/n/g/gh/w/d/m</code> 접두사 즉시 검색 + 수식 입력 시 드롭다운 맨 위 즉석 계산 및 클릭 복사<br>
+          • <b>페이지 내 찾기(<code>Ctrl+F</code>) 고도화</b>: CSS Custom Highlight API 기반 비파괴 전체 하이라이트 + 실시간 일치 개수(<code>3 / 12</code>) 표시<br>
+          • <b>주소창 사이트 정보 팝업 + 사이트별 쿠키 삭제 + HTTPS 우선 모드</b>: 현재 사이트 쿠키만 원클릭 삭제 + <code>http://</code> 자동 <code>https://</code> 업그레이드 및 미지원 사이트 자동 폴백<br>
+          • <b>멀티 프로필 (개인 · 업무 · 테스트)</b>: 쿠키·로그인·북마크·설정이 완전히 분리된 프로필 생성·삭제·새 창 전환
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.1.5</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>HTML 북마크 가져오기 UTF-8 패닉 수정</b>: 유니코드 대소문자 변환 시 바이트 길이 변화로 슬라이싱 패닉이 발생할 수 있던 문제를 <code>to_ascii_lowercase()</code>로 근본 해결<br>
           • <b>읽기 모드(Reader Mode) 토글 정리 &amp; 원본 스크롤 복원</b>: 툴바 버튼 재클릭 종료 시에도 <code>Esc</code> 리스너와 원본 페이지의 <code>overflow</code> 스타일을 정확히 복원<br>

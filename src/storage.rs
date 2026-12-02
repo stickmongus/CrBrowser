@@ -53,6 +53,9 @@ pub struct Settings {
     pub ext_clear_urls: bool,
     pub ext_inline_translate: bool,
     pub site_zooms: HashMap<String, f64>,
+    pub block_notifications_by_default: bool,
+    pub https_first: bool,
+    pub site_permissions: HashMap<String, HashMap<String, String>>,
 }
 
 impl Default for Settings {
@@ -80,6 +83,9 @@ impl Default for Settings {
             ext_clear_urls: true,
             ext_inline_translate: true,
             site_zooms: HashMap::new(),
+            block_notifications_by_default: true,
+            https_first: false,
+            site_permissions: HashMap::new(),
         }
     }
 }
@@ -135,10 +141,28 @@ pub struct SpeedDialItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabGroup {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileInfo {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedTab {
     pub url: String,
     pub title: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -147,6 +171,8 @@ pub struct SessionData {
     pub active_index: usize,
     pub split_right_index: Option<usize>,
     pub split_ratio: f32,
+    #[serde(default)]
+    pub groups: Vec<TabGroup>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +200,9 @@ pub struct QuickNote {
 }
 
 pub struct Storage {
+    pub base_dir: PathBuf,
+    pub profile_id: String,
+    pub profile_name: String,
     pub webview_data_dir: PathBuf,
     pub v2_dir: PathBuf,
     pub incognito: bool,
@@ -186,13 +215,69 @@ pub struct Storage {
     pub quick_note: QuickNote,
 }
 
+pub fn sanitize_profile_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "default".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn default_profiles() -> Vec<ProfileInfo> {
+    vec![ProfileInfo {
+        id: "default".to_string(),
+        name: "기본 프로필".to_string(),
+        color: "#4f8cff".to_string(),
+    }]
+}
+
 impl Storage {
-    pub fn load(incognito: bool) -> Self {
+    pub fn load(incognito: bool, raw_profile_id: &str) -> Self {
         let local_appdata = std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
         let base_dir = local_appdata.join("cBrowser_Data");
-        let v2_dir = base_dir.join("cbrowser2");
+        let _ = fs::create_dir_all(&base_dir);
+
+        let profile_id = sanitize_profile_id(raw_profile_id);
+        let profiles_path = base_dir.join("profiles.json");
+        let mut profiles: Vec<ProfileInfo> =
+            read_json(&profiles_path).unwrap_or_else(default_profiles);
+        if !profiles.iter().any(|p| p.id == "default") {
+            profiles.insert(
+                0,
+                ProfileInfo {
+                    id: "default".to_string(),
+                    name: "기본 프로필".to_string(),
+                    color: "#4f8cff".to_string(),
+                },
+            );
+        }
+        let profile_name = profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| {
+                if profile_id == "default" {
+                    "기본 프로필".to_string()
+                } else {
+                    profile_id.clone()
+                }
+            });
+
+        let (profile_root, v2_dir) = if profile_id == "default" {
+            (base_dir.clone(), base_dir.join("cbrowser2"))
+        } else {
+            let proot = base_dir.join("profiles").join(&profile_id);
+            (proot.clone(), proot.join("cbrowser2"))
+        };
         let _ = fs::create_dir_all(&v2_dir);
 
         let webview_data_dir = if incognito {
@@ -204,8 +289,8 @@ impl Storage {
             let _ = fs::create_dir_all(&dir);
             dir
         } else {
-            let _ = fs::create_dir_all(&base_dir);
-            base_dir.clone()
+            let _ = fs::create_dir_all(&profile_root);
+            profile_root
         };
 
         let mut settings: Settings = read_json(&v2_dir.join("settings.json")).unwrap_or_default();
@@ -271,6 +356,9 @@ impl Storage {
         let quick_note: QuickNote = read_json(&v2_dir.join("notes.json")).unwrap_or_default();
 
         let storage = Self {
+            base_dir,
+            profile_id,
+            profile_name,
             webview_data_dir,
             v2_dir,
             incognito,
@@ -288,6 +376,67 @@ impl Storage {
             storage.save_speed_dial();
         }
         storage
+    }
+
+    pub fn list_profiles(&self) -> Vec<ProfileInfo> {
+        let mut profiles: Vec<ProfileInfo> =
+            read_json(&self.base_dir.join("profiles.json")).unwrap_or_else(default_profiles);
+        if !profiles.iter().any(|p| p.id == "default") {
+            profiles.insert(
+                0,
+                ProfileInfo {
+                    id: "default".to_string(),
+                    name: "기본 프로필".to_string(),
+                    color: "#4f8cff".to_string(),
+                },
+            );
+        }
+        profiles
+    }
+
+    pub fn create_profile(&self, name: &str, color: &str) -> ProfileInfo {
+        let mut profiles = self.list_profiles();
+        let trimmed = name.trim();
+        let display = if trimmed.is_empty() { "새 프로필" } else { trimmed };
+        let base_id = sanitize_profile_id(display);
+        let mut id = if base_id == "default" {
+            format!("p_{}", now_millis() % 100_000)
+        } else {
+            base_id
+        };
+        let mut suffix = 2u32;
+        while profiles.iter().any(|p| p.id == id) {
+            id = format!("p_{}_{suffix}", now_millis() % 10_000);
+            suffix += 1;
+        }
+        let info = ProfileInfo {
+            id,
+            name: display.to_string(),
+            color: if color.starts_with('#') && color.len() == 7 {
+                color.to_string()
+            } else {
+                "#30a46c".to_string()
+            },
+        };
+        profiles.push(info.clone());
+        write_json(&self.base_dir.join("profiles.json"), &profiles);
+        info
+    }
+
+    pub fn delete_profile(&self, id: &str) -> bool {
+        if id == "default" || id == self.profile_id {
+            return false;
+        }
+        let mut profiles = self.list_profiles();
+        let before = profiles.len();
+        profiles.retain(|p| p.id != id);
+        if profiles.len() == before {
+            return false;
+        }
+        write_json(&self.base_dir.join("profiles.json"), &profiles);
+        let pdir = self.base_dir.join("profiles").join(id);
+        let _ = fs::remove_dir_all(pdir);
+        true
     }
 
     pub fn save_quick_note(&self) {

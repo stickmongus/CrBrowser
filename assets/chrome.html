@@ -173,6 +173,43 @@
   .tab-close svg { width: 11px; height: 11px; stroke: currentColor; fill: none; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
   .tab-close:hover { background: rgba(255,255,255,0.14); color: var(--text); opacity: 1; }
 
+  .tab-group-chip {
+    align-self: center;
+    height: 24px; padding: 0 9px; margin: 0 2px 0 4px;
+    border: 0; border-radius: 7px; color: #fff;
+    font-family: inherit; font-size: 11px; font-weight: 700;
+    cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; gap: 5px;
+    transition: filter .12s, transform .12s;
+  }
+  .tab-group-chip:hover { filter: brightness(1.12); }
+  .tab-group-chip .grp-cnt {
+    font-size: 10px; opacity: 0.88; padding: 0 4px;
+    border-radius: 999px; background: rgba(0,0,0,0.25);
+  }
+  .tab.in-group { box-shadow: inset 0 -2px 0 var(--grp-color, var(--accent)); }
+  .tab.group-hidden { display: none !important; }
+  #site-icon {
+    cursor: pointer; border-radius: 999px;
+    transition: background .12s;
+  }
+  #site-icon:hover { background: rgba(255,255,255,0.09); }
+  .profile-pill {
+    height: 26px; padding: 0 9px; border: 1px solid var(--border); border-radius: 999px;
+    background: rgba(255,255,255,0.05); color: var(--text);
+    font-family: inherit; font-size: 11.5px; font-weight: 600;
+    cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; gap: 5px;
+    transition: background .12s;
+  }
+  .profile-pill:hover { background: rgba(255,255,255,0.12); }
+  .profile-pill svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #find-count {
+    font-size: 11.5px; font-weight: 600; color: var(--text-muted);
+    min-width: 48px; text-align: center;
+  }
+  #find-count.zero { color: #ff8589; }
+
   #btn-new-tab {
     align-self: center;
     width: 28px; height: 28px; margin-left: 4px;
@@ -424,7 +461,7 @@
     </button>
 
     <div id="omnibox-wrap">
-      <div id="site-icon">
+      <div id="site-icon" title="사이트 정보 · 권한 · 쿠키">
         <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
       </div>
       <input id="omnibox" type="text" autocomplete="off" spellcheck="false" placeholder="검색어 또는 주소 입력 (Ctrl+L)">
@@ -462,6 +499,10 @@
       <svg viewBox="0 0 24 24"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 20h14"/></svg>
       <span id="update-label">업데이트</span>
     </button>
+    <button id="btn-profile" class="profile-pill" title="프로필 전환 · 멀티 프로필 관리">
+      <svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+      <span id="profile-label"></span>
+    </button>
     <button id="btn-menu" class="nav-btn" title="메뉴">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="19" r="1.5" fill="currentColor"/></svg>
     </button>
@@ -472,6 +513,7 @@
   <div id="find-bar" class="hidden">
     <span style="color:var(--text-muted);font-size:12px;">페이지에서 찾기</span>
     <input id="find-input" type="text" placeholder="검색어 입력 (Enter / Shift+Enter)">
+    <span id="find-count"></span>
     <button id="find-prev" class="find-btn"><svg viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>이전</button>
     <button id="find-next" class="find-btn"><svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>다음</button>
     <button id="find-close" class="find-btn" title="닫기"><svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
@@ -682,7 +724,7 @@ function renderState(s) {
       : '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>';
   }
 
-  // Reconcile Tabs IN-PLACE so clicks / close buttons / drags are NEVER interrupted!
+  // Reconcile Tabs & Group Chips IN-PLACE so clicks / close buttons / drags are NEVER interrupted!
   const wrap = $('tabs-wrap');
   const liveIds = new Set(s.tabs.map(t => t.id));
   for (const [id, node] of tabNodes.entries()) {
@@ -691,22 +733,56 @@ function renderState(s) {
       tabNodes.delete(id);
     }
   }
+  // Remove old group chips before placing ordered sequence
+  wrap.querySelectorAll('.tab-group-chip').forEach(c => c.remove());
+
+  const groupMap = new Map((s.groups || []).map(g => [g.id, g]));
+  const groupCounts = new Map();
+  for (const t of s.tabs) {
+    if (t.group_id) groupCounts.set(t.group_id, (groupCounts.get(t.group_id) || 0) + 1);
+  }
 
   let focusedNode = null;
   let focusedId = null;
-  s.tabs.forEach((t, idx) => {
+  let prevGid = null;
+  const desiredOrder = [];
+  for (const t of s.tabs) {
+    const grp = t.group_id ? groupMap.get(t.group_id) : null;
+    if (grp && t.group_id !== prevGid) {
+      const chip = document.createElement('button');
+      chip.className = 'tab-group-chip';
+      chip.style.background = grp.color || '#4f8cff';
+      chip.title = grp.collapsed ? `'${grp.name}' 그룹 펼치기` : `'${grp.name}' 그룹 접기`;
+      const cnt = groupCounts.get(grp.id) || 1;
+      chip.innerHTML = `<span>${grp.name.replace(/</g,'&lt;')}</span>${grp.collapsed ? `<span class="grp-cnt">${cnt}</span>` : ''}`;
+      chip.onclick = () => post({ type: 'toggle_group_collapse', group_id: grp.id });
+      desiredOrder.push(chip);
+    }
+    prevGid = grp ? t.group_id : null;
+
     let el = tabNodes.get(t.id);
     if (!el) {
       el = createTabElement(t.id);
       tabNodes.set(t.id, el);
     }
     updateTabElement(el, t, !!s.split_active);
-    if (wrap.children[idx] !== el) {
-      wrap.insertBefore(el, wrap.children[idx] || null);
+    if (grp) {
+      el.classList.add('in-group');
+      el.style.setProperty('--grp-color', grp.color || '#4f8cff');
+      el.classList.toggle('group-hidden', !!grp.collapsed && !t.is_focused_active && !t.is_left_active && !t.is_right_active);
+    } else {
+      el.classList.remove('in-group', 'group-hidden');
+      el.style.removeProperty('--grp-color');
     }
+    desiredOrder.push(el);
     if (t.is_focused_active) {
       focusedNode = el;
       focusedId = t.id;
+    }
+  }
+  desiredOrder.forEach((node, idx) => {
+    if (wrap.children[idx] !== node) {
+      wrap.insertBefore(node, wrap.children[idx] || null);
     }
   });
 
@@ -829,8 +905,23 @@ function renderState(s) {
     updBtn.style.display = 'none';
   }
 
-  // Find bar
+  // Profile button label
+  const profLbl = $('profile-label');
+  const isCustomProf = !s.incognito && s.profile_id && s.profile_id !== 'default';
+  profLbl.textContent = isCustomProf ? (s.profile_name || s.profile_id) : '';
+  profLbl.style.display = isCustomProf ? 'inline' : 'none';
+  $('btn-profile').title = s.incognito ? '시크릿 모드 · 프로필 전환' : `프로필: ${s.profile_name || '기본 프로필'}`;
+
+  // Find bar + match count
   $('find-bar').classList.toggle('hidden', !s.find_open);
+  const fc = $('find-count');
+  if (s.find_open && s.find_query) {
+    fc.textContent = `${s.find_current || 0} / ${s.find_total || 0}`;
+    fc.classList.toggle('zero', (s.find_total || 0) === 0);
+  } else {
+    fc.textContent = '';
+    fc.classList.remove('zero');
+  }
 
   // Toast
   if (s.toast && s.toast.id !== lastToastId) {
@@ -900,6 +991,14 @@ $('btn-downloads').onclick = () => {
 $('btn-update').onclick = () => {
   const p = anchorPos($('btn-update'));
   post({ type: 'open_update_popup', x: p.x, y: p.y });
+};
+$('btn-profile').onclick = () => {
+  const p = anchorPos($('btn-profile'));
+  post({ type: 'open_profile_popup', x: p.x, y: p.y });
+};
+$('site-icon').onclick = () => {
+  const r = $('site-icon').getBoundingClientRect();
+  post({ type: 'open_site_info_popup', x: Math.round(r.left), y: Math.round(r.bottom + 8) });
 };
 
 // Omnibox + Autocomplete

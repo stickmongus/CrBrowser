@@ -65,11 +65,226 @@ pub fn internal_route_title(url: &str) -> Option<&'static str> {
     })
 }
 
+/// Bang / keyword search shortcuts (e.g. `y 고양이`, `n 맛집`, `g rust`, `gh crbrowser`, `w 양자역학`).
+/// Returns `(site_label, query_text, target_url)`.
+pub fn resolve_bang_search(raw: &str) -> Option<(&'static str, String, String)> {
+    let trimmed = raw.trim();
+    let (prefix, rest) = trimmed.split_once(char::is_whitespace)?;
+    let q = rest.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+    let p = prefix.to_ascii_lowercase();
+    let (label, url) = match p.as_str() {
+        "y" | "yt" | "!y" | "!yt" => (
+            "YouTube",
+            format!("https://www.youtube.com/results?search_query={encoded}"),
+        ),
+        "n" | "!n" => (
+            "Naver",
+            format!("https://search.naver.com/search.naver?query={encoded}"),
+        ),
+        "g" | "!g" => (
+            "Google",
+            format!("https://www.google.com/search?q={encoded}"),
+        ),
+        "gh" | "!gh" => (
+            "GitHub",
+            format!("https://github.com/search?q={encoded}"),
+        ),
+        "w" | "wiki" | "!w" => (
+            "위키백과",
+            format!("https://ko.wikipedia.org/w/index.php?search={encoded}"),
+        ),
+        "d" | "!d" => (
+            "Daum",
+            format!("https://search.daum.net/search?q={encoded}"),
+        ),
+        "m" | "map" | "!m" => (
+            "네이버 지도",
+            format!("https://map.naver.com/p/search/{encoded}"),
+        ),
+        _ => return None,
+    };
+    Some((label, q.to_string(), url))
+}
+
+/// Safe pure-Rust arithmetic expression evaluator for omnibox instant calculator.
+/// Supports `+`, `-`, `*`, `/`, `%`, `^`, parentheses, decimals, and commas (e.g. `12,800 * 1.1`).
+pub fn eval_math_expression(raw: &str) -> Option<String> {
+    let s = raw.trim().strip_prefix('=').unwrap_or(raw).trim();
+    if s.is_empty() || s.len() > 120 {
+        return None;
+    }
+    // Must contain at least one binary operator so plain numbers / IPs aren't treated as math
+    let has_op = s
+        .chars()
+        .any(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '^'));
+    if !has_op {
+        return None;
+    }
+    // Only allow digits, whitespace, commas, dots, parentheses, and arithmetic operators
+    if !s.chars().all(|c| {
+        c.is_ascii_digit()
+            || matches!(c, ' ' | '\t' | ',' | '.' | '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')')
+    }) {
+        return None;
+    }
+    let cleaned: String = s.chars().filter(|c| !matches!(c, ' ' | '\t' | ',')).collect();
+    let bytes = cleaned.as_bytes();
+    let mut pos = 0usize;
+
+    fn parse_expr(b: &[u8], pos: &mut usize) -> Option<f64> {
+        let mut left = parse_term(b, pos)?;
+        while *pos < b.len() {
+            match b[*pos] {
+                b'+' => {
+                    *pos += 1;
+                    left += parse_term(b, pos)?;
+                }
+                b'-' => {
+                    *pos += 1;
+                    left -= parse_term(b, pos)?;
+                }
+                _ => break,
+            }
+        }
+        Some(left)
+    }
+
+    fn parse_term(b: &[u8], pos: &mut usize) -> Option<f64> {
+        let mut left = parse_power(b, pos)?;
+        while *pos < b.len() {
+            match b[*pos] {
+                b'*' => {
+                    *pos += 1;
+                    left *= parse_power(b, pos)?;
+                }
+                b'/' => {
+                    *pos += 1;
+                    let r = parse_power(b, pos)?;
+                    if r == 0.0 {
+                        return None;
+                    }
+                    left /= r;
+                }
+                b'%' => {
+                    *pos += 1;
+                    let r = parse_power(b, pos)?;
+                    if r == 0.0 {
+                        return None;
+                    }
+                    left %= r;
+                }
+                _ => break,
+            }
+        }
+        Some(left)
+    }
+
+    fn parse_power(b: &[u8], pos: &mut usize) -> Option<f64> {
+        let base = parse_unary(b, pos)?;
+        if *pos < b.len() && b[*pos] == b'^' {
+            *pos += 1;
+            let exp = parse_power(b, pos)?;
+            if exp.abs() > 300.0 {
+                return None;
+            }
+            Some(base.powf(exp))
+        } else {
+            Some(base)
+        }
+    }
+
+    fn parse_unary(b: &[u8], pos: &mut usize) -> Option<f64> {
+        if *pos < b.len() {
+            if b[*pos] == b'+' {
+                *pos += 1;
+                return parse_unary(b, pos);
+            }
+            if b[*pos] == b'-' {
+                *pos += 1;
+                return Some(-parse_unary(b, pos)?);
+            }
+        }
+        parse_primary(b, pos)
+    }
+
+    fn parse_primary(b: &[u8], pos: &mut usize) -> Option<f64> {
+        if *pos >= b.len() {
+            return None;
+        }
+        if b[*pos] == b'(' {
+            *pos += 1;
+            let v = parse_expr(b, pos)?;
+            if *pos >= b.len() || b[*pos] != b')' {
+                return None;
+            }
+            *pos += 1;
+            return Some(v);
+        }
+        let start = *pos;
+        let mut dot_seen = false;
+        while *pos < b.len() {
+            let ch = b[*pos];
+            if ch.is_ascii_digit() {
+                *pos += 1;
+            } else if ch == b'.' && !dot_seen {
+                dot_seen = true;
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        if *pos == start {
+            return None;
+        }
+        std::str::from_utf8(&b[start..*pos]).ok()?.parse::<f64>().ok()
+    }
+
+    let val = parse_expr(bytes, &mut pos)?;
+    if pos != bytes.len() || !val.is_finite() {
+        return None;
+    }
+    // Format cleanly without floating-point noise (e.g. 14080.0 -> "14,080", 3.14159 -> "3.14159")
+    let rounded = (val * 1e9).round() / 1e9;
+    if (rounded - rounded.trunc()).abs() < 1e-9 && rounded.abs() < 1e15 {
+        Some(format_int_with_commas(rounded as i64))
+    } else {
+        let s = format!("{rounded:.8}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        Some(trimmed.to_string())
+    }
+}
+
+fn format_int_with_commas(n: i64) -> String {
+    let neg = n < 0;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if neg {
+        out.push('-');
+    }
+    let len = digits.len();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Convert omnibox user input into a navigable URL (display format).
 pub fn resolve_omnibox_input(raw: &str, settings: &Settings) -> String {
     let input = raw.trim();
     if input.is_empty() {
         return "crbrowser://newtab".to_string();
+    }
+
+    // Bang keyword search shortcuts (y/n/g/gh/w/d/m)
+    if let Some((_, _, url)) = resolve_bang_search(input) {
+        return url;
     }
 
     // Direct known schemes

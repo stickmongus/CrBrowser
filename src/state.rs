@@ -1,8 +1,10 @@
 use crate::adblock;
 use crate::pages;
-use crate::storage::{now_millis, Bookmark, DownloadRecord, SavedTab, SessionData, Settings, Storage};
+use crate::storage::{
+    now_millis, Bookmark, DownloadRecord, SavedTab, SessionData, Settings, Storage, TabGroup,
+};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2DownloadOperation,
 };
@@ -26,17 +28,20 @@ pub enum PopupKind {
     CommandPalette,
     QrCode,
     SidePanel,
+    SiteInfo,
+    Profile,
 }
 
 pub struct Tab {
     pub id: u64,
     pub title: String,
-    pub url: String, // user-facing URL (e.g. cbrowser://newtab or https://...)
+    pub url: String, // user-facing URL (e.g. crbrowser://newtab or https://...)
     pub favicon: String,
     pub loading: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub pinned: bool,
+    pub group_id: Option<String>,
     pub muted: bool,
     pub audible: bool,
     pub mobile_view: bool,
@@ -49,6 +54,8 @@ pub struct Tab {
     pub webview_creating: bool,
     pub cdp_adblock_active: Option<bool>,
     pub last_cleaned_url: Option<String>,
+    pub https_upgraded_from: Option<String>,
+    pub https_fallback_hosts: HashSet<String>,
     pub controller: Option<ICoreWebView2Controller>,
     pub webview: Option<ICoreWebView2>,
 }
@@ -68,6 +75,7 @@ pub struct TabUiDto {
     pub favicon: String,
     pub loading: bool,
     pub pinned: bool,
+    pub group_id: Option<String>,
     pub muted: bool,
     pub audible: bool,
     pub mobile_view: bool,
@@ -103,10 +111,13 @@ pub struct ActiveTabDetailDto {
 #[derive(Debug, Clone, Serialize)]
 pub struct UiSnapshot {
     pub tabs: Vec<TabUiDto>,
+    pub groups: Vec<TabGroup>,
     pub active: Option<ActiveTabDetailDto>,
     pub bookmarks: Vec<Bookmark>,
     pub settings: Settings,
     pub incognito: bool,
+    pub profile_id: String,
+    pub profile_name: String,
     pub maximized: bool,
     pub fullscreen: bool,
     pub always_on_top: bool,
@@ -119,6 +130,8 @@ pub struct UiSnapshot {
     pub latest_download: Option<DownloadRecord>,
     pub find_open: bool,
     pub find_query: String,
+    pub find_current: usize,
+    pub find_total: usize,
     pub toast: Option<ToastDto>,
     pub can_reopen_closed: bool,
     pub update_available: Option<String>,
@@ -135,6 +148,7 @@ pub struct ToastDto {
 pub struct BrowserState {
     pub storage: Storage,
     pub tabs: Vec<Tab>,
+    pub groups: Vec<TabGroup>,
     pub next_tab_id: u64,
     pub left_tab_id: Option<u64>,
     pub right_tab_id: Option<u64>,
@@ -147,6 +161,8 @@ pub struct BrowserState {
     pub all_muted: bool,
     pub find_open: bool,
     pub find_query: String,
+    pub find_current: usize,
+    pub find_total: usize,
     pub popup_kind: PopupKind,
     pub omnibox_urls: Vec<String>,
     pub omnibox_selected: Option<usize>,
@@ -162,11 +178,12 @@ pub struct BrowserState {
 }
 
 impl BrowserState {
-    pub fn new(incognito: bool) -> Self {
-        let storage = Storage::load(incognito);
+    pub fn new(incognito: bool, profile_id: &str) -> Self {
+        let storage = Storage::load(incognito, profile_id);
         Self {
             storage,
             tabs: Vec::new(),
+            groups: Vec::new(),
             next_tab_id: 1,
             left_tab_id: None,
             right_tab_id: None,
@@ -179,6 +196,8 @@ impl BrowserState {
             all_muted: false,
             find_open: false,
             find_query: String::new(),
+            find_current: 0,
+            find_total: 0,
             popup_kind: PopupKind::None,
             omnibox_urls: Vec::new(),
             omnibox_selected: None,
@@ -239,6 +258,7 @@ impl BrowserState {
             can_go_back: false,
             can_go_forward: false,
             pinned,
+            group_id: None,
             muted: self.all_muted,
             audible: false,
             mobile_view: false,
@@ -251,6 +271,8 @@ impl BrowserState {
             webview_creating: false,
             cdp_adblock_active: None,
             last_cleaned_url: None,
+            https_upgraded_from: None,
+            https_fallback_hosts: HashSet::new(),
             controller: None,
             webview: None,
         };
@@ -301,9 +323,18 @@ impl BrowserState {
         };
         let mut tab = self.tabs.remove(idx);
         tab.pinned = !tab.pinned;
+        if tab.pinned {
+            tab.group_id = None;
+        }
         let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
         self.tabs.insert(pinned_count, tab);
+        self.cleanup_empty_groups();
         true
+    }
+
+    pub fn cleanup_empty_groups(&mut self) {
+        self.groups
+            .retain(|g| self.tabs.iter().any(|t| t.group_id.as_deref() == Some(&g.id)));
     }
 
     pub fn build_session(&self) -> SessionData {
@@ -322,11 +353,13 @@ impl BrowserState {
                     url: t.url.clone(),
                     title: t.title.clone(),
                     pinned: t.pinned,
+                    group_id: t.group_id.clone(),
                 })
                 .collect(),
             active_index,
             split_right_index,
             split_ratio: self.split_ratio,
+            groups: self.groups.clone(),
         }
     }
 
@@ -371,6 +404,7 @@ impl BrowserState {
                 favicon: t.favicon.clone(),
                 loading: t.loading,
                 pinned: t.pinned,
+                group_id: t.group_id.clone(),
                 muted: t.muted,
                 audible: t.audible,
                 mobile_view: t.mobile_view,
@@ -440,10 +474,13 @@ impl BrowserState {
 
         UiSnapshot {
             tabs,
+            groups: self.groups.clone(),
             active,
             bookmarks: self.storage.bookmarks.clone(),
             settings: self.storage.settings.clone(),
             incognito: self.storage.incognito,
+            profile_id: self.storage.profile_id.clone(),
+            profile_name: self.storage.profile_name.clone(),
             maximized: self.maximized,
             fullscreen: self.fullscreen,
             always_on_top: self.always_on_top,
@@ -456,6 +493,8 @@ impl BrowserState {
             latest_download,
             find_open: self.find_open,
             find_query: self.find_query.clone(),
+            find_current: self.find_current,
+            find_total: self.find_total,
             toast: self.toast.clone(),
             can_reopen_closed: !self.closed_tabs.is_empty(),
             update_available: self

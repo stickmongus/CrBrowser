@@ -256,6 +256,43 @@
   [data-theme="light"] .sp-note-ta { background: rgba(15,23,42,0.03); }
   .sp-note-ta:focus { border-color: var(--accent); }
   .sp-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+  .grp-box { padding: 6px 8px; display: flex; flex-direction: column; gap: 6px; }
+  .grp-row { display: flex; gap: 5px; align-items: center; }
+  .grp-inp {
+    flex: 1; min-width: 0; height: 28px; padding: 0 8px; border-radius: 7px;
+    border: 1px solid var(--border); background: rgba(255,255,255,0.06);
+    color: var(--text); font-family: inherit; font-size: 12px; outline: none;
+  }
+  .grp-inp:focus { border-color: var(--accent); }
+  .color-dots { display: flex; gap: 5px; align-items: center; }
+  .cdot {
+    width: 16px; height: 16px; border-radius: 50%; border: 2px solid transparent;
+    cursor: pointer; padding: 0;
+  }
+  .cdot.active { border-color: #fff; transform: scale(1.12); }
+  .perm-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 2px; gap: 8px; font-size: 12.5px;
+  }
+  .perm-sel {
+    height: 26px; padding: 0 8px; border-radius: 7px;
+    border: 1px solid var(--border); background: rgba(255,255,255,0.08);
+    color: var(--text); font-family: inherit; font-size: 11.5px; cursor: pointer;
+  }
+  .perm-sel option { background: #1e212a; color: #eef1f7; }
+  .prof-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 7px 8px; border-radius: 9px; cursor: pointer;
+    transition: background .12s;
+  }
+  .prof-row:hover { background: var(--hover); }
+  .prof-av {
+    width: 26px; height: 26px; border-radius: 50%; color: #fff;
+    font-size: 12px; font-weight: 700; display: inline-flex;
+    align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .omni-item.calc { background: rgba(79,140,255,0.12); }
+  .omni-item.calc .omni-title { font-size: 15px; font-weight: 700; color: var(--accent); }
 </style>
 </head>
 <body>
@@ -317,7 +354,11 @@ const ICONS = {
   book: '<path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2z"/><path d="M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z"/>',
   qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M18 18h3v3h-3z"/><path d="M14 20h2"/>',
   sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/>',
-  command: '<path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/>'
+  command: '<path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/>',
+  lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+  folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+  calc: '<rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="11" x2="10" y2="11"/><line x1="14" y1="11" x2="16" y2="11"/><line x1="8" y1="15" x2="10" y2="15"/><line x1="14" y1="15" x2="16" y2="15"/>'
 };
 
 function svg(name) {
@@ -343,12 +384,23 @@ function renderOmnibox(data) {
   root.innerHTML = '';
   for (const it of (data.items || [])) {
     const d = document.createElement('div');
-    d.className = 'omni-item';
-    const icName = it.kind === 'bookmark' ? 'star' : it.kind === 'history' ? 'clock' : 'search';
-    d.innerHTML = `<span class="omni-ic ${it.kind === 'bookmark' ? 'star' : ''}">${svg(icName)}</span><div class="omni-meta"><div class="omni-title">${esc(it.title)}</div><div class="omni-url">${esc(it.url)}</div></div>`;
+    d.className = 'omni-item' + (it.kind === 'calc' ? ' calc' : '');
+    const icName = it.kind === 'calc' ? 'calc'
+      : it.kind === 'bang' ? 'zap'
+      : it.kind === 'bookmark' ? 'star'
+      : it.kind === 'history' ? 'clock'
+      : 'search';
+    const sub = it.kind === 'calc' ? (it.subtitle || '') : (it.url || '');
+    d.innerHTML = `<span class="omni-ic ${it.kind === 'bookmark' ? 'star' : ''}">${svg(icName)}</span><div class="omni-meta"><div class="omni-title">${esc(it.title)}</div><div class="omni-url">${esc(sub)}</div></div>`;
     d.onmousedown = (e) => {
       e.preventDefault();
-      send('navigate', { url: it.url });
+      if (it.kind === 'calc' && it.value) {
+        try { navigator.clipboard.writeText(String(it.value)); } catch {}
+        send('copy_toast', { message: `계산 결과 '${it.value}' 복사됨` });
+        send('close_popup');
+      } else {
+        send('navigate', { url: it.url });
+      }
     };
     root.appendChild(d);
   }
@@ -435,6 +487,48 @@ function renderTabMenu(data) {
   root.appendChild(menuItem('pin', t.pinned ? '탭 고정 해제' : '탭 고정', '', 'tab_pin', ex));
   root.appendChild(menuItem(t.muted ? 'volOn' : 'volOff', t.muted ? '탭 음소거 해제' : '탭 음소거', '', 'mute_tab', ex));
   root.appendChild(menuItem('split', '오른쪽 분할 화면에 열기', '', 'tab_open_split', ex));
+  root.appendChild(sep());
+  // Tab Group controls
+  const grpSec = document.createElement('div');
+  grpSec.className = 'section-title';
+  grpSec.textContent = '탭 그룹';
+  root.appendChild(grpSec);
+  const existingGroups = data.groups || [];
+  for (const g of existingGroups) {
+    if (t.group_id === g.id) continue;
+    const b = document.createElement('button');
+    b.className = 'item';
+    b.innerHTML = `<span class="item-left"><span style="width:10px;height:10px;border-radius:50%;background:${esc(g.color)};display:inline-block;flex-shrink:0;"></span><span class="item-label">'${esc(g.name)}' 그룹에 추가</span></span>`;
+    b.onclick = () => send('tab_assign_group', { tab_id: t.id, group_id: g.id });
+    root.appendChild(b);
+  }
+  if (t.group_id) {
+    root.appendChild(menuItem('x', '그룹에서 탭 빼기', '', 'tab_remove_group', ex));
+  }
+  const newGrpBox = document.createElement('div');
+  newGrpBox.className = 'grp-box';
+  const colors = ['#4f8cff', '#30a46c', '#8b5cf6', '#f59e0b', '#e5484d', '#06b6d4'];
+  let chosenColor = colors[0];
+  newGrpBox.innerHTML = `
+    <div class="grp-row">
+      <input class="grp-inp" id="ng-name" placeholder="새 그룹 이름 (예: 작업)">
+      <button class="mini-btn" id="ng-add">생성</button>
+    </div>
+    <div class="color-dots">${colors.map((c, i) => `<button class="cdot ${i===0?'active':''}" data-c="${c}" style="background:${c}"></button>`).join('')}</div>
+  `;
+  newGrpBox.querySelectorAll('.cdot').forEach(dot => {
+    dot.onclick = () => {
+      chosenColor = dot.dataset.c;
+      newGrpBox.querySelectorAll('.cdot').forEach(x => x.classList.toggle('active', x === dot));
+    };
+  });
+  const doCreateGrp = () => {
+    const nm = newGrpBox.querySelector('#ng-name').value.trim() || '그룹';
+    send('tab_create_group', { tab_id: t.id, name: nm, color: chosenColor });
+  };
+  newGrpBox.querySelector('#ng-add').onclick = doCreateGrp;
+  newGrpBox.querySelector('#ng-name').onkeydown = (e) => { if (e.key === 'Enter') doCreateGrp(); };
+  root.appendChild(newGrpBox);
   root.appendChild(sep());
   root.appendChild(menuItem('globe', '한글로 번역 (새 탭)', '', 'translate', ex));
   root.appendChild(menuItem('mobile', t.mobile_view ? '데스크톱 뷰로 복원' : '모바일 뷰 전환', '', 'mobile_view', ex));
@@ -1076,6 +1170,130 @@ function renderSidePanel(d) {
   drawSp();
 }
 
+/* Site Info, Permissions & Cookies Popover */
+function renderSiteInfo(d) {
+  root.innerHTML = '';
+  const host = d.host || 'CrBrowser 내부 페이지';
+  const secTitle = d.is_internal
+    ? 'CrBrowser 내부 안전 페이지'
+    : (d.is_https ? '보안 연결됨 (HTTPS)' : '비암호화 연결 (HTTP)');
+  const secColor = (d.is_internal || d.is_https) ? '#46d38b' : '#f5a524';
+  const perms = d.permissions || {};
+  const permItems = [
+    ['notifications', '알림'],
+    ['geolocation', '위치 정보'],
+    ['camera', '카메라'],
+    ['microphone', '마이크'],
+    ['clipboard', '클립보드 읽기'],
+  ];
+
+  root.innerHTML = `
+    <div style="padding:8px 10px;display:flex;flex-direction:column;gap:8px;">
+      <div class="card-head" style="padding:0;">
+        <div>
+          <div class="card-title" style="color:${secColor};">${svg('lock')}<span>${secTitle}</span></div>
+          <div class="card-sub">${esc(host)}</div>
+        </div>
+      </div>
+      <div class="sep" style="margin:2px 0;"></div>
+      ${!d.is_internal && d.host ? `
+        <div class="section-title" style="padding:0;">사이트 권한</div>
+        ${permItems.map(([k, lbl]) => `
+          <div class="perm-row">
+            <span>${lbl}</span>
+            <select class="perm-sel" data-p="${k}">
+              <option value="default" ${!perms[k]?'selected':''}>기본값</option>
+              <option value="allow" ${perms[k]==='allow'?'selected':''}>항상 허용</option>
+              <option value="deny" ${perms[k]==='deny'?'selected':''}>항상 차단</option>
+            </select>
+          </div>
+        `).join('')}
+        <div class="sep" style="margin:2px 0;"></div>
+        <button class="btn-ui btn-ui-ghost" id="si-clear-cookies" style="width:100%;justify-content:center;">${svg('trash')}<span>이 사이트 쿠키만 삭제</span></button>
+      ` : `<div style="font-size:12px;color:var(--muted);padding:4px 0;">외부 웹사이트에서 사이트별 권한 및 쿠키를 관리할 수 있습니다.</div>`}
+      <div class="sep" style="margin:2px 0;"></div>
+      <label class="perm-row" style="cursor:pointer;">
+        <span>HTTPS 우선 모드 (자동 업그레이드)</span>
+        <input type="checkbox" id="si-https" ${d.https_first ? 'checked' : ''}>
+      </label>
+      <label class="perm-row" style="cursor:pointer;">
+        <span>사이트 알림 요청 기본 차단</span>
+        <input type="checkbox" id="si-notif" ${d.block_notifications_by_default ? 'checked' : ''}>
+      </label>
+    </div>
+  `;
+  root.querySelectorAll('.perm-sel').forEach(sel => {
+    sel.onchange = () => send('set_site_permission', { host: d.host, perm: sel.dataset.p, value: sel.value });
+  });
+  const clr = root.querySelector('#si-clear-cookies');
+  if (clr) clr.onclick = () => send('clear_site_cookies');
+  root.querySelector('#si-https').onchange = () => send('toggle_https_first');
+  root.querySelector('#si-notif').onchange = () => send('toggle_block_notifications');
+}
+
+/* Multi-Profile Switcher Popover */
+function renderProfile(d) {
+  root.innerHTML = '';
+  const colors = ['#4f8cff', '#30a46c', '#8b5cf6', '#f59e0b', '#e5484d', '#06b6d4'];
+  let chosenColor = colors[1];
+  const listHtml = (d.profiles || []).map(p => {
+    const active = !d.incognito && p.id === d.current_id;
+    const ch = (p.name || 'P')[0].toUpperCase();
+    return `
+      <div class="prof-row" data-pid="${esc(p.id)}">
+        <span style="display:flex;align-items:center;gap:9px;min-width:0;">
+          <span class="prof-av" style="background:${esc(p.color || '#4f8cff')}">${esc(ch)}</span>
+          <span style="min-width:0;">
+            <div style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.name)}</div>
+            <div style="font-size:11px;color:var(--muted);">${active ? '현재 창에서 사용 중' : '클릭하여 새 창으로 열기'}</div>
+          </span>
+        </span>
+        ${(!active && p.id !== 'default') ? `<button class="mini-btn prof-del" data-del="${esc(p.id)}" title="프로필 삭제">${svg('trash')}</button>` : ''}
+      </div>
+    `;
+  }).join('');
+
+  root.innerHTML = `
+    <div style="padding:8px 10px;display:flex;flex-direction:column;gap:8px;">
+      <div class="card-title">${svg('user')}<span>멀티 프로필</span></div>
+      <div style="font-size:11.5px;color:var(--muted);">프로필마다 로그인·쿠키·북마크·설정이 완전히 분리됩니다.</div>
+      <div style="display:flex;flex-direction:column;gap:2px;max-height:175px;overflow-y:auto;">${listHtml}</div>
+      <div class="sep" style="margin:2px 0;"></div>
+      <div class="section-title" style="padding:0;">새 프로필 만들기</div>
+      <div class="grp-row">
+        <input class="grp-inp" id="np-name" placeholder="프로필 이름 (예: 업무, 테스트)">
+        <button class="mini-btn" id="np-add">생성</button>
+      </div>
+      <div class="color-dots">${colors.map((c, i) => `<button class="cdot ${i===1?'active':''}" data-c="${c}" style="background:${c}"></button>`).join('')}</div>
+    </div>
+  `;
+  root.querySelectorAll('.prof-row').forEach(row => {
+    row.onclick = (e) => {
+      if (e.target.closest('.prof-del')) return;
+      send('switch_profile', { profile_id: row.dataset.pid });
+    };
+  });
+  root.querySelectorAll('.prof-del').forEach(btn => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      send('delete_profile', { profile_id: btn.dataset.del });
+    };
+  });
+  root.querySelectorAll('.cdot').forEach(dot => {
+    dot.onclick = () => {
+      chosenColor = dot.dataset.c;
+      root.querySelectorAll('.cdot').forEach(x => x.classList.toggle('active', x === dot));
+    };
+  });
+  const doCreate = () => {
+    const nm = root.querySelector('#np-name').value.trim();
+    if (!nm) return;
+    send('create_profile', { name: nm, color: chosenColor });
+  };
+  root.querySelector('#np-add').onclick = doCreate;
+  root.querySelector('#np-name').onkeydown = (e) => { if (e.key === 'Enter') doCreate(); };
+}
+
 window.chrome?.webview?.addEventListener('message', (ev) => {
   const data = ev.data;
   if (!data) return;
@@ -1100,6 +1318,8 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   else if (data.kind === 'command_palette') renderCommandPalette(data);
   else if (data.kind === 'qr') renderQr(data);
   else if (data.kind === 'side_panel') renderSidePanel(data);
+  else if (data.kind === 'site_info') renderSiteInfo(data);
+  else if (data.kind === 'profile') renderProfile(data);
 });
 
 window.addEventListener('blur', () => {

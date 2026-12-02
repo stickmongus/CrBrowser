@@ -2,7 +2,7 @@ use crate::adblock;
 use crate::extensions;
 use crate::pages;
 use crate::state::{ActivePane, ClosedTab, PopupKind};
-use crate::storage::{new_id, now_millis, Bookmark, DownloadRecord, SpeedDialItem};
+use crate::storage::{new_id, now_millis, Bookmark, DownloadRecord, SpeedDialItem, TabGroup};
 use crate::window::{BrowserApp, DeferredAction};
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -17,8 +17,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
@@ -40,12 +44,13 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
     DOMContentLoadedEventHandler, DevToolsProtocolEventReceivedEventHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    FaviconChangedEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
-    IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-    StateChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
-    WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
+    FaviconChangedEventHandler, FocusChangedEventHandler, GetCookiesCompletedHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
+    WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
+    ZoomFactorChangedEventHandler,
 };
 use windows::core::{s, w, Interface, PCWSTR, PWSTR};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -593,12 +598,19 @@ fn init_startup_tabs(app: Rc<BrowserApp>) {
 
     let session = app.state.borrow().storage.load_session();
     if let Some(sess) = session {
+        app.state.borrow_mut().groups = sess.groups.clone();
         let mut created_ids = Vec::with_capacity(sess.tabs.len());
         for (i, saved) in sess.tabs.iter().enumerate() {
             let is_active = i == sess.active_index;
             let id = create_tab(&app, &saved.url, &saved.title, saved.pinned, is_active, false);
+            if saved.group_id.is_some() {
+                if let Some(tab) = app.state.borrow_mut().tab_by_id_mut(id) {
+                    tab.group_id = saved.group_id.clone();
+                }
+            }
             created_ids.push(id);
         }
+        app.state.borrow_mut().cleanup_empty_groups();
         if let Some(left_id) = created_ids.get(sess.active_index).copied() {
             app.state.borrow_mut().left_tab_id = Some(left_id);
         }
@@ -865,6 +877,42 @@ fn configure_content_webview(
                     String::new()
                 }
             };
+            // HTTPS-First Mode: upgrade external http:// URLs to https:// unless host previously failed HTTPS
+            let https_upgrade: Option<(String, String)> = {
+                let st = app_c.state.borrow();
+                if st.storage.settings.https_first && uri.starts_with("http://") {
+                    let host = adblock::extract_host(&uri).unwrap_or_default().to_ascii_lowercase();
+                    let is_local = host.is_empty()
+                        || host == "localhost"
+                        || host.ends_with(".local")
+                        || host.starts_with("127.")
+                        || host.starts_with("192.168.")
+                        || host.starts_with("10.");
+                    let already_failed = st
+                        .tab_by_id(tab_id)
+                        .map(|t| t.https_fallback_hosts.contains(&host))
+                        .unwrap_or(false);
+                    if !is_local && !already_failed {
+                        Some((uri.clone(), format!("https://{}", &uri["http://".len()..])))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((orig_http, upgraded_https)) = https_upgrade {
+                if let Some(tab) = app_c.state.borrow_mut().tab_by_id_mut(tab_id) {
+                    tab.https_upgraded_from = Some(orig_http);
+                }
+                unsafe {
+                    let _ = args.SetCancel(true);
+                    let uw = to_wide(&upgraded_https);
+                    let _ = wv_c.Navigate(PCWSTR(uw.as_ptr()));
+                }
+                return Ok(());
+            }
+
             // ClearURLs: strip tracking query parameters (utm_*, fbclid, gclid, si, etc.) before loading
             // Guard against servers that redirect back with tracking params to prevent infinite loops!
             let (clear_urls_on, prev_cleaned) = {
@@ -1056,6 +1104,7 @@ fn configure_content_webview(
 
             let display_url = pages::to_display_url(&src);
             let mut show_err_html = None;
+            let mut https_fallback_url = None;
 
             {
                 let mut st = app_c.state.borrow_mut();
@@ -1072,6 +1121,9 @@ fn configure_content_webview(
                 }
 
                 if is_success.as_bool() {
+                    if let Some(tab) = st.tab_by_id_mut(tab_id) {
+                        tab.https_upgraded_from = None;
+                    }
                     let title = st
                         .tab_by_id(tab_id)
                         .map(|t| t.title.clone())
@@ -1083,12 +1135,33 @@ fn configure_content_webview(
                     && !display_url.starts_with("data:")
                     && !display_url.is_empty()
                 {
-                    let (code, msg) = describe_web_error(err_status);
-                    show_err_html = Some(pages::error_page_html(&display_url, code, msg));
+                    if let Some(orig_http) = st
+                        .tab_by_id_mut(tab_id)
+                        .and_then(|t| t.https_upgraded_from.take())
+                    {
+                        let host = adblock::extract_host(&orig_http)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if !host.is_empty() {
+                            if let Some(tab) = st.tab_by_id_mut(tab_id) {
+                                tab.https_fallback_hosts.insert(host);
+                            }
+                        }
+                        st.set_toast("HTTPS 미지원 사이트 — HTTP로 자동 전환했습니다", "info");
+                        https_fallback_url = Some(orig_http);
+                    } else {
+                        let (code, msg) = describe_web_error(err_status);
+                        show_err_html = Some(pages::error_page_html(&display_url, code, msg));
+                    }
                 }
             }
 
-            if let Some(html) = show_err_html {
+            if let Some(orig_http) = https_fallback_url {
+                let w = to_wide(&orig_http);
+                unsafe {
+                    let _ = wv_c.Navigate(PCWSTR(w.as_ptr()));
+                }
+            } else if let Some(html) = show_err_html {
                 let html_w = to_wide(&html);
                 unsafe {
                     let _ = wv_c.NavigateToString(PCWSTR(html_w.as_ptr()));
@@ -1859,10 +1932,27 @@ fn configure_content_webview(
             };
             if src.starts_with(pages::INTERNAL_HOST) {
                 handle_internal_page_message(&app_c, tab_id, &json_str);
-            } else if app_c.state.borrow().storage.settings.ext_inline_translate {
-                if let Ok(v) = serde_json::from_str::<Value>(&json_str) {
-                    if v["__cr_ext"].as_str() == Some("inline_translate") {
-                        if let (Some(req_id), Some(text)) = (v["req_id"].as_u64(), v["text"].as_str()) {
+            } else if let Ok(v) = serde_json::from_str::<Value>(&json_str) {
+                match v["__cr_ext"].as_str() {
+                    Some("find_count") => {
+                        let cur = v["current"].as_u64().unwrap_or(0) as usize;
+                        let tot = v["total"].as_u64().unwrap_or(0) as usize;
+                        let is_focused = app_c.state.borrow().focused_tab_id() == Some(tab_id);
+                        if is_focused {
+                            {
+                                let mut st = app_c.state.borrow_mut();
+                                st.find_current = cur;
+                                st.find_total = tot;
+                            }
+                            push_ui_state(&app_c);
+                        }
+                    }
+                    Some("inline_translate")
+                        if app_c.state.borrow().storage.settings.ext_inline_translate =>
+                    {
+                        if let (Some(req_id), Some(text)) =
+                            (v["req_id"].as_u64(), v["text"].as_str())
+                        {
                             let t = text.trim();
                             if !t.is_empty() && t.chars().count() <= 600 {
                                 extensions::spawn_inline_translate(
@@ -1875,12 +1965,90 @@ fn configure_content_webview(
                             }
                         }
                     }
+                    _ => {}
                 }
             }
             Ok(())
         }));
         unsafe {
             let _ = wv.add_WebMessageReceived(&handler, &mut token);
+        }
+    }
+
+    // 15a. Site Permission Manager (Notification auto-block + per-site allow/deny rules!)
+    {
+        let app_c = Rc::clone(app);
+        let mut token = EventRegistrationToken::default();
+        let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut uri_raw = PWSTR::null();
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+            unsafe {
+                let _ = args.Uri(&mut uri_raw);
+                let _ = args.PermissionKind(&mut kind);
+            }
+            let uri = if uri_raw.is_null() {
+                String::new()
+            } else {
+                take_pwstr(uri_raw)
+            };
+            let host = adblock::extract_host(&uri).unwrap_or_default().to_ascii_lowercase();
+            let perm_key = match kind {
+                COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => Some("notifications"),
+                COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => Some("geolocation"),
+                COREWEBVIEW2_PERMISSION_KIND_CAMERA => Some("camera"),
+                COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => Some("microphone"),
+                COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => Some("clipboard"),
+                _ => None,
+            };
+            let Some(pk) = perm_key else {
+                return Ok(());
+            };
+            let decision: Option<&'static str> = {
+                let st = app_c.state.borrow();
+                let explicit = st
+                    .storage
+                    .settings
+                    .site_permissions
+                    .get(&host)
+                    .and_then(|m| m.get(pk))
+                    .map(|s| s.as_str());
+                match explicit {
+                    Some("allow") => Some("allow"),
+                    Some("deny") => Some("deny"),
+                    _ if pk == "notifications"
+                        && st.storage.settings.block_notifications_by_default =>
+                    {
+                        Some("deny_auto_notif")
+                    }
+                    _ => None,
+                }
+            };
+            match decision {
+                Some("allow") => unsafe {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                },
+                Some("deny") => unsafe {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                },
+                Some("deny_auto_notif") => {
+                    unsafe {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    }
+                    if !host.is_empty() {
+                        app_c
+                            .state
+                            .borrow_mut()
+                            .set_toast(format!("알림 요청 자동 차단됨 ({host})"), "info");
+                        push_ui_state(&app_c);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv.add_PermissionRequested(&handler, &mut token);
         }
     }
 
@@ -2401,6 +2569,10 @@ pub fn activate_tab(app: &Rc<BrowserApp>, tab_id: u64) {
         if let Some(t) = st.tab_by_id_mut(tab_id) {
             t.last_active_ms = now_millis();
         }
+        if st.find_open {
+            st.find_current = 0;
+            st.find_total = 0;
+        }
         st.save_session();
     }
     ensure_tab_webview(app, tab_id);
@@ -2507,6 +2679,7 @@ pub fn close_tab(app: &Rc<BrowserApp>, tab_id: u64) {
             }
             st.active_pane = ActivePane::Left;
         }
+        st.cleanup_empty_groups();
         st.save_session();
         (tab.controller, tab.webview)
     };
@@ -3113,12 +3286,35 @@ fn swap_split_panes(app: &Rc<BrowserApp>) {
     push_ui_state(app);
 }
 
+const CLEAR_FIND_HIGHLIGHT_JS: &str = r##"
+(function(){
+  try {
+    if (window.CSS && CSS.highlights) {
+      CSS.highlights.delete('cr-find-all');
+      CSS.highlights.delete('cr-find-active');
+    }
+    window.__crFindState = null;
+  } catch {}
+})();
+"##;
+
 fn set_find_open(app: &Rc<BrowserApp>, open: bool) {
     {
         let mut st = app.state.borrow_mut();
         st.find_open = open;
         if !open {
             st.find_query.clear();
+            st.find_current = 0;
+            st.find_total = 0;
+        }
+    }
+    if !open {
+        let wv_opt = app.state.borrow().focused_tab().and_then(|t| t.webview.clone());
+        if let Some(wv) = wv_opt {
+            let w = to_wide(CLEAR_FIND_HIGHLIGHT_JS);
+            unsafe {
+                let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
+            }
         }
     }
     app.layout_webviews();
@@ -3143,18 +3339,104 @@ fn set_find_open(app: &Rc<BrowserApp>, open: bool) {
 }
 
 fn run_find_in_page(app: &Rc<BrowserApp>, query: &str, backward: bool) {
-    app.state.borrow_mut().find_query = query.to_string();
-    if query.is_empty() {
-        return;
+    {
+        let mut st = app.state.borrow_mut();
+        st.find_query = query.to_string();
+        if query.is_empty() {
+            st.find_current = 0;
+            st.find_total = 0;
+        }
     }
     let wv_opt = app.state.borrow().focused_tab().and_then(|t| t.webview.clone());
-    if let Some(wv) = wv_opt {
-        let escaped = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
-        let js = format!("window.find({escaped}, false, {backward}, true, false, false, false);");
-        let w = to_wide(&js);
+    let Some(wv) = wv_opt else {
+        return;
+    };
+    if query.is_empty() {
+        let w = to_wide(CLEAR_FIND_HIGHLIGHT_JS);
         unsafe {
             let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
         }
+        push_ui_state(app);
+        return;
+    }
+    let escaped = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".to_string());
+    // Non-destructive CSS Custom Highlight API finder (zero DOM mutation + accurate match count!)
+    let js = format!(
+        r##"(function(){{
+  const q = {escaped};
+  const back = {backward};
+  const ql = q.toLowerCase();
+  const report = (cur, tot) => {{
+    try {{ window.chrome?.webview?.postMessage({{ __cr_ext: 'find_count', current: cur, total: tot }}); }} catch {{}}
+  }};
+  if (!window.CSS || !CSS.highlights || typeof Highlight === 'undefined') {{
+    const ok = window.find(q, false, back, true, false, false, false);
+    report(ok ? 1 : 0, ok ? 1 : 0);
+    return;
+  }}
+  if (!document.getElementById('__cr_find_hl_style')) {{
+    const st = document.createElement('style');
+    st.id = '__cr_find_hl_style';
+    st.textContent = '::highlight(cr-find-all){{background:#facc15;color:#111;}}::highlight(cr-find-active){{background:#f97316;color:#fff;}}';
+    (document.head || document.documentElement).appendChild(st);
+  }}
+  let state = window.__crFindState;
+  if (!state || state.q !== ql) {{
+    const ranges = [];
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, {{
+      acceptNode(node) {{
+        const p = node.parentElement;
+        if (!p) return NodeFilter.FILTER_REJECT;
+        const tag = p.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEXTAREA') return NodeFilter.FILTER_REJECT;
+        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }}
+    }});
+    let n;
+    while ((n = walker.nextNode())) {{
+      const text = n.nodeValue.toLowerCase();
+      let idx = 0;
+      while ((idx = text.indexOf(ql, idx)) !== -1) {{
+        try {{
+          const r = document.createRange();
+          r.setStart(n, idx);
+          r.setEnd(n, idx + ql.length);
+          ranges.push(r);
+          if (ranges.length >= 1500) break;
+        }} catch {{}}
+        idx += ql.length;
+      }}
+      if (ranges.length >= 1500) break;
+    }}
+    state = {{ q: ql, ranges, idx: -1 }};
+    window.__crFindState = state;
+  }}
+  const tot = state.ranges.length;
+  if (tot === 0) {{
+    CSS.highlights.delete('cr-find-all');
+    CSS.highlights.delete('cr-find-active');
+    report(0, 0);
+    return;
+  }}
+  if (state.idx < 0) {{
+    state.idx = back ? tot - 1 : 0;
+  }} else {{
+    state.idx = (state.idx + (back ? -1 : 1) + tot) % tot;
+  }}
+  CSS.highlights.set('cr-find-all', new Highlight(...state.ranges));
+  const act = state.ranges[state.idx];
+  CSS.highlights.set('cr-find-active', new Highlight(act));
+  try {{
+    const el = act.startContainer.parentElement;
+    if (el && el.scrollIntoView) el.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'smooth' }});
+  }} catch {{}}
+  report(state.idx + 1, tot);
+}})();"##
+    );
+    let w = to_wide(&js);
+    unsafe {
+        let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
     }
 }
 
@@ -3387,14 +3669,35 @@ fn build_omnibox_suggestions(app: &BrowserApp, query: &str) -> Value {
     let mut items: Vec<Value> = Vec::new();
 
     if !q.is_empty() {
-        // Search suggestion item first
-        let engine = st.storage.settings.search_engine_display();
-        items.push(json!({
-            "kind": "search",
-            "title": format!("'{query}' — {engine} 검색"),
-            "url": st.storage.settings.search_url_for(query.trim()),
-            "raw": query.trim(),
-        }));
+        // 1. Instant Calculator result (e.g. `12,800 * 1.1`, `(1920 + 1080) / 2`)
+        if let Some(ans) = pages::eval_math_expression(query) {
+            items.push(json!({
+                "kind": "calc",
+                "title": format!("= {ans}"),
+                "subtitle": format!("{} = {ans} (클릭하여 결과 복사)", query.trim()),
+                "url": "",
+                "value": ans,
+            }));
+        }
+
+        // 2. Bang keyword search preview (y/n/g/gh/w/d/m)
+        if let Some((label, bq, burl)) = pages::resolve_bang_search(query) {
+            items.push(json!({
+                "kind": "bang",
+                "title": format!("[{label}] '{bq}' 검색"),
+                "url": burl,
+                "raw": query.trim(),
+            }));
+        } else {
+            // Default search suggestion item
+            let engine = st.storage.settings.search_engine_display();
+            items.push(json!({
+                "kind": "search",
+                "title": format!("'{query}' — {engine} 검색"),
+                "url": st.storage.settings.search_url_for(query.trim()),
+                "raw": query.trim(),
+            }));
+        }
 
         // Matching bookmarks
         for b in &st.storage.bookmarks {
@@ -3604,7 +3907,11 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 }
             };
             if let Some(url) = picked {
-                navigate_active(app, &url);
+                if !url.is_empty() {
+                    navigate_active(app, &url);
+                } else if let Some(input) = v["input"].as_str() {
+                    navigate_active(app, input);
+                }
             } else if let Some(input) = v["input"].as_str() {
                 navigate_active(app, input);
             }
@@ -3643,10 +3950,12 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                         "tab": {
                             "id": t.id,
                             "pinned": t.pinned,
+                            "group_id": t.group_id,
                             "muted": t.muted,
                             "mobile_view": t.mobile_view,
                             "right_click_unlocked": t.right_click_unlocked,
                         },
+                        "groups": st.groups,
                         "can_reopen": !st.closed_tabs.is_empty(),
                         "split_active": st.right_tab_id.is_some(),
                         "theme": st.storage.settings.theme,
@@ -3656,7 +3965,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             };
             if let Some(payload) = tab_info {
                 if let Ok(s) = serde_json::to_string(&payload) {
-                    app.show_popup(PopupKind::TabMenu(tab_id), x, y, 250, 396, false, &s);
+                    app.show_popup(PopupKind::TabMenu(tab_id), x, y, 260, 480, false, &s);
                 }
             }
         }
@@ -3729,6 +4038,28 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             open_side_panel(app, "notes");
         }
         "open_command_palette" => open_command_palette(app),
+        "open_site_info_popup" => {
+            let x = v["x"].as_i64().unwrap_or(140) as i32;
+            let y = v["y"].as_i64().unwrap_or(82) as i32;
+            open_site_info_popup(app, x, y);
+        }
+        "open_profile_popup" => {
+            let x = v["x"].as_i64().unwrap_or(920) as i32;
+            let y = v["y"].as_i64().unwrap_or(82) as i32;
+            open_profile_popup(app, x, y);
+        }
+        "toggle_group_collapse" => {
+            if let Some(gid) = v["group_id"].as_str() {
+                {
+                    let mut st = app.state.borrow_mut();
+                    if let Some(g) = st.groups.iter_mut().find(|x| x.id == gid) {
+                        g.collapsed = !g.collapsed;
+                    }
+                    st.save_session();
+                }
+                push_ui_state(app);
+            }
+        }
         _ => {}
     }
 }
@@ -3740,7 +4071,16 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
     let action = v["action"].as_str().unwrap_or("");
     let keep_open = matches!(
         action,
-        "zoom_in" | "zoom_out" | "zoom_reset" | "start_update" | "save_quick_note" | "copy_toast"
+        "zoom_in"
+            | "zoom_out"
+            | "zoom_reset"
+            | "start_update"
+            | "save_quick_note"
+            | "copy_toast"
+            | "set_site_permission"
+            | "toggle_https_first"
+            | "toggle_block_notifications"
+            | "delete_profile"
     );
     if !keep_open {
         app.hide_popup();
@@ -4001,6 +4341,172 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         "tab_close_others" => {
             if let Some(id) = target_tab {
                 close_other_tabs(app, id);
+            }
+        }
+        "tab_create_group" => {
+            if let Some(id) = target_tab {
+                let name = v["name"].as_str().unwrap_or("새 그룹").trim();
+                let color = v["color"].as_str().unwrap_or("#4f8cff");
+                let gname = if name.is_empty() { "그룹" } else { name };
+                let gid = format!("grp_{}", new_id());
+                {
+                    let mut st = app.state.borrow_mut();
+                    st.groups.push(TabGroup {
+                        id: gid.clone(),
+                        name: gname.to_string(),
+                        color: color.to_string(),
+                        collapsed: false,
+                    });
+                    if let Some(idx) = st.tabs.iter().position(|t| t.id == id) {
+                        let mut tab = st.tabs.remove(idx);
+                        tab.pinned = false;
+                        tab.group_id = Some(gid);
+                        let pinned_end = st.tabs.iter().take_while(|t| t.pinned).count();
+                        let insert_at = idx.max(pinned_end).min(st.tabs.len());
+                        st.tabs.insert(insert_at, tab);
+                    }
+                    st.cleanup_empty_groups();
+                    st.save_session();
+                    st.set_toast(format!("'{gname}' 탭 그룹이 생성되었습니다"), "success");
+                }
+                push_ui_state(app);
+            }
+        }
+        "tab_assign_group" => {
+            if let (Some(id), Some(gid)) = (target_tab, v["group_id"].as_str()) {
+                {
+                    let mut st = app.state.borrow_mut();
+                    let exists = st.groups.iter().any(|g| g.id == gid);
+                    if exists {
+                        if let Some(idx) = st.tabs.iter().position(|t| t.id == id) {
+                            let mut tab = st.tabs.remove(idx);
+                            tab.pinned = false;
+                            tab.group_id = Some(gid.to_string());
+                            // Keep grouped tabs contiguous by inserting right after the last tab in this group
+                            let insert_at = st
+                                .tabs
+                                .iter()
+                                .rposition(|t| t.group_id.as_deref() == Some(gid))
+                                .map(|i| i + 1)
+                                .unwrap_or(st.tabs.len());
+                            st.tabs.insert(insert_at, tab);
+                        }
+                        if let Some(g) = st.groups.iter_mut().find(|g| g.id == gid) {
+                            g.collapsed = false;
+                        }
+                        st.cleanup_empty_groups();
+                        st.save_session();
+                    }
+                }
+                push_ui_state(app);
+            }
+        }
+        "tab_remove_group" => {
+            if let Some(id) = target_tab {
+                {
+                    let mut st = app.state.borrow_mut();
+                    if let Some(t) = st.tab_by_id_mut(id) {
+                        t.group_id = None;
+                    }
+                    st.cleanup_empty_groups();
+                    st.save_session();
+                }
+                push_ui_state(app);
+            }
+        }
+        "set_site_permission" => {
+            let host = v["host"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let perm = v["perm"].as_str().unwrap_or("").trim();
+            let state_val = v["value"].as_str().unwrap_or("default");
+            if !host.is_empty() && !perm.is_empty() {
+                {
+                    let mut st = app.state.borrow_mut();
+                    if state_val == "default" {
+                        if let Some(m) = st.storage.settings.site_permissions.get_mut(&host) {
+                            m.remove(perm);
+                            if m.is_empty() {
+                                st.storage.settings.site_permissions.remove(&host);
+                            }
+                        }
+                    } else {
+                        st.storage
+                            .settings
+                            .site_permissions
+                            .entry(host.clone())
+                            .or_default()
+                            .insert(perm.to_string(), state_val.to_string());
+                    }
+                    st.storage.save_settings();
+                    st.set_toast("사이트 권한 설정이 저장되었습니다", "success");
+                }
+                push_ui_state(app);
+                broadcast_internal_pages(app);
+                refresh_site_info_popup(app);
+            }
+        }
+        "clear_site_cookies" => {
+            clear_current_site_cookies(app);
+        }
+        "toggle_https_first" => {
+            {
+                let mut st = app.state.borrow_mut();
+                st.storage.settings.https_first = !st.storage.settings.https_first;
+                let on = st.storage.settings.https_first;
+                st.storage.save_settings();
+                st.set_toast(
+                    if on { "HTTPS 우선 모드 켜짐" } else { "HTTPS 우선 모드 꺼짐" },
+                    "info",
+                );
+            }
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+            refresh_site_info_popup(app);
+        }
+        "toggle_block_notifications" => {
+            {
+                let mut st = app.state.borrow_mut();
+                st.storage.settings.block_notifications_by_default =
+                    !st.storage.settings.block_notifications_by_default;
+                let on = st.storage.settings.block_notifications_by_default;
+                st.storage.save_settings();
+                st.set_toast(
+                    if on {
+                        "사이트 알림 요청 자동 차단 켜짐"
+                    } else {
+                        "사이트 알림 요청 자동 차단 꺼짐"
+                    },
+                    "info",
+                );
+            }
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+            refresh_site_info_popup(app);
+        }
+        "switch_profile" => {
+            if let Some(pid) = v["profile_id"].as_str() {
+                app.spawn_profile_window(pid, false, None);
+            }
+        }
+        "create_profile" => {
+            let name = v["name"].as_str().unwrap_or("새 프로필");
+            let color = v["color"].as_str().unwrap_or("#30a46c");
+            let created = app.state.borrow().storage.create_profile(name, color);
+            app.state
+                .borrow_mut()
+                .set_toast(format!("'{}' 프로필 창을 엽니다", created.name), "success");
+            push_ui_state(app);
+            app.spawn_profile_window(&created.id, false, None);
+        }
+        "delete_profile" => {
+            if let Some(pid) = v["profile_id"].as_str() {
+                let ok = app.state.borrow().storage.delete_profile(pid);
+                if ok {
+                    app.state
+                        .borrow_mut()
+                        .set_toast("프로필이 삭제되었습니다", "info");
+                    push_ui_state(app);
+                    refresh_profile_popup(app);
+                }
             }
         }
         "download_open" => {
@@ -4269,6 +4775,12 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 if let Some(b) = v["ext_inline_translate"].as_bool() {
                     s.ext_inline_translate = b;
                 }
+                if let Some(b) = v["block_notifications_by_default"].as_bool() {
+                    s.block_notifications_by_default = b;
+                }
+                if let Some(b) = v["https_first"].as_bool() {
+                    s.https_first = b;
+                }
                 let bm_changed = prev_bm != s.show_bookmark_bar;
                 let th_changed = prev_theme != s.theme
                     || prev_accent != s.accent_color
@@ -4307,6 +4819,18 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     .settings
                     .popup_whitelist
                     .retain(|h| !h.eq_ignore_ascii_case(host));
+                st.storage.save_settings();
+            }
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+        }
+        "remove_site_permission" => {
+            if let Some(host) = v["host"].as_str() {
+                let mut st = app.state.borrow_mut();
+                st.storage
+                    .settings
+                    .site_permissions
+                    .remove(&host.to_ascii_lowercase());
                 st.storage.save_settings();
             }
             push_ui_state(app);
@@ -4640,6 +5164,163 @@ fn open_side_panel(app: &BrowserApp, initial_tab: &str) {
     let y = 86;
     if let Ok(s) = serde_json::to_string(&payload) {
         app.show_popup(PopupKind::SidePanel, x, y, pw, ph, false, &s);
+    }
+}
+
+fn build_site_info_payload(app: &BrowserApp) -> Value {
+    let st = app.state.borrow();
+    let (url, host, is_https, is_internal, zoom_pct) = st
+        .focused_tab()
+        .map(|t| {
+            let h = adblock::extract_host(&t.url).unwrap_or_default().to_ascii_lowercase();
+            (
+                t.url.clone(),
+                h,
+                t.url.starts_with("https://"),
+                pages::is_internal_url(&t.url),
+                (t.zoom * 100.0).round() as u32,
+            )
+        })
+        .unwrap_or_else(|| (String::new(), String::new(), false, true, 100));
+    let perms = st
+        .storage
+        .settings
+        .site_permissions
+        .get(&host)
+        .cloned()
+        .unwrap_or_default();
+    json!({
+        "kind": "site_info",
+        "url": url,
+        "host": host,
+        "is_https": is_https,
+        "is_internal": is_internal,
+        "zoom_percent": zoom_pct,
+        "https_first": st.storage.settings.https_first,
+        "block_notifications_by_default": st.storage.settings.block_notifications_by_default,
+        "permissions": perms,
+        "theme": st.storage.settings.theme,
+        "accent": st.storage.settings.accent_color,
+    })
+}
+
+fn open_site_info_popup(app: &BrowserApp, x: i32, y: i32) {
+    if app.state.borrow().popup_kind == PopupKind::SiteInfo {
+        app.hide_popup();
+        return;
+    }
+    let payload = build_site_info_payload(app);
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::SiteInfo, x, y, 330, 420, false, &s);
+    }
+}
+
+fn refresh_site_info_popup(app: &BrowserApp) {
+    if app.state.borrow().popup_kind != PopupKind::SiteInfo {
+        return;
+    }
+    let wv_opt = app.popup_wv.borrow().clone();
+    if let Some(wv) = wv_opt {
+        if let Ok(s) = serde_json::to_string(&build_site_info_payload(app)) {
+            let w = to_wide(&s);
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+            }
+        }
+    }
+}
+
+fn clear_current_site_cookies(app: &Rc<BrowserApp>) {
+    let target = {
+        let st = app.state.borrow();
+        st.focused_tab().and_then(|t| {
+            if pages::is_internal_url(&t.url) || !t.url.starts_with("http") {
+                return None;
+            }
+            let host = adblock::extract_host(&t.url)?;
+            Some((t.webview.clone()?, t.url.clone(), host))
+        })
+    };
+    let Some((wv, url, host)) = target else {
+        app.state
+            .borrow_mut()
+            .set_toast("웹페이지에서만 사이트 쿠키를 삭제할 수 있습니다", "info");
+        push_ui_state(app);
+        return;
+    };
+    let Ok(wv2) = wv.cast::<ICoreWebView2_2>() else {
+        return;
+    };
+    let Ok(cm) = (unsafe { wv2.CookieManager() }) else {
+        return;
+    };
+    let app_c = Rc::clone(app);
+    let cm_c = cm.clone();
+    let host_c = host.clone();
+    let uri_w = to_wide(&url);
+    let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list_opt| {
+        if res.is_ok() {
+            if let Some(list) = list_opt {
+                let mut count = 0u32;
+                unsafe {
+                    let _ = list.Count(&mut count);
+                    for i in 0..count {
+                        if let Ok(cookie) = list.GetValueAtIndex(i) {
+                            let _ = cm_c.DeleteCookie(&cookie);
+                        }
+                    }
+                }
+                app_c.state.borrow_mut().set_toast(
+                    format!("{host_c} 쿠키 {count}개를 삭제했습니다"),
+                    "success",
+                );
+                push_ui_state(&app_c);
+            }
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = cm.GetCookies(PCWSTR(uri_w.as_ptr()), &handler);
+    }
+}
+
+fn build_profile_payload(app: &BrowserApp) -> Value {
+    let st = app.state.borrow();
+    let profiles = st.storage.list_profiles();
+    json!({
+        "kind": "profile",
+        "current_id": st.storage.profile_id,
+        "current_name": st.storage.profile_name,
+        "incognito": st.storage.incognito,
+        "profiles": profiles,
+        "theme": st.storage.settings.theme,
+        "accent": st.storage.settings.accent_color,
+    })
+}
+
+fn open_profile_popup(app: &BrowserApp, x: i32, y: i32) {
+    if app.state.borrow().popup_kind == PopupKind::Profile {
+        app.hide_popup();
+        return;
+    }
+    let payload = build_profile_payload(app);
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::Profile, x - 290, y, 310, 390, false, &s);
+    }
+}
+
+fn refresh_profile_popup(app: &BrowserApp) {
+    if app.state.borrow().popup_kind != PopupKind::Profile {
+        return;
+    }
+    let wv_opt = app.popup_wv.borrow().clone();
+    if let Some(wv) = wv_opt {
+        if let Ok(s) = serde_json::to_string(&build_profile_payload(app)) {
+            let w = to_wide(&s);
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+            }
+        }
     }
 }
 

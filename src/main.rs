@@ -21,22 +21,30 @@ use windows::Win32::UI::WindowsAndMessaging::{
 fn main() {
     let mut incognito = false;
     let mut force_new_window = false;
+    let mut profile_id = "default".to_string();
     let mut initial_url: Option<String> = None;
 
-    for arg in std::env::args().skip(1) {
+    let mut args_iter = std::env::args().skip(1);
+    while let Some(arg) = args_iter.next() {
         if arg.eq_ignore_ascii_case("--incognito") || arg.eq_ignore_ascii_case("-incognito") {
             incognito = true;
         } else if arg.eq_ignore_ascii_case("--new-window") || arg.eq_ignore_ascii_case("-new-window") {
             force_new_window = true;
+        } else if arg.eq_ignore_ascii_case("--profile") {
+            if let Some(p) = args_iter.next() {
+                profile_id = storage::sanitize_profile_id(&p);
+            }
+        } else if let Some(rest) = arg.strip_prefix("--profile=") {
+            profile_id = storage::sanitize_profile_id(rest);
         } else if !arg.starts_with('-') && initial_url.is_none() {
             initial_url = Some(arg);
         }
     }
 
-    // Single-instance handoff: external links (Discord/Kakao/Default Browser) open as a new tab
-    // in the already-running CrBrowser window instead of spawning duplicate windows!
+    // Single-instance handoff: external links open as a new tab in the default profile window
     if !incognito
         && !force_new_window
+        && profile_id == "default"
         && window::try_forward_to_existing_instance(initial_url.as_deref())
     {
         return;
@@ -47,7 +55,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let app = window::BrowserApp::new(incognito, initial_url);
+    let app = window::BrowserApp::new(incognito, &profile_id, initial_url);
     if window::create_windows(&app).is_ok() {
         webview::init_environment(Rc::clone(&app));
 

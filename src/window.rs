@@ -290,7 +290,7 @@ pub struct BrowserApp {
 }
 
 impl BrowserApp {
-    pub fn new(incognito: bool, initial_url: Option<String>) -> Rc<Self> {
+    pub fn new(incognito: bool, profile_id: &str, initial_url: Option<String>) -> Rc<Self> {
         Rc::new(Self {
             hwnd: Cell::new(HWND::default()),
             popup_hwnd: Cell::new(HWND::default()),
@@ -301,7 +301,7 @@ impl BrowserApp {
             chrome_wv: RefCell::new(None),
             popup_ctrl: RefCell::new(None),
             popup_wv: RefCell::new(None),
-            state: RefCell::new(BrowserState::new(incognito)),
+            state: RefCell::new(BrowserState::new(incognito, profile_id)),
             dragging_split: Cell::new(false),
             saved_placement: RefCell::new(None),
             popup_no_activate: Cell::new(false),
@@ -521,14 +521,22 @@ impl BrowserApp {
         let title = {
             let st = self.state.borrow();
             let prefix = if st.always_on_top { "[항상 위] " } else { "" };
-            let suffix = if st.storage.incognito {
-                " - CrBrowser (시크릿)"
+            let prof = if !st.storage.incognito && st.storage.profile_id != "default" {
+                format!(" [{}]", st.storage.profile_name)
             } else {
-                " - CrBrowser"
+                String::new()
+            };
+            let suffix = if st.storage.incognito {
+                " - CrBrowser (시크릿)".to_string()
+            } else {
+                format!(" - CrBrowser{prof}")
             };
             match st.focused_tab() {
                 Some(t) if !t.title.is_empty() => format!("{prefix}{}{suffix}", t.title),
-                _ => format!("{prefix}CrBrowser{}", if st.storage.incognito { " (시크릿)" } else { "" }),
+                _ => format!(
+                    "{prefix}CrBrowser{}{prof}",
+                    if st.storage.incognito { " (시크릿)" } else { "" }
+                ),
             }
         };
         let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -870,12 +878,20 @@ impl BrowserApp {
     }
 
     pub fn spawn_new_window(&self, incognito: bool, url: Option<&str>) {
+        let prof = self.state.borrow().storage.profile_id.clone();
+        self.spawn_profile_window(&prof, incognito, url);
+    }
+
+    pub fn spawn_profile_window(&self, profile_id: &str, incognito: bool, url: Option<&str>) {
         if let Ok(exe) = std::env::current_exe() {
             let mut cmd = std::process::Command::new(exe);
             if incognito {
                 cmd.arg("--incognito");
             } else {
                 cmd.arg("--new-window");
+            }
+            if !profile_id.is_empty() && profile_id != "default" {
+                cmd.arg("--profile").arg(profile_id);
             }
             if let Some(u) = url {
                 if !u.is_empty() {
