@@ -1,21 +1,28 @@
 use crate::adblock;
 use crate::code_runner;
+use crate::ext_store::{self, BrowserExtensionMeta};
 use crate::extensions;
 use crate::pages;
 use crate::state::{ActivePane, ClosedTab, PopupKind};
 use crate::storage::{
-    new_id, now_millis, Bookmark, DownloadRecord, ScrapItem, SpeedDialItem, TabGroup,
+    new_id, now_millis, Bookmark, DownloadRecord, SavedTab, ScrapItem, SpeedDialItem, TabGroup,
+    WorkspacePreset,
 };
 use crate::window::{BrowserApp, DeferredAction};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
-    ICoreWebView2Environment, ICoreWebView2Environment6, ICoreWebView2Environment9,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2Profile2, ICoreWebView2Settings2,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2,
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, ICoreWebView2Environment,
+    ICoreWebView2Environment6, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Profile2, ICoreWebView2Profile7, ICoreWebView2Settings2, ICoreWebView2Settings4,
     ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_2,
-    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8, COREWEBVIEW2_COLOR,
+    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8,
+    COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY,
+    COREWEBVIEW2_COLOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
@@ -41,7 +48,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE, COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BrowserExtensionEnableCompletedHandler,
+    BrowserExtensionRemoveCompletedHandler, BytesReceivedChangedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, ClearBrowsingDataCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, ContextMenuRequestedEventHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -52,9 +60,10 @@ use webview2_com::{
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, PrintToPdfCompletedHandler,
-    ProcessFailedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
-    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler,
-    ZoomFactorChangedEventHandler,
+    ProcessFailedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
+    ProfileGetBrowserExtensionsCompletedHandler, SourceChangedEventHandler,
+    StateChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
+    WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
 };
 use windows::core::{s, w, Interface, PCWSTR, PWSTR};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -435,6 +444,7 @@ pub fn init_environment(app: Rc<BrowserApp>) {
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe {
         options.set_additional_browser_arguments("--process-per-site".to_string());
+        options.set_are_browser_extensions_enabled(true);
     }
     let env_opts: ICoreWebView2EnvironmentOptions = options.into();
 
@@ -848,6 +858,13 @@ fn configure_content_webview(
     muted: bool,
     mobile: bool,
 ) {
+    let (autofill_en, pw_save_en) = {
+        let st = app.state.borrow();
+        (
+            st.storage.settings.autofill_enabled && !st.storage.incognito,
+            st.storage.settings.password_autosave && !st.storage.incognito,
+        )
+    };
     unsafe {
         if let Ok(settings) = wv.Settings() {
             let _ = settings.SetAreDefaultContextMenusEnabled(true);
@@ -855,6 +872,10 @@ fn configure_content_webview(
             let _ = settings.SetIsStatusBarEnabled(true);
             let _ = settings.SetIsZoomControlEnabled(true);
             let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                let _ = s4.SetIsGeneralAutofillEnabled(autofill_en);
+                let _ = s4.SetIsPasswordAutosaveEnabled(pw_save_en);
+            }
             if mobile {
                 if let Ok(s2) = settings.cast::<ICoreWebView2Settings2>() {
                     let ua_w = to_wide(MOBILE_USER_AGENT);
@@ -875,6 +896,10 @@ fn configure_content_webview(
         );
         let early_w = to_wide(&early_css_js);
         let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(early_w.as_ptr()), None);
+    }
+
+    if !app.extensions_synced.replace(true) {
+        sync_browser_extensions_from_profile(app);
     }
 
     // 1. Native Chromium CDP Network Blocker (`net::ERR_BLOCKED_BY_CLIENT`)
@@ -2742,6 +2767,8 @@ fn build_internal_page_data_json(app: &BrowserApp, display_url: &str) -> Option<
             "speed_dial": st.storage.speed_dial,
             "downloads": st.storage.downloads,
             "userscripts": st.storage.userscripts,
+            "browser_extensions": st.storage.browser_extensions,
+            "workspaces": st.storage.workspaces,
             "workspace_files": ws_files,
             "workspace_dir": st.storage.workspace_dir().to_string_lossy().to_string(),
             "task_manager": task_manager,
@@ -3936,7 +3963,11 @@ fn clear_all_browsing_data(app: &Rc<BrowserApp>) {
     broadcast_internal_pages(app);
 }
 
-fn build_omnibox_suggestions(app: &BrowserApp, query: &str) -> Value {
+fn build_omnibox_suggestions(
+    app: &BrowserApp,
+    query: &str,
+    remote_suggestions: &[String],
+) -> Value {
     let q = query.trim().to_lowercase();
     let st = app.state.borrow();
     let mut items: Vec<Value> = Vec::new();
@@ -3954,13 +3985,14 @@ fn build_omnibox_suggestions(app: &BrowserApp, query: &str) -> Value {
         }
 
         // 2. Bang keyword search preview (y/n/g/gh/w/d/m)
-        if let Some((label, bq, burl)) = pages::resolve_bang_search(query) {
+        let is_bang = if let Some((label, bq, burl)) = pages::resolve_bang_search(query) {
             items.push(json!({
                 "kind": "bang",
                 "title": format!("[{label}] '{bq}' 검색"),
                 "url": burl,
                 "raw": query.trim(),
             }));
+            true
         } else {
             // Default search suggestion item
             let engine = st.storage.settings.search_engine_display();
@@ -3970,9 +4002,11 @@ fn build_omnibox_suggestions(app: &BrowserApp, query: &str) -> Value {
                 "url": st.storage.settings.search_url_for(query.trim()),
                 "raw": query.trim(),
             }));
-        }
+            false
+        };
 
-        // Matching bookmarks
+        // Matching bookmarks (up to 3)
+        let mut bm_added = 0usize;
         for b in &st.storage.bookmarks {
             if b.title.to_lowercase().contains(&q) || b.url.to_lowercase().contains(&q) {
                 items.push(json!({
@@ -3980,13 +4014,15 @@ fn build_omnibox_suggestions(app: &BrowserApp, query: &str) -> Value {
                     "title": b.title,
                     "url": b.url,
                 }));
-                if items.len() >= 5 {
+                bm_added += 1;
+                if bm_added >= 3 {
                     break;
                 }
             }
         }
 
-        // Matching history
+        // Matching history (up to 3)
+        let mut hist_added = 0usize;
         for h in &st.storage.history {
             if items.iter().any(|it| it["url"].as_str() == Some(&h.url)) {
                 continue;
@@ -3997,9 +4033,31 @@ fn build_omnibox_suggestions(app: &BrowserApp, query: &str) -> Value {
                     "title": h.title,
                     "url": h.url,
                 }));
-                if items.len() >= 8 {
+                hist_added += 1;
+                if hist_added >= 3 {
                     break;
                 }
+            }
+        }
+
+        // Live remote search suggestions (Google/Naver)
+        if !is_bang && !remote_suggestions.is_empty() {
+            let engine = st.storage.settings.search_engine_display();
+            for s in remote_suggestions {
+                if items.len() >= 9 {
+                    break;
+                }
+                let url = st.storage.settings.search_url_for(s);
+                if items.iter().any(|it| it["url"].as_str() == Some(&url)) {
+                    continue;
+                }
+                items.push(json!({
+                    "kind": "suggest",
+                    "title": s,
+                    "subtitle": format!("{engine} 추천 검색어"),
+                    "url": url,
+                    "raw": s,
+                }));
             }
         }
     }
@@ -4159,7 +4217,8 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             let x = v["x"].as_i64().unwrap_or(140) as i32;
             let y = v["y"].as_i64().unwrap_or(82) as i32;
             let w = v["w"].as_i64().unwrap_or(520) as i32;
-            let payload = build_omnibox_suggestions(app, q);
+            let fetch_remote = v["fetch_remote"].as_bool().unwrap_or(false);
+            let payload = build_omnibox_suggestions(app, q, &[]);
             let urls: Vec<String> = payload["items"]
                 .as_array()
                 .map(|arr| {
@@ -4169,6 +4228,28 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 })
                 .unwrap_or_default();
             let count = urls.len();
+            let (suggest_req, engine_name) = {
+                let mut st = app.state.borrow_mut();
+                st.omnibox_query = q.to_string();
+                st.omnibox_anchor = (x, y, w);
+                st.omnibox_suggest_seq = st.omnibox_suggest_seq.wrapping_add(1);
+                let seq = st.omnibox_suggest_seq;
+                let trimmed = q.trim();
+                let looks_url = trimmed.contains("://")
+                    || trimmed.starts_with("crbrowser:")
+                    || trimmed.starts_with("about:")
+                    || (!trimmed.contains(' ') && trimmed.contains('.'));
+                let want = fetch_remote
+                    && st.storage.settings.search_suggestions
+                    && trimmed.chars().count() >= 2
+                    && !looks_url
+                    && pages::resolve_bang_search(trimmed).is_none()
+                    && pages::eval_math_expression(trimmed).is_none();
+                (
+                    if want { Some(seq) } else { None },
+                    st.storage.settings.search_engine.clone(),
+                )
+            };
             if count == 0 {
                 let is_omni = app.state.borrow().popup_kind == PopupKind::Omnibox;
                 if is_omni {
@@ -4184,6 +4265,47 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 if let Ok(s) = serde_json::to_string(&payload) {
                     app.show_popup(PopupKind::Omnibox, x, y, w.max(360), h, true, &s);
                 }
+            }
+            if let Some(seq) = suggest_req {
+                extensions::spawn_search_suggest(
+                    app.hwnd.get(),
+                    crate::window::WM_APP_SUGGEST_RESULT,
+                    seq,
+                    engine_name,
+                    q.trim().to_string(),
+                );
+            }
+        }
+        "omnibox_suggest_fetch" => {
+            let q = v["query"].as_str().unwrap_or("").trim();
+            let req = {
+                let mut st = app.state.borrow_mut();
+                let looks_url = q.contains("://")
+                    || q.starts_with("crbrowser:")
+                    || q.starts_with("about:")
+                    || (!q.contains(' ') && q.contains('.'));
+                if st.popup_kind == PopupKind::Omnibox
+                    && st.storage.settings.search_suggestions
+                    && st.omnibox_query.trim() == q
+                    && q.chars().count() >= 2
+                    && !looks_url
+                    && pages::resolve_bang_search(q).is_none()
+                    && pages::eval_math_expression(q).is_none()
+                {
+                    st.omnibox_suggest_seq = st.omnibox_suggest_seq.wrapping_add(1);
+                    Some((st.omnibox_suggest_seq, st.storage.settings.search_engine.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((seq, engine_name)) = req {
+                extensions::spawn_search_suggest(
+                    app.hwnd.get(),
+                    crate::window::WM_APP_SUGGEST_RESULT,
+                    seq,
+                    engine_name,
+                    q.to_string(),
+                );
             }
         }
         "omnibox_nav" => {
@@ -4407,6 +4529,16 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             let y = v["y"].as_i64().unwrap_or(82) as i32;
             open_profile_popup(app, x, y);
         }
+        "open_extensions_popup" => {
+            let x = v["x"].as_i64().unwrap_or(840) as i32;
+            let y = v["y"].as_i64().unwrap_or(82) as i32;
+            open_extensions_popup(app, x, y);
+        }
+        "open_workspaces_popup" => {
+            let x = v["x"].as_i64().unwrap_or(120) as i32;
+            let y = v["y"].as_i64().unwrap_or(42) as i32;
+            open_workspaces_popup(app, x, y);
+        }
         "toggle_group_collapse" => {
             if let Some(gid) = v["group_id"].as_str() {
                 {
@@ -4444,6 +4576,10 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             | "delete_scrap"
             | "download_pause"
             | "download_resume"
+            | "ext_toggle"
+            | "ext_remove"
+            | "ws_save"
+            | "ws_delete"
     ) || (in_side_panel && action == "clip_current_page");
     if !keep_open {
         app.hide_popup();
@@ -5039,6 +5175,49 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 cancel_download(app, id);
             }
         }
+        "ext_toggle" => {
+            if let Some(id) = v["id"].as_str() {
+                let enable = v["enable"].as_bool().unwrap_or(true);
+                toggle_browser_extension(app, id, enable);
+            }
+        }
+        "ext_remove" => {
+            if let Some(id) = v["id"].as_str() {
+                remove_browser_extension(app, id);
+            }
+        }
+        "ext_open_popup" => {
+            if let Some(id) = v["id"].as_str() {
+                open_extension_page(app, id, true);
+            }
+        }
+        "ext_open_options" => {
+            if let Some(id) = v["id"].as_str() {
+                open_extension_page(app, id, false);
+            }
+        }
+        "ext_install_folder" => {
+            app.post_deferred(DeferredAction::InstallExtensionFolder);
+        }
+        "open_workspaces_popup" => {
+            open_workspaces_popup(app, 60, 44);
+        }
+        "ws_save" => {
+            let name = v["name"].as_str().unwrap_or("").trim();
+            let color = v["color"].as_str().unwrap_or("#4f8cff");
+            save_workspace_preset(app, name, color);
+        }
+        "ws_load" => {
+            if let Some(id) = v["id"].as_str() {
+                let replace = v["replace"].as_bool().unwrap_or(true);
+                load_workspace_preset(app, id, replace);
+            }
+        }
+        "ws_delete" => {
+            if let Some(id) = v["id"].as_str() {
+                delete_workspace_preset(app, id);
+            }
+        }
         "exit" => app.post_deferred(DeferredAction::CloseWindow),
         _ => {}
     }
@@ -5304,13 +5483,15 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             broadcast_internal_pages(app);
         }
         "update_settings" => {
-            let (need_layout, need_vtabs, theme_changed) = {
+            let (need_layout, need_vtabs, theme_changed, autofill_changed) = {
                 let mut st = app.state.borrow_mut();
                 let prev_bm = st.storage.settings.show_bookmark_bar;
                 let prev_vtabs = st.storage.settings.vertical_tabs;
                 let prev_theme = st.storage.settings.theme.clone();
                 let prev_accent = st.storage.settings.accent_color.clone();
                 let prev_force_dark = st.storage.settings.force_dark_web;
+                let prev_autofill = st.storage.settings.autofill_enabled;
+                let prev_pw = st.storage.settings.password_autosave;
                 let s = &mut st.storage.settings;
                 if let Some(e) = v["search_engine"].as_str() {
                     s.search_engine = e.to_string();
@@ -5372,14 +5553,31 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 if let Some(b) = v["https_first"].as_bool() {
                     s.https_first = b;
                 }
+                if let Some(b) = v["search_suggestions"].as_bool() {
+                    s.search_suggestions = b;
+                }
+                if let Some(b) = v["autofill_enabled"].as_bool() {
+                    s.autofill_enabled = b;
+                }
+                if let Some(b) = v["password_autosave"].as_bool() {
+                    s.password_autosave = b;
+                }
+                if let Some(b) = v["clear_on_exit"].as_bool() {
+                    s.clear_on_exit = b;
+                }
+                if let Some(b) = v["confirm_close_multiple_tabs"].as_bool() {
+                    s.confirm_close_multiple_tabs = b;
+                }
                 let bm_changed = prev_bm != s.show_bookmark_bar || prev_vtabs != s.vertical_tabs;
                 let want_vtabs = s.vertical_tabs;
                 let th_changed = prev_theme != s.theme
                     || prev_accent != s.accent_color
                     || prev_force_dark != s.force_dark_web;
+                let af_changed =
+                    prev_autofill != s.autofill_enabled || prev_pw != s.password_autosave;
                 st.storage.save_settings();
                 st.set_toast("설정이 저장되었습니다", "success");
-                (bm_changed, want_vtabs, th_changed)
+                (bm_changed, want_vtabs, th_changed, af_changed)
             };
             if need_vtabs {
                 ensure_vtabs_webview(app);
@@ -5389,6 +5587,9 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             }
             if theme_changed {
                 apply_theme_to_all_webviews(app);
+            }
+            if autofill_changed {
+                apply_autofill_settings_to_all_tabs(app);
             }
             sync_adblock_to_all_tabs(app);
             push_ui_state(app);
@@ -5432,6 +5633,66 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             broadcast_internal_pages(app);
         }
         "clear_browsing_data" => clear_all_browsing_data(app),
+        "clear_browsing_data_selective" => {
+            let range = v["range"].as_str().unwrap_or("all");
+            let cache = v["cache"].as_bool().unwrap_or(true);
+            let cookies = v["cookies"].as_bool().unwrap_or(true);
+            let history = v["history"].as_bool().unwrap_or(true);
+            let downloads = v["downloads"].as_bool().unwrap_or(false);
+            clear_browsing_data_selective(app, range, cache, cookies, history, downloads);
+        }
+        "ext_install_folder" => {
+            app.post_deferred(DeferredAction::InstallExtensionFolder);
+        }
+        "ext_install_crx" => {
+            app.post_deferred(DeferredAction::InstallExtensionCrxFile);
+        }
+        "ext_install_store" => {
+            let input = v["input"].as_str().unwrap_or("").trim();
+            if let Some(store_id) = ext_store::parse_chrome_store_id(input) {
+                let dest = app.state.borrow().storage.extensions_dir().join(&store_id);
+                app.state
+                    .borrow_mut()
+                    .set_toast("Chrome 웹 스토어에서 확장을 다운로드하는 중...", "info");
+                push_ui_state(app);
+                ext_store::spawn_install_from_store(
+                    app.hwnd.get(),
+                    crate::window::WM_APP_CRX_INSTALL_RESULT,
+                    store_id,
+                    dest,
+                );
+            } else {
+                app.state.borrow_mut().set_toast(
+                    "올바른 Chrome 웹 스토어 URL 또는 32자 확장 ID를 입력해 주세요",
+                    "warn",
+                );
+                push_ui_state(app);
+            }
+        }
+        "ext_toggle" => {
+            if let Some(id) = v["id"].as_str() {
+                let enable = v["enable"].as_bool().unwrap_or(true);
+                toggle_browser_extension(app, id, enable);
+            }
+        }
+        "ext_remove" => {
+            if let Some(id) = v["id"].as_str() {
+                remove_browser_extension(app, id);
+            }
+        }
+        "ext_open_popup" => {
+            if let Some(id) = v["id"].as_str() {
+                open_extension_page(app, id, true);
+            }
+        }
+        "ext_open_options" => {
+            if let Some(id) = v["id"].as_str() {
+                open_extension_page(app, id, false);
+            }
+        }
+        "ext_refresh" => {
+            sync_browser_extensions_from_profile(app);
+        }
         "optimize_memory" => optimize_memory_now(app),
         "check_update" => {
             app.state
@@ -5746,6 +6007,7 @@ fn open_command_palette(app: &BrowserApp) {
             "tabs": snap.tabs,
             "bookmarks": st.storage.bookmarks,
             "history": hist,
+            "workspaces": st.storage.workspaces,
             "split_active": snap.split_active,
             "force_dark": st.storage.settings.force_dark_web,
             "theme": st.storage.settings.theme,
@@ -6416,6 +6678,63 @@ pub fn handle_deferred_action(app: &Rc<BrowserApp>, action: DeferredAction) {
             if let Some(path) = crate::window::pick_save_pdf_dialog(app.hwnd.get(), &suggested_name)
             {
                 save_page_pdf_to_path(app, tab_id, path);
+            }
+        }
+        DeferredAction::InstallExtensionFolder => {
+            if let Some(dir) = crate::window::pick_folder_dialog(
+                app.hwnd.get(),
+                "압축 해제된 Chrome / Edge 확장 폴더 선택 (manifest.json 포함)",
+            ) {
+                add_browser_extension_from_dir(app, dir, false);
+            }
+        }
+        DeferredAction::InstallExtensionCrxFile => {
+            if let Some(file_path) = crate::window::pick_open_file_dialog(
+                app.hwnd.get(),
+                "Chrome / Edge 확장 패키지 (.crx / .zip) 선택",
+                &[
+                    ("확장 패키지 (*.crx;*.zip)", "*.crx;*.zip"),
+                    ("모든 파일 (*.*)", "*.*"),
+                ],
+            ) {
+                match std::fs::read(&file_path) {
+                    Ok(bytes) => {
+                        let stem = file_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("ext")
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                            .take(32)
+                            .collect::<String>();
+                        let folder_name = if stem.is_empty() {
+                            format!("crx_{}", now_millis())
+                        } else {
+                            format!("{stem}_{}", now_millis() % 100_000)
+                        };
+                        let dest = app
+                            .state
+                            .borrow()
+                            .storage
+                            .extensions_dir()
+                            .join(folder_name);
+                        match ext_store::extract_crx_or_zip_to_dir(&bytes, &dest) {
+                            Ok(ext_root) => add_browser_extension_from_dir(app, ext_root, true),
+                            Err(e) => {
+                                app.state
+                                    .borrow_mut()
+                                    .set_toast(format!("확장 압축 해제 실패: {e}"), "warn");
+                                push_ui_state(app);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        app.state
+                            .borrow_mut()
+                            .set_toast(format!("파일 읽기 실패: {e}"), "warn");
+                        push_ui_state(app);
+                    }
+                }
             }
         }
         DeferredAction::CodeSaveLocalFile {
@@ -7389,5 +7708,822 @@ fn resume_download(app: &Rc<BrowserApp>, id: &str) {
         push_ui_state(app);
         broadcast_internal_pages(app);
         refresh_downloads_popup_if_open(app);
+    }
+}
+
+fn any_content_webview(app: &BrowserApp) -> Option<ICoreWebView2> {
+    app.state
+        .borrow()
+        .tabs
+        .iter()
+        .find_map(|t| t.webview.clone())
+        .or_else(|| app.chrome_wv.borrow().clone())
+}
+
+fn apply_autofill_settings_to_all_tabs(app: &BrowserApp) {
+    let (autofill_en, pw_save_en, wvs): (bool, bool, Vec<ICoreWebView2>) = {
+        let st = app.state.borrow();
+        let list = st
+            .tabs
+            .iter()
+            .filter_map(|t| t.webview.clone())
+            .collect();
+        (
+            st.storage.settings.autofill_enabled && !st.storage.incognito,
+            st.storage.settings.password_autosave && !st.storage.incognito,
+            list,
+        )
+    };
+    for wv in wvs {
+        unsafe {
+            if let Ok(settings) = wv.Settings() {
+                if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                    let _ = s4.SetIsGeneralAutofillEnabled(autofill_en);
+                    let _ = s4.SetIsPasswordAutosaveEnabled(pw_save_en);
+                }
+            }
+        }
+    }
+}
+
+fn clear_browsing_data_selective(
+    app: &Rc<BrowserApp>,
+    range: &str,
+    cache: bool,
+    cookies: bool,
+    history: bool,
+    downloads: bool,
+) {
+    if !cache && !cookies && !history && !downloads {
+        app.state
+            .borrow_mut()
+            .set_toast("삭제할 항목을 하나 이상 선택해 주세요", "warn");
+        push_ui_state(app);
+        return;
+    }
+
+    let mut bits: i32 = 0;
+    if cache {
+        bits |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0;
+    }
+    if cookies {
+        bits |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE.0;
+    }
+    if history {
+        bits |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0;
+    }
+    if downloads {
+        bits |= COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0;
+    }
+
+    let now_ms = now_millis();
+    let window_ms: Option<u64> = match range {
+        "1h" => Some(3_600_000),
+        "24h" => Some(86_400_000),
+        "7d" => Some(7 * 86_400_000),
+        _ => None,
+    };
+
+    if bits != 0 {
+        if let Some(wv) = any_content_webview(app) {
+            if let Ok(wv13) = wv.cast::<ICoreWebView2_13>() {
+                if let Ok(profile) = unsafe { wv13.Profile() } {
+                    if let Ok(p2) = profile.cast::<ICoreWebView2Profile2>() {
+                        let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(bits);
+                        let h = ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(())));
+                        unsafe {
+                            if let Some(w_ms) = window_ms {
+                                let end_sec = (now_ms as f64) / 1000.0;
+                                let start_sec = (now_ms.saturating_sub(w_ms) as f64) / 1000.0;
+                                let _ = p2.ClearBrowsingDataInTimeRange(kinds, start_sec, end_sec, &h);
+                            } else {
+                                let _ = p2.ClearBrowsingData(kinds, &h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let cutoff_ms = window_ms.map(|w| now_ms.saturating_sub(w)).unwrap_or(0);
+    {
+        let mut st = app.state.borrow_mut();
+        if history {
+            if cutoff_ms == 0 {
+                st.storage.history.clear();
+            } else {
+                st.storage.history.retain(|h| h.visited_at < cutoff_ms);
+            }
+            st.storage.save_history();
+        }
+        if downloads {
+            if cutoff_ms == 0 {
+                st.storage.downloads.retain(|d| d.state == "in_progress");
+            } else {
+                st.storage
+                    .downloads
+                    .retain(|d| d.state == "in_progress" || d.started_at < cutoff_ms);
+            }
+            st.storage.save_downloads();
+        }
+        let range_label = match range {
+            "1h" => "최근 1시간",
+            "24h" => "최근 24시간",
+            "7d" => "최근 7일",
+            _ => "전체 기간",
+        };
+        let mut parts = Vec::new();
+        if cache {
+            parts.push("캐시");
+        }
+        if cookies {
+            parts.push("쿠키");
+        }
+        if history {
+            parts.push("방문 기록");
+        }
+        if downloads {
+            parts.push("다운로드 기록");
+        }
+        st.set_toast(
+            format!("{range_label} {} 삭제 완료", parts.join(" · ")),
+            "success",
+        );
+    }
+    push_ui_state(app);
+    broadcast_internal_pages(app);
+}
+
+/// Clears disk cache, cache storage, and cookies asynchronously right before process teardown.
+/// Returns `true` if async clear was scheduled (and `app.finish_close()` will be invoked on completion).
+pub fn clear_cache_cookies_on_exit(app: &Rc<BrowserApp>) -> bool {
+    let Some(wv) = any_content_webview(app) else {
+        return false;
+    };
+    let Ok(wv13) = wv.cast::<ICoreWebView2_13>() else {
+        return false;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        return false;
+    };
+    let Ok(p2) = profile.cast::<ICoreWebView2Profile2>() else {
+        return false;
+    };
+    let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(
+        COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE.0
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0,
+    );
+    let app_c = Rc::clone(app);
+    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+        app_c.finish_close();
+        Ok(())
+    }));
+    unsafe { p2.ClearBrowsingData(kinds, &handler).is_ok() }
+}
+
+pub fn handle_suggest_outcome(app: &Rc<BrowserApp>, outcome: extensions::SuggestOutcome) {
+    if outcome.suggestions.is_empty() {
+        return;
+    }
+    let anchor_opt = {
+        let st = app.state.borrow();
+        if st.popup_kind == PopupKind::Omnibox
+            && st.omnibox_suggest_seq == outcome.seq
+            && st.omnibox_query.trim() == outcome.query
+        {
+            Some((st.omnibox_query.clone(), st.omnibox_anchor))
+        } else {
+            None
+        }
+    };
+    let Some((query, (x, y, w))) = anchor_opt else {
+        return;
+    };
+    let payload = build_omnibox_suggestions(app, &query, &outcome.suggestions);
+    let urls: Vec<String> = payload["items"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|it| it["url"].as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let count = urls.len();
+    if count == 0 {
+        return;
+    }
+    {
+        let mut st = app.state.borrow_mut();
+        st.omnibox_urls = urls;
+        if let Some(sel) = st.omnibox_selected {
+            if sel >= count {
+                st.omnibox_selected = None;
+            }
+        }
+    }
+    let h = (count as i32 * 44 + 14).min(420);
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::Omnibox, x, y, w.max(360), h, true, &s);
+    }
+}
+
+fn add_browser_extension_from_dir(app: &Rc<BrowserApp>, dir: std::path::PathBuf, managed: bool) {
+    let meta = match ext_store::read_manifest_meta(&dir) {
+        Ok(m) => m,
+        Err(e) => {
+            app.state.borrow_mut().set_toast(e, "warn");
+            push_ui_state(app);
+            return;
+        }
+    };
+    let ext_store::ManifestMeta {
+        name: m_name,
+        version: m_ver,
+        description: m_desc,
+        popup_path: m_popup,
+        options_path: m_options,
+    } = meta;
+    let Some(wv) = any_content_webview(app) else {
+        app.state
+            .borrow_mut()
+            .set_toast("WebView2 프로필이 아직 준비되지 않았습니다", "warn");
+        push_ui_state(app);
+        return;
+    };
+    let Ok(wv13) = wv.cast::<ICoreWebView2_13>() else {
+        return;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        return;
+    };
+    let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() else {
+        app.state.borrow_mut().set_toast(
+            "현재 WebView2 런타임이 외부 확장 API를 지원하지 않습니다",
+            "warn",
+        );
+        push_ui_state(app);
+        return;
+    };
+
+    let dir_str = dir.to_string_lossy().to_string();
+    let dir_w = to_wide(&dir_str);
+    let app_c = Rc::clone(app);
+    let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext_opt| {
+        if hr.is_err() {
+            app_c.state.borrow_mut().set_toast(
+                "확장 프로그램 설치에 실패했습니다 (Manifest V3 호환 및 폴더 경로를 확인하세요)",
+                "warn",
+            );
+            push_ui_state(&app_c);
+            return Ok(());
+        }
+        if let Some(ext) = ext_opt {
+            let mut id_raw = PWSTR::null();
+            let mut name_raw = PWSTR::null();
+            let mut enabled = windows::Win32::Foundation::BOOL(1);
+            unsafe {
+                let _ = ext.Id(&mut id_raw);
+                let _ = ext.Name(&mut name_raw);
+                let _ = ext.IsEnabled(&mut enabled);
+            }
+            let id = take_pwstr(id_raw);
+            let wv_name = take_pwstr(name_raw);
+            let final_name = if !m_name.trim().is_empty() && !m_name.starts_with("__MSG_") {
+                m_name.clone()
+            } else if !wv_name.trim().is_empty() {
+                wv_name
+            } else {
+                "확장 프로그램".to_string()
+            };
+            {
+                let mut st = app_c.state.borrow_mut();
+                st.storage.browser_extensions.retain(|e| e.id != id);
+                st.storage.browser_extensions.push(BrowserExtensionMeta {
+                    id,
+                    name: final_name.clone(),
+                    version: m_ver.clone(),
+                    description: m_desc.clone(),
+                    path: dir_str.clone(),
+                    popup_path: m_popup.clone(),
+                    options_path: m_options.clone(),
+                    enabled: enabled.as_bool(),
+                    managed,
+                });
+                st.storage.save_browser_extensions();
+                st.set_toast(format!("확장 설치 완료: {final_name}"), "success");
+            }
+            push_ui_state(&app_c);
+            broadcast_internal_pages(&app_c);
+            refresh_extensions_popup_if_open(&app_c);
+        }
+        Ok(())
+    }));
+
+    unsafe {
+        if p7.AddBrowserExtension(PCWSTR(dir_w.as_ptr()), &handler).is_err() {
+            app.state
+                .borrow_mut()
+                .set_toast("확장 프로그램 등록 호출 실패", "warn");
+            push_ui_state(app);
+        }
+    }
+}
+
+fn sync_browser_extensions_from_profile(app: &Rc<BrowserApp>) {
+    let Some(wv) = any_content_webview(app) else {
+        return;
+    };
+    let Ok(wv13) = wv.cast::<ICoreWebView2_13>() else {
+        return;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        return;
+    };
+    let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() else {
+        return;
+    };
+    let app_c = Rc::clone(app);
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list_opt| {
+        if hr.is_err() {
+            return Ok(());
+        }
+        let Some(list) = list_opt else {
+            return Ok(());
+        };
+        let mut count: u32 = 0;
+        unsafe {
+            let _ = list.Count(&mut count);
+        }
+        let mut live: Vec<(String, String, bool)> = Vec::new();
+        for i in 0..count {
+            if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                let mut id_raw = PWSTR::null();
+                let mut name_raw = PWSTR::null();
+                let mut enabled = windows::Win32::Foundation::BOOL(1);
+                unsafe {
+                    let _ = ext.Id(&mut id_raw);
+                    let _ = ext.Name(&mut name_raw);
+                    let _ = ext.IsEnabled(&mut enabled);
+                }
+                let id = take_pwstr(id_raw);
+                let name = take_pwstr(name_raw);
+                if !id.is_empty() {
+                    live.push((id, name, enabled.as_bool()));
+                }
+            }
+        }
+        {
+            let mut st = app_c.state.borrow_mut();
+            let old = st.storage.browser_extensions.clone();
+            let mut synced: Vec<BrowserExtensionMeta> = Vec::new();
+            for (id, name, enabled) in live {
+                // Skip WebView2's built-in internal Edge system extensions (PDF Viewer, Clipboard)
+                if matches!(
+                    id.as_str(),
+                    "mhjfbmdgcfjbbpaeojofohoefgiehjai" | "dgikikfkllikcanfonkcabmbdfmgleag"
+                ) || name == "Microsoft Edge PDF Viewer"
+                    || name == "Microsoft Clipboard Extension"
+                {
+                    continue;
+                }
+                if let Some(mut existing) = old.iter().find(|e| e.id == id).cloned() {
+                    existing.enabled = enabled;
+                    if existing.name.trim().is_empty() && !name.trim().is_empty() {
+                        existing.name = name;
+                    }
+                    synced.push(existing);
+                } else {
+                    synced.push(BrowserExtensionMeta {
+                        id,
+                        name: if name.trim().is_empty() {
+                            "확장 프로그램".to_string()
+                        } else {
+                            name
+                        },
+                        version: String::new(),
+                        description: String::new(),
+                        path: String::new(),
+                        popup_path: None,
+                        options_path: None,
+                        enabled,
+                        managed: false,
+                    });
+                }
+            }
+            st.storage.browser_extensions = synced;
+            st.storage.save_browser_extensions();
+        }
+        push_ui_state(&app_c);
+        broadcast_internal_pages(&app_c);
+        refresh_extensions_popup_if_open(&app_c);
+        Ok(())
+    }));
+    unsafe {
+        let _ = p7.GetBrowserExtensions(&handler);
+    }
+}
+
+fn toggle_browser_extension(app: &Rc<BrowserApp>, ext_id: &str, enable: bool) {
+    let Some(wv) = any_content_webview(app) else {
+        return;
+    };
+    let Ok(wv13) = wv.cast::<ICoreWebView2_13>() else {
+        return;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        return;
+    };
+    let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() else {
+        return;
+    };
+    let target_id = ext_id.to_string();
+    let app_c = Rc::clone(app);
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list_opt| {
+        if hr.is_err() {
+            return Ok(());
+        }
+        let Some(list) = list_opt else {
+            return Ok(());
+        };
+        let mut count: u32 = 0;
+        unsafe {
+            let _ = list.Count(&mut count);
+        }
+        for i in 0..count {
+            if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                let mut id_raw = PWSTR::null();
+                unsafe {
+                    let _ = ext.Id(&mut id_raw);
+                }
+                if take_pwstr(id_raw) == target_id {
+                    let app_done = Rc::clone(&app_c);
+                    let id_done = target_id.clone();
+                    let en_handler = BrowserExtensionEnableCompletedHandler::create(Box::new(move |eh| {
+                        if eh.is_ok() {
+                            let mut st = app_done.state.borrow_mut();
+                            if let Some(m) = st
+                                .storage
+                                .browser_extensions
+                                .iter_mut()
+                                .find(|e| e.id == id_done)
+                            {
+                                m.enabled = enable;
+                            }
+                            st.storage.save_browser_extensions();
+                            st.set_toast(
+                                if enable {
+                                    "확장 프로그램이 활성화되었습니다"
+                                } else {
+                                    "확장 프로그램이 비활성화되었습니다"
+                                },
+                                "info",
+                            );
+                            drop(st);
+                            push_ui_state(&app_done);
+                            broadcast_internal_pages(&app_done);
+                            refresh_extensions_popup_if_open(&app_done);
+                        }
+                        Ok(())
+                    }));
+                    unsafe {
+                        let _ = ext.Enable(enable, &en_handler);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = p7.GetBrowserExtensions(&handler);
+    }
+}
+
+fn remove_browser_extension(app: &Rc<BrowserApp>, ext_id: &str) {
+    let Some(wv) = any_content_webview(app) else {
+        return;
+    };
+    let Ok(wv13) = wv.cast::<ICoreWebView2_13>() else {
+        return;
+    };
+    let Ok(profile) = (unsafe { wv13.Profile() }) else {
+        return;
+    };
+    let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() else {
+        return;
+    };
+    let target_id = ext_id.to_string();
+    let app_c = Rc::clone(app);
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list_opt| {
+        if hr.is_err() {
+            return Ok(());
+        }
+        let Some(list) = list_opt else {
+            return Ok(());
+        };
+        let mut count: u32 = 0;
+        unsafe {
+            let _ = list.Count(&mut count);
+        }
+        for i in 0..count {
+            if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                let mut id_raw = PWSTR::null();
+                unsafe {
+                    let _ = ext.Id(&mut id_raw);
+                }
+                if take_pwstr(id_raw) == target_id {
+                    let app_done = Rc::clone(&app_c);
+                    let id_done = target_id.clone();
+                    let rm_handler = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |rh| {
+                        if rh.is_ok() {
+                            let managed_path = {
+                                let mut st = app_done.state.borrow_mut();
+                                let p = st
+                                    .storage
+                                    .browser_extensions
+                                    .iter()
+                                    .find(|e| e.id == id_done && e.managed)
+                                    .map(|e| e.path.clone());
+                                st.storage.browser_extensions.retain(|e| e.id != id_done);
+                                st.storage.save_browser_extensions();
+                                st.set_toast("확장 프로그램이 제거되었습니다", "info");
+                                p
+                            };
+                            if let Some(p) = managed_path {
+                                if !p.is_empty() {
+                                    let _ = std::fs::remove_dir_all(p);
+                                }
+                            }
+                            push_ui_state(&app_done);
+                            broadcast_internal_pages(&app_done);
+                            refresh_extensions_popup_if_open(&app_done);
+                        }
+                        Ok(())
+                    }));
+                    unsafe {
+                        let _ = ext.Remove(&rm_handler);
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = p7.GetBrowserExtensions(&handler);
+    }
+}
+
+fn open_extension_page(app: &Rc<BrowserApp>, ext_id: &str, prefer_popup: bool) {
+    let url_opt = {
+        let st = app.state.borrow();
+        st.storage
+            .browser_extensions
+            .iter()
+            .find(|e| e.id == ext_id)
+            .and_then(|e| {
+                let rel = if prefer_popup {
+                    e.popup_path.as_deref().or(e.options_path.as_deref())
+                } else {
+                    e.options_path.as_deref().or(e.popup_path.as_deref())
+                };
+                rel.map(|r| format!("chrome-extension://{}/{}", e.id, r.trim_start_matches('/')))
+            })
+    };
+    if let Some(url) = url_opt {
+        create_tab(app, &url, "", false, true, false);
+    } else {
+        app.state
+            .borrow_mut()
+            .set_toast("이 확장은 별도의 팝업 또는 옵션 페이지가 없습니다", "info");
+        push_ui_state(app);
+    }
+}
+
+pub fn handle_crx_install_outcome(app: &Rc<BrowserApp>, outcome: ext_store::CrxInstallOutcome) {
+    match outcome.result {
+        Ok((ext_root, _store_id)) => {
+            add_browser_extension_from_dir(app, ext_root, true);
+        }
+        Err(e) => {
+            app.state
+                .borrow_mut()
+                .set_toast(format!("확장 스토어 설치 실패: {e}"), "warn");
+            push_ui_state(app);
+        }
+    }
+}
+
+fn build_extensions_popup_payload(app: &BrowserApp) -> Value {
+    let st = app.state.borrow();
+    json!({
+        "kind": "extensions",
+        "extensions": st.storage.browser_extensions,
+        "theme": st.storage.settings.theme,
+        "accent": st.storage.settings.accent_color,
+    })
+}
+
+fn open_extensions_popup(app: &BrowserApp, x: i32, y: i32) {
+    if app.state.borrow().popup_kind == PopupKind::Extensions {
+        app.hide_popup();
+        return;
+    }
+    let payload = build_extensions_popup_payload(app);
+    let count = app.state.borrow().storage.browser_extensions.len();
+    let h = if count == 0 {
+        220
+    } else {
+        (135 + count * 58).min(460) as i32
+    };
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::Extensions, x - 300, y, 330, h, false, &s);
+    }
+}
+
+fn refresh_extensions_popup_if_open(app: &BrowserApp) {
+    if app.state.borrow().popup_kind != PopupKind::Extensions {
+        return;
+    }
+    let payload = build_extensions_popup_payload(app);
+    if let Ok(s) = serde_json::to_string(&payload) {
+        if let Some(wv) = app.popup_wv.borrow().clone() {
+            let w = to_wide(&s);
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+            }
+        }
+    }
+}
+
+fn build_workspaces_popup_payload(app: &BrowserApp) -> Value {
+    let st = app.state.borrow();
+    json!({
+        "kind": "workspaces",
+        "workspaces": st.storage.workspaces,
+        "current_tab_count": st.tabs.len(),
+        "theme": st.storage.settings.theme,
+        "accent": st.storage.settings.accent_color,
+    })
+}
+
+fn open_workspaces_popup(app: &BrowserApp, x: i32, y: i32) {
+    if app.state.borrow().popup_kind == PopupKind::Workspaces {
+        app.hide_popup();
+        return;
+    }
+    let payload = build_workspaces_popup_payload(app);
+    let count = app.state.borrow().storage.workspaces.len();
+    let h = (210 + count * 56).min(480) as i32;
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::Workspaces, x, y, 330, h, false, &s);
+    }
+}
+
+fn refresh_workspaces_popup_if_open(app: &BrowserApp) {
+    if app.state.borrow().popup_kind != PopupKind::Workspaces {
+        return;
+    }
+    let payload = build_workspaces_popup_payload(app);
+    if let Ok(s) = serde_json::to_string(&payload) {
+        if let Some(wv) = app.popup_wv.borrow().clone() {
+            let w = to_wide(&s);
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+            }
+        }
+    }
+}
+
+fn save_workspace_preset(app: &BrowserApp, raw_name: &str, color: &str) {
+    let mut st = app.state.borrow_mut();
+    let tabs: Vec<SavedTab> = st
+        .tabs
+        .iter()
+        .map(|t| SavedTab {
+            url: t.url.clone(),
+            title: t.title.clone(),
+            pinned: t.pinned,
+            group_id: None,
+        })
+        .collect();
+    if tabs.is_empty() {
+        st.set_toast("저장할 탭이 없습니다", "warn");
+        drop(st);
+        push_ui_state(app);
+        return;
+    }
+    let name = if raw_name.is_empty() {
+        format!("워크스페이스 {}", st.storage.workspaces.len() + 1)
+    } else {
+        raw_name.to_string()
+    };
+    let clean_color = if color.starts_with('#') && color.len() == 7 {
+        color.to_string()
+    } else {
+        "#4f8cff".to_string()
+    };
+    let tab_len = tabs.len();
+    st.storage.workspaces.insert(
+        0,
+        WorkspacePreset {
+            id: new_id(),
+            name: name.clone(),
+            color: clean_color,
+            tabs,
+            created_at: now_millis(),
+        },
+    );
+    st.storage.save_workspaces();
+    st.set_toast(
+        format!("워크스페이스 '{name}' 저장됨 ({tab_len}개 탭)"),
+        "success",
+    );
+    drop(st);
+    push_ui_state(app);
+    broadcast_internal_pages(app);
+    refresh_workspaces_popup_if_open(app);
+}
+
+fn load_workspace_preset(app: &Rc<BrowserApp>, id: &str, replace: bool) {
+    let ws_opt = app
+        .state
+        .borrow()
+        .storage
+        .workspaces
+        .iter()
+        .find(|w| w.id == id)
+        .cloned();
+    let Some(ws) = ws_opt else {
+        return;
+    };
+    if ws.tabs.is_empty() {
+        return;
+    }
+
+    if replace {
+        let old_ctrls: Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)> = {
+            let mut st = app.state.borrow_mut();
+            let list = st
+                .tabs
+                .iter_mut()
+                .filter_map(|t| t.controller.take().map(|c| (c, t.webview.take())))
+                .collect();
+            st.tabs.clear();
+            st.groups.clear();
+            st.left_tab_id = None;
+            st.right_tab_id = None;
+            st.active_pane = ActivePane::Left;
+            list
+        };
+        for (ctrl, wv) in old_ctrls {
+            app.defer_close_webview(ctrl, wv);
+        }
+    }
+
+    let mut first_new_id: Option<u64> = None;
+    for (idx, t) in ws.tabs.iter().enumerate() {
+        let tid = create_tab(app, &t.url, &t.title, t.pinned, idx == 0, false);
+        if first_new_id.is_none() {
+            first_new_id = Some(tid);
+        }
+    }
+    if let Some(fid) = first_new_id {
+        activate_tab(app, fid);
+    }
+    {
+        let mut st = app.state.borrow_mut();
+        st.save_session();
+        let mode = if replace { "전환" } else { "추가 열기" };
+        st.set_toast(
+            format!("워크스페이스 '{}' {mode} ({}개 탭)", ws.name, ws.tabs.len()),
+            "success",
+        );
+    }
+    app.layout_webviews();
+    push_ui_state(app);
+}
+
+fn delete_workspace_preset(app: &BrowserApp, id: &str) {
+    let removed = {
+        let mut st = app.state.borrow_mut();
+        let before = st.storage.workspaces.len();
+        st.storage.workspaces.retain(|w| w.id != id);
+        if st.storage.workspaces.len() < before {
+            st.storage.save_workspaces();
+            st.set_toast("워크스페이스가 삭제되었습니다", "info");
+            true
+        } else {
+            false
+        }
+    };
+    if removed {
+        push_ui_state(app);
+        broadcast_internal_pages(app);
+        refresh_workspaces_popup_if_open(app);
     }
 }

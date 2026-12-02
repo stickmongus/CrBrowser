@@ -2,6 +2,7 @@
 
 mod adblock;
 mod code_runner;
+mod ext_store;
 mod extensions;
 mod pages;
 mod state;

@@ -1,3 +1,4 @@
+use crate::ext_store::BrowserExtensionMeta;
 use crate::extensions::UserScript;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -58,6 +59,11 @@ pub struct Settings {
     pub site_permissions: HashMap<String, HashMap<String, String>>,
     pub vertical_tabs: bool,
     pub vertical_tabs_collapsed: bool,
+    pub search_suggestions: bool,
+    pub autofill_enabled: bool,
+    pub password_autosave: bool,
+    pub clear_on_exit: bool,
+    pub confirm_close_multiple_tabs: bool,
 }
 
 impl Default for Settings {
@@ -90,6 +96,11 @@ impl Default for Settings {
             site_permissions: HashMap::new(),
             vertical_tabs: false,
             vertical_tabs_collapsed: false,
+            search_suggestions: true,
+            autofill_enabled: true,
+            password_autosave: true,
+            clear_on_exit: false,
+            confirm_close_multiple_tabs: false,
         }
     }
 }
@@ -221,6 +232,15 @@ pub struct ScrapItem {
     pub created_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspacePreset {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub tabs: Vec<SavedTab>,
+    pub created_at: u64,
+}
+
 pub struct Storage {
     pub base_dir: PathBuf,
     pub profile_id: String,
@@ -236,6 +256,8 @@ pub struct Storage {
     pub userscripts: Vec<UserScript>,
     pub quick_note: QuickNote,
     pub scraps: Vec<ScrapItem>,
+    pub browser_extensions: Vec<BrowserExtensionMeta>,
+    pub workspaces: Vec<WorkspacePreset>,
 }
 
 pub fn sanitize_profile_id(raw: &str) -> String {
@@ -379,6 +401,10 @@ impl Storage {
 
         let quick_note: QuickNote = read_json(&v2_dir.join("notes.json")).unwrap_or_default();
         let scraps: Vec<ScrapItem> = read_json(&v2_dir.join("scraps.json")).unwrap_or_default();
+        let browser_extensions: Vec<BrowserExtensionMeta> =
+            read_json(&v2_dir.join("browser_extensions.json")).unwrap_or_default();
+        let workspaces: Vec<WorkspacePreset> =
+            read_json(&v2_dir.join("workspaces.json")).unwrap_or_default();
 
         let storage = Self {
             base_dir,
@@ -395,6 +421,8 @@ impl Storage {
             userscripts,
             quick_note,
             scraps,
+            browser_extensions,
+            workspaces,
         };
         if !incognito {
             storage.save_settings();
@@ -826,6 +854,27 @@ impl Storage {
         if !self.incognito {
             write_json(&self.v2_dir.join("scraps.json"), &self.scraps);
         }
+    }
+
+    pub fn save_browser_extensions(&self) {
+        if !self.incognito {
+            write_json(
+                &self.v2_dir.join("browser_extensions.json"),
+                &self.browser_extensions,
+            );
+        }
+    }
+
+    pub fn save_workspaces(&self) {
+        if !self.incognito {
+            write_json(&self.v2_dir.join("workspaces.json"), &self.workspaces);
+        }
+    }
+
+    pub fn extensions_dir(&self) -> PathBuf {
+        let dir = self.v2_dir.join("browser_extensions");
+        let _ = fs::create_dir_all(&dir);
+        dir
     }
 
     pub fn load_session(&self) -> Option<SessionData> {

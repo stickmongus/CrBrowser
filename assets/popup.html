@@ -387,6 +387,7 @@ const ICONS = {
   lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
   folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+  layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
   calc: '<rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="11" x2="10" y2="11"/><line x1="14" y1="11" x2="16" y2="11"/><line x1="8" y1="15" x2="10" y2="15"/><line x1="14" y1="15" x2="16" y2="15"/>'
 };
 
@@ -419,7 +420,7 @@ function renderOmnibox(data) {
       : it.kind === 'bookmark' ? 'star'
       : it.kind === 'history' ? 'clock'
       : 'search';
-    const sub = it.kind === 'calc' ? (it.subtitle || '') : (it.url || '');
+    const sub = (it.kind === 'calc' || it.kind === 'suggest') ? (it.subtitle || '') : (it.url || '');
     d.innerHTML = `<span class="omni-ic ${it.kind === 'bookmark' ? 'star' : ''}">${svg(icName)}</span><div class="omni-meta"><div class="omni-title">${esc(it.title)}</div><div class="omni-url">${esc(sub)}</div></div>`;
     d.onmousedown = (e) => {
       e.preventDefault();
@@ -451,6 +452,7 @@ function renderMainMenu(s) {
     root.appendChild(menuItem('swap', '분할 화면 좌우 바꾸기', '', 'swap_split'));
   }
   root.appendChild(menuItem('sidebar', s.settings.vertical_tabs ? '상단 가로 탭으로 전환' : '세로 탭 모드 (Vertical Tabs)', '', 'toggle_vertical_tabs'));
+  root.appendChild(menuItem('layers', '워크스페이스 · 탭 세트', '', 'open_workspaces_popup'));
   root.appendChild(menuItem('trash', '중복 탭 한 번에 정리', '', 'dedupe_tabs'));
 
   // Inline Zoom bar
@@ -797,9 +799,17 @@ function renderCommandPalette(d) {
       run: () => send('palette_switch_tab', { tab_id: t.id })
     });
   }
+  for (const w of (d.workspaces || [])) {
+    allEntries.push({
+      tag: '워크스페이스', icon: 'layers', title: `${w.name} (${(w.tabs||[]).length}개 탭)`, sub: '워크스페이스로 전환',
+      run: () => send('ws_load', { id: w.id, replace: true })
+    });
+  }
   const cmds = [
     ['화면 분할 (Split View)', 'Ctrl+Shift+S', 'split', () => send('toggle_split')],
     ['세로 탭 모드 전환 (Vertical Tabs)', '', 'sidebar', () => send('toggle_vertical_tabs')],
+    ['워크스페이스 관리 · 탭 세트 저장', '', 'layers', () => send('open_workspaces_popup')],
+    ['외부 Chrome / Edge 확장 폴더 불러오기', '', 'puzzle', () => send('ext_install_folder')],
     ['중복 탭 한 번에 정리', '', 'trash', () => send('dedupe_tabs')],
     ['작업 관리자 · 메모리 모니터', 'Shift+Esc', 'zap', () => send('open_tasks')],
     ['키보드 단축키 안내', 'Ctrl+/', 'command', () => send('open_shortcuts')],
@@ -1643,6 +1653,133 @@ function renderShortcuts() {
   wrap.querySelector('#sc-close').onclick = () => send('close_popup');
 }
 
+function renderExtensions(d) {
+  root.innerHTML = '';
+  const list = d.extensions || [];
+  const wrap = document.createElement('div');
+  wrap.style.padding = '8px 10px';
+  wrap.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+      <div style="display:flex;align-items:center;gap:7px;font-weight:700;font-size:13px;">
+        <span class="item-icon">${svg('puzzle')}</span><span>외부 확장 프로그램 (${list.length})</span>
+      </div>
+      <button class="mini-btn" id="ext-mgr" style="font-size:11px;padding:3px 8px;">관리</button>
+    </div>
+    <div id="ext-items" style="display:flex;flex-direction:column;gap:6px;max-height:330px;overflow:auto;"></div>
+    <div style="display:flex;gap:6px;margin-top:10px;padding-top:8px;border-top:1px solid var(--border);">
+      <button class="sp-btn" id="ext-add-folder" style="flex:1;">폴더 불러오기</button>
+      <button class="sp-btn primary" id="ext-open-all" style="flex:1;">스토어 · 설치</button>
+    </div>
+  `;
+  root.appendChild(wrap);
+  wrap.querySelector('#ext-mgr').onclick = () => send('open_extensions');
+  wrap.querySelector('#ext-open-all').onclick = () => send('open_extensions');
+  wrap.querySelector('#ext-add-folder').onclick = () => send('ext_install_folder');
+
+  const itemsEl = wrap.querySelector('#ext-items');
+  if (!list.length) {
+    itemsEl.innerHTML = `<div style="padding:18px 10px;text-align:center;color:var(--muted);font-size:12px;line-height:1.55;">
+      설치된 Chrome / Edge 확장이 없습니다.<br>폴더 불러오기 또는 스토어에서 설치해 보세요.
+    </div>`;
+  } else {
+    for (const ex of list) {
+      const card = document.createElement('div');
+      card.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid var(--border);';
+      card.innerHTML = `
+        <div style="min-width:0;flex:1;">
+          <div style="font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:${ex.enabled ? '1' : '0.5'}">${esc(ex.name)}${ex.version ? ` <span style="font-size:10.5px;color:var(--muted);font-weight:400;">v${esc(ex.version)}</span>` : ''}</div>
+          <div style="font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(ex.description || ex.id)}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+          ${(ex.popup_path || ex.options_path) ? `<button class="mini-btn ext-open" title="팝업/옵션 열기" style="font-size:11px;padding:3px 7px;">열기</button>` : ''}
+          <button class="mini-btn ext-tog" style="font-size:11px;padding:3px 7px;${ex.enabled ? 'color:#4ade80;' : 'color:var(--muted);'}">${ex.enabled ? 'ON' : 'OFF'}</button>
+          <button class="mini-btn ext-rm" title="제거" style="padding:3px 6px;color:#f87171;">${svg('trash')}</button>
+        </div>
+      `;
+      const openBtn = card.querySelector('.ext-open');
+      if (openBtn) openBtn.onclick = () => send('ext_open_popup', { id: ex.id });
+      card.querySelector('.ext-tog').onclick = () => send('ext_toggle', { id: ex.id, enable: !ex.enabled });
+      card.querySelector('.ext-rm').onclick = () => send('ext_remove', { id: ex.id });
+      itemsEl.appendChild(card);
+    }
+  }
+}
+
+function renderWorkspaces(d) {
+  root.innerHTML = '';
+  const list = d.workspaces || [];
+  const colors = ['#4f8cff', '#30a46c', '#e5484d', '#f5a524', '#8e4ec6', '#ec4899'];
+  let pickedColor = colors[0];
+
+  const wrap = document.createElement('div');
+  wrap.style.padding = '8px 10px';
+  wrap.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+      <div style="display:flex;align-items:center;gap:7px;font-weight:700;font-size:13px;">
+        <span class="item-icon">${svg('layers')}</span><span>워크스페이스 (${list.length})</span>
+      </div>
+      <span style="font-size:11px;color:var(--muted);">현재 탭 ${d.current_tab_count || 0}개</span>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:6px;padding:8px;border-radius:9px;background:rgba(255,255,255,0.04);border:1px solid var(--border);margin-bottom:9px;">
+      <input id="ws-name" class="sp-input" placeholder="새 워크스페이스 이름 (예: 업무, 개발, 쇼핑)" autocomplete="off">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+        <div id="ws-colors" style="display:flex;gap:5px;"></div>
+        <button class="sp-btn primary" id="ws-save-btn">현재 탭 저장</button>
+      </div>
+    </div>
+    <div id="ws-list" style="display:flex;flex-direction:column;gap:5px;max-height:270px;overflow:auto;"></div>
+  `;
+  root.appendChild(wrap);
+
+  const colWrap = wrap.querySelector('#ws-colors');
+  const drawColors = () => {
+    colWrap.innerHTML = '';
+    for (const c of colors) {
+      const b = document.createElement('button');
+      b.style.cssText = `width:16px;height:16px;border-radius:50%;border:2px solid ${pickedColor === c ? '#fff' : 'transparent'};background:${c};cursor:pointer;padding:0;`;
+      b.onclick = () => { pickedColor = c; drawColors(); };
+      colWrap.appendChild(b);
+    }
+  };
+  drawColors();
+
+  const nameInp = wrap.querySelector('#ws-name');
+  const doSave = () => {
+    send('ws_save', { name: nameInp.value.trim(), color: pickedColor });
+    nameInp.value = '';
+  };
+  wrap.querySelector('#ws-save-btn').onclick = doSave;
+  nameInp.onkeydown = (e) => { if (e.key === 'Enter') doSave(); };
+
+  const listEl = wrap.querySelector('#ws-list');
+  if (!list.length) {
+    listEl.innerHTML = '<div style="padding:14px 8px;text-align:center;color:var(--muted);font-size:12px;">저장된 워크스페이스가 없습니다.<br>현재 열린 탭들을 세트로 저장해 두고 원클릭 전환해 보세요.</div>';
+  } else {
+    for (const w of list) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:8px;background:rgba(255,255,255,0.035);border:1px solid var(--border);';
+      row.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+          <span style="width:9px;height:9px;border-radius:50%;background:${esc(w.color || '#4f8cff')};flex-shrink:0;"></span>
+          <div style="min-width:0;flex:1;">
+            <div style="font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(w.name)}</div>
+            <div style="font-size:11px;color:var(--muted);">${(w.tabs || []).length}개 탭</div>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+          <button class="mini-btn ws-switch" title="현재 탭을 닫고 이 워크스페이스로 전환" style="font-size:11px;padding:3px 7px;color:var(--accent);">전환</button>
+          <button class="mini-btn ws-add" title="현재 창에 이 탭들 추가 열기" style="font-size:11px;padding:3px 7px;">추가</button>
+          <button class="mini-btn ws-del" title="삭제" style="padding:3px 6px;color:#f87171;">${svg('trash')}</button>
+        </div>
+      `;
+      row.querySelector('.ws-switch').onclick = () => send('ws_load', { id: w.id, replace: true });
+      row.querySelector('.ws-add').onclick = () => send('ws_load', { id: w.id, replace: false });
+      row.querySelector('.ws-del').onclick = () => send('ws_delete', { id: w.id });
+      listEl.appendChild(row);
+    }
+  }
+}
+
 window.chrome?.webview?.addEventListener('message', (ev) => {
   const data = ev.data;
   if (!data) return;
@@ -1675,6 +1812,8 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   else if (data.kind === 'bookmark_folder_menu') renderBookmarkFolderMenu(data);
   else if (data.kind === 'bookmark_overflow') renderBookmarkOverflow(data);
   else if (data.kind === 'shortcuts') renderShortcuts();
+  else if (data.kind === 'extensions') renderExtensions(data);
+  else if (data.kind === 'workspaces') renderWorkspaces(data);
 });
 
 window.addEventListener('blur', () => {

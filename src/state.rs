@@ -36,6 +36,8 @@ pub enum PopupKind {
     BookmarkFolderMenu,
     BookmarkOverflow,
     Shortcuts,
+    Extensions,
+    Workspaces,
 }
 
 pub struct Tab {
@@ -144,6 +146,8 @@ pub struct UiSnapshot {
     pub can_reopen_closed: bool,
     pub update_available: Option<String>,
     pub update_downloading: bool,
+    pub extension_count: usize,
+    pub workspace_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,6 +178,9 @@ pub struct BrowserState {
     pub popup_kind: PopupKind,
     pub omnibox_urls: Vec<String>,
     pub omnibox_selected: Option<usize>,
+    pub omnibox_query: String,
+    pub omnibox_suggest_seq: u64,
+    pub omnibox_anchor: (i32, i32, i32),
     pub toast: Option<ToastDto>,
     pub next_toast_id: u64,
     pub active_downloads: HashMap<String, ICoreWebView2DownloadOperation>,
@@ -209,6 +216,9 @@ impl BrowserState {
             popup_kind: PopupKind::None,
             omnibox_urls: Vec::new(),
             omnibox_selected: None,
+            omnibox_query: String::new(),
+            omnibox_suggest_seq: 0,
+            omnibox_anchor: (140, 82, 520),
             toast: None,
             next_toast_id: 1,
             active_downloads: HashMap::new(),
@@ -527,6 +537,13 @@ impl BrowserState {
                 .as_ref()
                 .map(|u| u.latest_version.clone()),
             update_downloading: self.update_downloading,
+            extension_count: self
+                .storage
+                .browser_extensions
+                .iter()
+                .filter(|e| e.enabled)
+                .count(),
+            workspace_count: self.storage.workspaces.len(),
         }
     }
 }

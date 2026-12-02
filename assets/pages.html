@@ -876,12 +876,20 @@ function renderSettings() {
           </div>
         </div>` : ''}
         <div class="row">
+          <div class="row-info"><div class="row-title">주소창 실시간 검색어 추천</div><div class="row-sub">주소창 입력 시 Google / Naver 실시간 자동완성 추천 검색어를 함께 표시합니다</div></div>
+          <label class="switch"><input type="checkbox" id="s-suggest" ${s.search_suggestions!==false?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div class="row">
           <div class="row-info"><div class="row-title">이전 세션 탭 자동 복원</div><div class="row-sub">브라우저를 다시 열 때 마지막 탭·분할 화면과 창 크기·위치를 복원합니다</div></div>
           <label class="switch"><input type="checkbox" id="s-restore" ${s.restore_session?'checked':''}><span class="slider"></span></label>
         </div>
         <div class="row">
           <div class="row-info"><div class="row-title">마지막 탭을 닫을 때 창 종료</div><div class="row-sub">끄면 마지막 탭을 닫아도 창이 꺼지지 않고 새 탭이 자동으로 열립니다</div></div>
           <label class="switch"><input type="checkbox" id="s-close-last" ${s.close_window_on_last_tab?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">여러 탭이 열려 있을 때 종료 전 확인</div><div class="row-sub">2개 이상의 탭이 열려 있을 때 창을 닫으면 확인 창을 띄워 실수 종료를 방지합니다</div></div>
+          <label class="switch"><input type="checkbox" id="s-confirm-multi" ${s.confirm_close_multiple_tabs?'checked':''}><span class="slider"></span></label>
         </div>
         <div class="row">
           <div class="row-info"><div class="row-title">홈 페이지 주소</div></div>
@@ -954,7 +962,15 @@ function renderSettings() {
       </div>
 
       <div class="panel">
-        <h2>${ic('zap', 'ic-md')}<span>성능 · 메모리 · 개인정보</span></h2>
+        <h2>${ic('zap', 'ic-md')}<span>성능 · 메모리 · 자동완성 · 개인정보</span></h2>
+        <div class="row">
+          <div class="row-info"><div class="row-title">폼 자동완성 (Autofill)</div><div class="row-sub">WebView2 네이티브 입력 폼 자동완성 기능을 사용합니다 (시크릿 모드에서는 자동 비활성화)</div></div>
+          <label class="switch"><input type="checkbox" id="s-autofill" ${s.autofill_enabled!==false?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">비밀번호 자동 저장</div><div class="row-sub">로그인 시 WebView2 내장 비밀번호 저장 제안을 표시합니다</div></div>
+          <label class="switch"><input type="checkbox" id="s-pw-save" ${s.password_autosave!==false?'checked':''}><span class="slider"></span></label>
+        </div>
         <div class="row">
           <div class="row-info"><div class="row-title">백그라운드 탭 자동 절전</div><div class="row-sub">사용하지 않는 탭의 RAM/CPU를 자동으로 절약합니다</div></div>
           <select class="input" id="s-sleep">
@@ -969,8 +985,34 @@ function renderSettings() {
           <button class="btn btn-ghost" onclick="post('optimize_memory')">지금 최적화</button>
         </div>
         <div class="row">
-          <div class="row-info"><div class="row-title">모든 브라우징 데이터 삭제</div><div class="row-sub">쿠키, 캐시, 방문 기록, 완료된 다운로드 내역을 삭제합니다</div></div>
-          <button class="btn btn-danger" onclick="if(confirm('모든 쿠키, 캐시, 방문 기록을 삭제하시겠습니까?')) post('clear_browsing_data')">데이터 삭제</button>
+          <div class="row-info"><div class="row-title">종료 시 캐시 · 쿠키 자동 삭제</div><div class="row-sub">브라우저를 닫을 때마다 디스크 캐시와 쿠키를 백그라운드에서 자동으로 비웁니다</div></div>
+          <label class="switch"><input type="checkbox" id="s-clear-exit" ${s.clear_on_exit?'checked':''}><span class="slider"></span></label>
+        </div>
+        <div style="margin-top:10px;padding:12px 14px;border-radius:10px;background:rgba(255,255,255,0.025);border:1px solid var(--border);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <div class="row-title">기간 · 항목별 브라우징 데이터 선택 삭제</div>
+              <div class="row-sub">원하는 기간과 항목만 골라 깔끔하게 삭제할 수 있습니다</div>
+            </div>
+            <select class="input" id="clr-range" style="min-width:130px;">
+              <option value="1h">최근 1시간</option>
+              <option value="24h" selected>최근 24시간</option>
+              <option value="7d">최근 7일</option>
+              <option value="all">전체 기간</option>
+            </select>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:13px;">
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="clr-cache" checked> 캐시</label>
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="clr-cookies" checked> 쿠키 · 사이트 데이터</label>
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="clr-history" checked> 방문 기록</label>
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="clr-downloads"> 다운로드 기록</label>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-primary" id="btn-clr-selective">선택한 데이터 삭제</button>
+              <button class="btn btn-danger" onclick="if(confirm('모든 쿠키, 캐시, 방문 기록, 다운로드 내역을 초기화하시겠습니까?')) post('clear_browsing_data')">전체 초기화</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1008,8 +1050,10 @@ function renderSettings() {
       if (val) post('update_settings', { custom_search_url: val });
     };
   }
+  document.getElementById('s-suggest').onchange = (e) => post('update_settings', { search_suggestions: e.target.checked });
   document.getElementById('s-restore').onchange = (e) => post('update_settings', { restore_session: e.target.checked });
   document.getElementById('s-close-last').onchange = (e) => post('update_settings', { close_window_on_last_tab: e.target.checked });
+  document.getElementById('s-confirm-multi').onchange = (e) => post('update_settings', { confirm_close_multiple_tabs: e.target.checked });
   document.getElementById('s-home-save').onclick = () => post('update_settings', { home_url: document.getElementById('s-home').value.trim() || 'crbrowser://newtab' });
   document.getElementById('s-theme').onchange = (e) => post('update_settings', { theme: e.target.value });
   document.getElementById('s-force-dark').onchange = (e) => post('update_settings', { force_dark_web: e.target.checked });
@@ -1019,7 +1063,19 @@ function renderSettings() {
   document.getElementById('s-popup').onchange = (e) => post('update_settings', { popup_blocker_enabled: e.target.checked });
   document.getElementById('s-block-notif').onchange = (e) => post('update_settings', { block_notifications_by_default: e.target.checked });
   document.getElementById('s-https-first').onchange = (e) => post('update_settings', { https_first: e.target.checked });
+  document.getElementById('s-autofill').onchange = (e) => post('update_settings', { autofill_enabled: e.target.checked });
+  document.getElementById('s-pw-save').onchange = (e) => post('update_settings', { password_autosave: e.target.checked });
   document.getElementById('s-sleep').onchange = (e) => post('update_settings', { auto_sleep_minutes: Number(e.target.value) });
+  document.getElementById('s-clear-exit').onchange = (e) => post('update_settings', { clear_on_exit: e.target.checked });
+  document.getElementById('btn-clr-selective').onclick = () => {
+    post('clear_browsing_data_selective', {
+      range: document.getElementById('clr-range').value,
+      cache: document.getElementById('clr-cache').checked,
+      cookies: document.getElementById('clr-cookies').checked,
+      history: document.getElementById('clr-history').checked,
+      downloads: document.getElementById('clr-downloads').checked,
+    });
+  };
 
   const wlAd = document.getElementById('wl-ad');
   if (wlAd) {
@@ -1066,15 +1122,33 @@ function renderExtensions() {
   document.title = '확장 기능';
   const s = data.settings;
   const scripts = data.userscripts || [];
+  const browserExts = data.browser_extensions || [];
   document.getElementById('app').innerHTML = `
     <div class="page">
       ${navBar('extensions')}
       <div class="page-header">
-        <h1 class="page-title">${ic('puzzle', 'ic-lg')}<span>CrBrowser 내장 확장 기능</span></h1>
-        <div style="display:flex;gap:8px;">
-          <button class="btn btn-ghost" onclick="post('navigate',{input:'crbrowser://code'})">${ic('terminal', 'ic-sm')}<span>코드 에디터</span></button>
+        <h1 class="page-title">${ic('puzzle', 'ic-lg')}<span>CrBrowser 확장 프로그램</span></h1>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-ghost" onclick="post('ext_install_folder')">${ic('folder', 'ic-sm')}<span>폴더 불러오기</span></button>
+          <button class="btn btn-ghost" onclick="post('ext_install_crx')">${ic('download', 'ic-sm')}<span>.crx / .zip 설치</span></button>
           <button class="btn btn-primary" id="us-add">${ic('plus', 'ic-sm')}<span>새 스크립트 / CSS</span></button>
         </div>
+      </div>
+
+      <div class="panel">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
+          <h2 style="margin:0;">${ic('puzzle', 'ic-md')}<span>외부 Chrome / Edge 확장 프로그램 (${browserExts.length})</span></h2>
+          <button class="btn btn-ghost" onclick="post('ext_refresh')" style="font-size:12px;padding:5px 10px;">목록 동기화</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <input class="input" id="ext-store-input" style="flex:1;min-width:240px;" placeholder="Chrome 웹 스토어 URL 또는 32자 확장 ID 붙여넣기 (예: https://chromewebstore.google.com/detail/...)">
+          <button class="btn btn-primary" id="ext-store-btn">스토어에서 설치</button>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:12px;line-height:1.55;">
+          • WebView2 공식 확장 API(<code>ICoreWebView2Profile7</code>)로 <b>Manifest V3 Chrome/Edge 확장</b>을 직접 실행합니다.<br>
+          • 압축 해제된 확장 폴더(<code>manifest.json</code>), 로컬 <code>.crx/.zip</code> 파일, Chrome 웹 스토어 링크 모두 지원합니다.
+        </div>
+        <div id="browser-ext-list"></div>
       </div>
 
       <div class="panel">
@@ -1129,6 +1203,49 @@ function renderExtensions() {
       </div>
     </div>
   `;
+
+  document.getElementById('ext-store-btn').onclick = () => {
+    const val = document.getElementById('ext-store-input').value.trim();
+    if (val) post('ext_install_store', { input: val });
+  };
+  document.getElementById('ext-store-input').onkeydown = (e) => {
+    if (e.key === 'Enter') document.getElementById('ext-store-btn').click();
+  };
+
+  const bListEl = document.getElementById('browser-ext-list');
+  if (!browserExts.length) {
+    bListEl.innerHTML = '<div style="text-align:center;color:var(--muted);padding:16px;font-size:13px;border:1px dashed var(--border);border-radius:10px;">아직 설치된 외부 Chrome / Edge 확장이 없습니다. 위 입력창에 Chrome 웹 스토어 링크를 붙여넣거나 <b>폴더 불러오기</b> / <b>.crx / .zip 설치</b>를 사용해 보세요.</div>';
+  } else {
+    for (const ex of browserExts) {
+      const r = document.createElement('div');
+      r.className = 'row';
+      r.innerHTML = `
+        <div class="row-info">
+          <div class="row-title" style="display:flex;align-items:center;gap:8px;">
+            <span>${esc(ex.name)}</span>
+            ${ex.version ? `<span class="badge">v${esc(ex.version)}</span>` : ''}
+            ${!ex.enabled ? `<span class="badge" style="background:rgba(255,255,255,0.08);color:var(--muted);">꺼짐</span>` : ''}
+          </div>
+          <div class="row-sub">${(ex.description || ex.path) ? `${esc(ex.description || ex.path)} · ` : ''}<code>${esc(ex.id)}</code></div>
+        </div>
+        <div class="row-actions" style="align-items:center;">
+          ${ex.popup_path ? `<button class="btn btn-ghost be-popup">팝업</button>` : ''}
+          ${ex.options_path ? `<button class="btn btn-ghost be-opt">옵션</button>` : ''}
+          <label class="switch"><input type="checkbox" class="be-tog" ${ex.enabled?'checked':''}><span class="slider"></span></label>
+          <button class="btn btn-danger be-rm">제거</button>
+        </div>
+      `;
+      const pBtn = r.querySelector('.be-popup');
+      if (pBtn) pBtn.onclick = () => post('ext_open_popup', { id: ex.id });
+      const oBtn = r.querySelector('.be-opt');
+      if (oBtn) oBtn.onclick = () => post('ext_open_options', { id: ex.id });
+      r.querySelector('.be-tog').onchange = (e) => post('ext_toggle', { id: ex.id, enable: e.target.checked });
+      r.querySelector('.be-rm').onclick = () => {
+        if (confirm(`'${ex.name}' 확장 프로그램을 제거하시겠습니까?`)) post('ext_remove', { id: ex.id });
+      };
+      bListEl.appendChild(r);
+    }
+  }
 
   document.getElementById('ext-ad').onchange = (e) => post('update_settings', { adblock_enabled: e.target.checked });
   document.getElementById('ext-yt').onchange = (e) => post('update_settings', { ext_youtube_enhancer: e.target.checked });
@@ -1848,7 +1965,16 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.4.1 (최신 · 다운로드 일시정지/재개 · 세로 탭 · 작업 관리자 6가지 버그 수정)</h2>
+        <h2>v2.5.0 (최신 · 외부 Chrome/Edge 확장 · 실시간 검색어 추천 · 기간별 데이터 삭제 · 워크스페이스)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>외부 Chrome / Edge 확장 프로그램 공식 지원</b>: WebView2 공식 확장 API(<code>ICoreWebView2Profile7</code>) 활성화 — 압축 해제 폴더(<code>manifest.json</code>), 로컬 <code>.crx/.zip</code> 패키지, Chrome 웹 스토어 URL/ID 설치, ON/OFF 토글·제거, 확장 팝업/옵션 탭 열기 및 툴바 퍼즐 버튼 제공<br>
+          • <b>주소창 실시간 검색어 추천 &amp; 자동완성·비밀번호 제어</b>: Google / Naver 실시간 자동완성 추천 검색어(160ms 디바운스·비동기 WinHTTP)를 북마크·기록·계산기와 함께 주소창 드롭다운에 통합 표시 + 설정에서 WebView2 폼 자동완성·비밀번호 자동 저장 ON/OFF 제어<br>
+          • <b>기간·항목별 브라우징 데이터 선택 삭제 &amp; 종료 시 자동 삭제</b>: 최근 1시간·24시간·7일·전체 기간과 캐시/쿠키/방문 기록/다운로드 기록을 조합해 선택 삭제(<code>ClearBrowsingDataInTimeRange</code>) + 브라우저 종료 시 캐시·쿠키 자동 정리 옵션 추가<br>
+          • <b>워크스페이스 탭 세트 &amp; 다중 탭 종료 확인</b>: 현재 열린 탭을 이름·색상별 워크스페이스로 저장해 원클릭 전환/추가 열기(상단 탭바·메뉴·<code>Ctrl+K</code> 팔레트 지원) + 2개 이상 탭 종료 전 확인 옵션 추가
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.4.1 (다운로드 일시정지/재개 · 세로 탭 · 작업 관리자 6가지 버그 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>다운로드 일시정지(Pause) 시 중단·재개 불가 버그 수정</b>: WebView2 <code>USER_PAUSED</code> / <code>CanResume</code> 상태를 정확히 구분해 일시정지 후에도 COM 핸들을 유지하고 원클릭 재개가 완벽 동작하도록 수정<br>
           • <b>세로 탭 우클릭 메뉴 좌표 &amp; 탭 떼어내기/합치기 수정</b>: 북마크바·찾기바 표시 상태에 맞춰 세로 탭 우클릭 메뉴 Y좌표를 정확히 계산하고, 세로 탭 모드에서도 탭을 바깥으로 끌어 새 창 분리 / 다른 창 합치기가 동작하도록 보강<br>

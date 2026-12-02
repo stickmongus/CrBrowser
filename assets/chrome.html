@@ -458,9 +458,20 @@
     display: inline-flex; align-items: center; justify-content: center;
     flex-shrink: 0; margin-right: 4px; transition: background .12s, color .12s;
   }
-  #btn-vtabs:hover { background: rgba(255,255,255,0.09); color: var(--text); }
-  #btn-vtabs.active { color: var(--accent); background: rgba(79,140,255,0.14); }
-  #btn-vtabs svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  #btn-vtabs:hover, #btn-workspaces:hover { background: rgba(255,255,255,0.09); color: var(--text); }
+  #btn-vtabs.active, #btn-workspaces.active { color: var(--accent); background: rgba(79,140,255,0.14); }
+  #btn-vtabs svg, #btn-workspaces svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  #btn-workspaces {
+    width: 28px; height: 28px; border: 0; border-radius: 7px;
+    background: transparent; color: var(--text-muted); cursor: pointer;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    margin-right: 4px; position: relative; transition: background .12s, color .12s;
+  }
+  .mini-dot-badge {
+    position: absolute; top: 3px; right: 3px; min-width: 13px; height: 13px; padding: 0 3px;
+    border-radius: 99px; background: var(--accent); color: #fff; font-size: 9px; font-weight: 700;
+    display: none; align-items: center; justify-content: center; line-height: 1;
+  }
   #vtabs-header-label {
     display: none; align-items: center; gap: 8px; font-size: 12px; font-weight: 600;
     color: var(--text-muted); padding: 0 6px; white-space: nowrap;
@@ -474,6 +485,10 @@
   <div id="tabstrip">
     <button id="btn-vtabs" title="세로 탭 모드 전환">
       <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+    </button>
+    <button id="btn-workspaces" title="워크스페이스 · 탭 세트 전환">
+      <svg viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+      <span id="ws-badge" class="mini-dot-badge"></span>
     </button>
     <div id="incognito-badge" class="incognito-pill" style="display:none">시크릿</div>
     <div id="vtabs-header-label"><span id="vtabs-brand">CrBrowser</span></div>
@@ -552,6 +567,10 @@
       <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
       <span id="dl-badge" class="badge-dot" style="display:none"></span>
       <span id="dl-prog" class="dl-prog"><span id="dl-prog-fill" class="dl-prog-fill"></span></span>
+    </button>
+    <button id="btn-extensions" class="nav-btn" title="설치된 외부 확장 프로그램 (Chrome / Edge)">
+      <svg viewBox="0 0 24 24"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
+      <span id="ext-badge" class="mini-dot-badge"></span>
     </button>
     <button id="btn-update" class="update-pill" title="새 버전 업데이트">
       <svg viewBox="0 0 24 24"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 20h14"/></svg>
@@ -944,6 +963,21 @@ function renderState(s) {
     dlProg.style.display = 'none';
   }
 
+  const extBadge = $('ext-badge');
+  if (s.extension_count > 0) {
+    extBadge.style.display = 'flex';
+    extBadge.textContent = String(s.extension_count);
+  } else {
+    extBadge.style.display = 'none';
+  }
+  const wsBadge = $('ws-badge');
+  if (s.workspace_count > 0) {
+    wsBadge.style.display = 'flex';
+    wsBadge.textContent = String(s.workspace_count);
+  } else {
+    wsBadge.style.display = 'none';
+  }
+
   // Bookmark bar (folders + draggable root bookmarks + safe right-click context menu!)
   const bmBar = $('bookmark-bar');
   bmBar.classList.toggle('hidden', !s.settings.show_bookmark_bar);
@@ -1192,6 +1226,14 @@ $('btn-downloads').onclick = () => {
   const p = anchorPos($('btn-downloads'));
   post({ type: 'open_downloads_popup', x: p.x, y: p.y });
 };
+$('btn-extensions').onclick = () => {
+  const p = anchorPos($('btn-extensions'));
+  post({ type: 'open_extensions_popup', x: p.x, y: p.y });
+};
+$('btn-workspaces').onclick = () => {
+  const r = $('btn-workspaces').getBoundingClientRect();
+  post({ type: 'open_workspaces_popup', x: Math.round(r.left), y: Math.round(r.bottom + 6) });
+};
 $('btn-update').onclick = () => {
   const p = anchorPos($('btn-update'));
   post({ type: 'open_update_popup', x: p.x, y: p.y });
@@ -1239,15 +1281,25 @@ omni.addEventListener('keydown', (e) => {
     omni.blur();
   }
 });
+let suggestTimer = null;
 function sendOmniQuery() {
   const r = $('omnibox-wrap').getBoundingClientRect();
+  const q = omni.value;
   post({
     type: 'omnibox_input',
-    query: omni.value,
+    query: q,
     x: Math.round(r.left),
     y: Math.round(r.bottom + 5),
     w: Math.round(r.width),
   });
+  clearTimeout(suggestTimer);
+  if (q.trim().length >= 2) {
+    suggestTimer = setTimeout(() => {
+      if (omniboxFocused && omni.value === q) {
+        post({ type: 'omnibox_suggest_fetch', query: q });
+      }
+    }, 160);
+  }
 }
 
 // Find Bar (IME-safe)

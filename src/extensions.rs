@@ -35,6 +35,13 @@ pub struct BatchTranslateOutcome {
     pub results: Result<Vec<String>, String>,
 }
 
+#[derive(Debug)]
+pub struct SuggestOutcome {
+    pub seq: u64,
+    pub query: String,
+    pub suggestions: Vec<String>,
+}
+
 /// Checks if a user script's pattern matches the given URL.
 pub fn matches_pattern(pattern: &str, url_str: &str) -> bool {
     let p = pattern.trim().to_lowercase();
@@ -405,6 +412,192 @@ fn translate_to_korean(text: &str, max_chars: usize) -> Result<String, String> {
     } else {
         Ok(result)
     }
+}
+
+/// Fetches live autocomplete suggestions from Google or Naver on a background WinHTTP thread.
+pub fn spawn_search_suggest(
+    hwnd: HWND,
+    msg_id: u32,
+    seq: u64,
+    engine: String,
+    query: String,
+) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let suggestions = fetch_search_suggestions(&engine, &query);
+        let boxed = Box::new(SuggestOutcome {
+            seq,
+            query,
+            suggestions,
+        });
+        let ptr = Box::into_raw(boxed);
+        unsafe {
+            if PostMessageW(
+                HWND(hwnd_raw as *mut std::ffi::c_void),
+                msg_id,
+                WPARAM(0),
+                LPARAM(ptr as isize),
+            )
+            .is_err()
+            {
+                drop(Box::from_raw(ptr));
+            }
+        }
+    });
+}
+
+fn fetch_search_suggestions(engine: &str, query: &str) -> Vec<String> {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 {
+        return Vec::new();
+    }
+    let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+    let is_naver = engine.eq_ignore_ascii_case("naver");
+    let (host, path) = if is_naver {
+        (
+            "ac.search.naver.com",
+            format!("/nx/ac?q={encoded}&con=1&frm=nv&ans=2&r_format=json&r_enc=UTF-8&r_unicode=0&t_koreng=1&st=100"),
+        )
+    } else {
+        (
+            "suggestqueries.google.com",
+            format!("/complete/search?client=firefox&hl=ko&q={encoded}"),
+        )
+    };
+
+    let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) CrBrowser");
+    let host_w = to_wide(host);
+    let path_w = to_wide(&path);
+
+    let bytes = unsafe {
+        let h_session = WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if h_session.is_null() {
+            return Vec::new();
+        }
+        let _ = WinHttpSetTimeouts(h_session, 2_000, 2_000, 2_500, 2_500);
+        let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), 443, 0);
+        if h_connect.is_null() {
+            let _ = WinHttpCloseHandle(h_session);
+            return Vec::new();
+        }
+        let h_request = WinHttpOpenRequest(
+            h_connect,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if h_request.is_null() {
+            let _ = WinHttpCloseHandle(h_connect);
+            let _ = WinHttpCloseHandle(h_session);
+            return Vec::new();
+        }
+        if WinHttpSendRequest(h_request, None, None, 0, 0, 0).is_err()
+            || WinHttpReceiveResponse(h_request, std::ptr::null_mut()).is_err()
+        {
+            let _ = WinHttpCloseHandle(h_request);
+            let _ = WinHttpCloseHandle(h_connect);
+            let _ = WinHttpCloseHandle(h_session);
+            return Vec::new();
+        }
+
+        let mut status: u32 = 0;
+        let mut slen = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            h_request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut std::ffi::c_void),
+            &mut slen,
+            std::ptr::null_mut(),
+        );
+
+        let mut out = Vec::new();
+        if status < 400 {
+            loop {
+                let mut avail: u32 = 0;
+                if WinHttpQueryDataAvailable(h_request, &mut avail).is_err() || avail == 0 {
+                    break;
+                }
+                let mut buf = vec![0u8; avail.min(16384) as usize];
+                let mut read: u32 = 0;
+                if WinHttpReadData(
+                    h_request,
+                    buf.as_mut_ptr() as *mut std::ffi::c_void,
+                    buf.len() as u32,
+                    &mut read,
+                )
+                .is_err()
+                    || read == 0
+                {
+                    break;
+                }
+                buf.truncate(read as usize);
+                out.extend_from_slice(&buf);
+                if out.len() > 65536 {
+                    break;
+                }
+            }
+        }
+        let _ = WinHttpCloseHandle(h_request);
+        let _ = WinHttpCloseHandle(h_connect);
+        let _ = WinHttpCloseHandle(h_session);
+        out
+    };
+
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    if is_naver {
+        if let Some(arr) = v
+            .get("items")
+            .and_then(|x| x.get(0))
+            .and_then(|x| x.as_array())
+        {
+            for item in arr {
+                if let Some(s) = item.get(0).and_then(|x| x.as_str()) {
+                    let s = s.trim();
+                    if !s.is_empty()
+                        && !s.eq_ignore_ascii_case(trimmed)
+                        && !results.iter().any(|r: &String| r.eq_ignore_ascii_case(s))
+                    {
+                        results.push(s.to_string());
+                        if results.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(arr) = v.get(1).and_then(|x| x.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let s = s.trim();
+                if !s.is_empty()
+                    && !s.eq_ignore_ascii_case(trimmed)
+                    && !results.iter().any(|r: &String| r.eq_ignore_ascii_case(s))
+                {
+                    results.push(s.to_string());
+                    if results.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    results
 }
 
 /// YouTube Enhancer: auto-skips video ads + mutes/fast-forwards unskippable ads + speed hotkeys ([ / ] / \).

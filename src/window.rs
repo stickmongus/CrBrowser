@@ -442,12 +442,15 @@ pub fn send_merge_tab(target: HWND, payload_json: &str) -> bool {
 
 const TIMER_SLEEP_CHECK: usize = 1001;
 pub const TIMER_UI_PUSH: usize = 1002;
+pub const TIMER_CLOSE_FINISH: usize = 1003;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
 pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 2;
 pub const WM_APP_TRANSLATE_RESULT: u32 = WM_APP + 3;
 pub const WM_APP_DEFERRED_ACTION: u32 = WM_APP + 4;
 pub const WM_APP_TRANSLATE_BATCH_RESULT: u32 = WM_APP + 5;
 pub const WM_APP_CODE_RUN_RESULT: u32 = WM_APP + 6;
+pub const WM_APP_SUGGEST_RESULT: u32 = WM_APP + 7;
+pub const WM_APP_CRX_INSTALL_RESULT: u32 = WM_APP + 8;
 const SPLIT_DIVIDER_LOGICAL: i32 = 6;
 const RESIZE_BORDER_LOGICAL: i32 = 5;
 
@@ -476,6 +479,8 @@ pub enum DeferredAction {
         tab_id: u64,
         suggested_name: String,
     },
+    InstallExtensionFolder,
+    InstallExtensionCrxFile,
 }
 
 #[derive(Clone)]
@@ -506,6 +511,8 @@ pub struct BrowserApp {
     pub ui_push_pending: Cell<bool>,
     pub ui_last_push_ms: Cell<u64>,
     pub closing: Cell<bool>,
+    pub close_finished: Cell<bool>,
+    pub extensions_synced: Cell<bool>,
 }
 
 impl BrowserApp {
@@ -537,6 +544,8 @@ impl BrowserApp {
             ui_push_pending: Cell::new(false),
             ui_last_push_ms: Cell::new(0),
             closing: Cell::new(false),
+            close_finished: Cell::new(false),
+            extensions_synced: Cell::new(false),
         })
     }
 
@@ -1211,17 +1220,41 @@ impl BrowserApp {
         }
     }
 
-    pub fn request_close(&self) {
+    pub fn request_close(self: &Rc<Self>) {
         if self.closing.get() {
             return;
         }
-        let in_progress = self.state.borrow().in_progress_downloads_count();
+        let (in_progress, tab_count, confirm_multi, clear_on_exit) = {
+            let st = self.state.borrow();
+            (
+                st.in_progress_downloads_count(),
+                st.tabs.len(),
+                st.storage.settings.confirm_close_multiple_tabs,
+                st.storage.settings.clear_on_exit && !st.storage.incognito,
+            )
+        };
         if in_progress > 0 {
             let res = unsafe {
                 MessageBoxW(
                     self.hwnd.get(),
                     w!("진행 중인 다운로드가 있습니다. 브라우저를 종료하시겠습니까?\n종료 시 다운로드가 취소됩니다."),
                     w!("다운로드 진행 중 - CrBrowser"),
+                    MB_YESNO | MB_ICONWARNING,
+                )
+            };
+            if res != IDYES {
+                return;
+            }
+        } else if confirm_multi && tab_count >= 2 {
+            let msg = format!(
+                "현재 {tab_count}개의 탭이 열려 있습니다.\n모든 탭을 닫고 CrBrowser를 종료하시겠습니까?"
+            );
+            let msg_w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+            let res = unsafe {
+                MessageBoxW(
+                    self.hwnd.get(),
+                    PCWSTR(msg_w.as_ptr()),
+                    w!("여러 탭 닫기 확인 - CrBrowser"),
                     MB_YESNO | MB_ICONWARNING,
                 )
             };
@@ -1251,6 +1284,29 @@ impl BrowserApp {
 
         // Persist queued JSON writes before tearing down WebView2 controllers
         crate::storage::flush_disk_writes();
+
+        // If clear-on-exit is enabled, kick off async cache+cookie clear with a 1200ms safety timer
+        if clear_on_exit && !main_hwnd.0.is_null() && webview::clear_cache_cookies_on_exit(self) {
+            unsafe {
+                let _ = SetTimer(main_hwnd, TIMER_CLOSE_FINISH, 1200, None);
+            }
+            return;
+        }
+
+        self.finish_close();
+    }
+
+    pub fn finish_close(&self) {
+        if self.close_finished.replace(true) {
+            return;
+        }
+        let popup_hwnd = self.popup_hwnd.get();
+        let main_hwnd = self.hwnd.get();
+        if !main_hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(main_hwnd, TIMER_CLOSE_FINISH);
+            }
+        }
 
         // Explicitly close and release all WebView2 controllers BEFORE DestroyWindow so COM/RPC
         // teardown completes cleanly without leaving 0-window zombie processes behind!
@@ -1928,6 +1984,28 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
 
+        WM_APP_SUGGEST_RESULT => {
+            let ptr = lparam.0 as *mut crate::extensions::SuggestOutcome;
+            if !ptr.is_null() {
+                let outcome = unsafe { Box::from_raw(ptr) };
+                if !app.closing.get() {
+                    webview::handle_suggest_outcome(&app, *outcome);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_CRX_INSTALL_RESULT => {
+            let ptr = lparam.0 as *mut crate::ext_store::CrxInstallOutcome;
+            if !ptr.is_null() {
+                let outcome = unsafe { Box::from_raw(ptr) };
+                if !app.closing.get() {
+                    webview::handle_crx_install_outcome(&app, *outcome);
+                }
+            }
+            LRESULT(0)
+        }
+
         WM_APP_DEFERRED_ACTION => {
             let ptr = lparam.0 as *mut DeferredAction;
             if !ptr.is_null() {
@@ -1963,6 +2041,8 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_UI_PUSH);
                 app.ui_push_pending.set(false);
                 webview::flush_ui_state_now(&app);
+            } else if wparam.0 == TIMER_CLOSE_FINISH {
+                app.finish_close();
             }
             LRESULT(0)
         }
