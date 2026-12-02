@@ -1619,7 +1619,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.1.2 (최신 · 코드 에디터 및 내부 페이지 로딩 수정)</h2>
+        <h2>v2.1.3 (최신 · 즉시 창 닫힘 최적화)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>종료 체감 속도 즉시화 (&lt;1ms)</b>: 창 닫기(✕) 즉시 메인 창과 팝업 창을 먼저 숨겨(<code>SW_HIDE</code>) 탭이 많아도 화면·작업 표시줄에서 딜레이 없이 바로 닫히고, WebView2 컨트롤러 정리와 세션 저장은 뒤에서 조용히 마무리<br>
+          • <b>중복 저장·플러시 제거</b>: 종료 시 중복 <code>settings.json</code> 직렬화 및 이중 디스크 플러시 제거
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.1.2</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>새 탭·설정·북마크에서 코드 에디터(<code>crbrowser://code</code>) 이동 시 빈 화면 수정</b>: 동일 문서 해시 전환(<code>hashchange</code>) 직후 워크스페이스 파일 도착 시 에디터·탐색기·미리보기가 즉시 재렌더링되도록 수정<br>
           • <b>내부 페이지 캐시 무효화 (<code>?v=2.1.2</code>) &amp; 자동 재요청</b>: 업데이트 직후 기존 프로필의 구버전 캐시 <code>app.html</code>이 로드되는 현상을 원천 차단하고, 내부 탭 전환·분할 시 최신 데이터 자동 갱신<br>

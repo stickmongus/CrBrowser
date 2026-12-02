@@ -831,6 +831,7 @@ impl BrowserApp {
         }
         let is_fs = self.state.borrow().fullscreen;
         if is_fs {
+            self.state.borrow().storage.save_settings();
             return;
         }
         unsafe {
@@ -938,16 +939,30 @@ impl BrowserApp {
             }
         }
         self.closing.set(true);
+        // Save bounds & session while the window is still placed, then hide immediately (<1ms!)
+        // so closing feels instantaneous even with many tabs open.
         self.save_window_bounds();
-        {
-            let st = self.state.borrow();
-            st.storage.save_settings();
-            st.save_session();
-        }
+        self.state.borrow().save_session();
         self.hide_popup();
 
+        let popup_hwnd = self.popup_hwnd.get();
+        let main_hwnd = self.hwnd.get();
+        unsafe {
+            if !popup_hwnd.0.is_null() {
+                let _ = ShowWindow(popup_hwnd, SW_HIDE);
+            }
+            if !main_hwnd.0.is_null() {
+                let _ = KillTimer(main_hwnd, TIMER_SLEEP_CHECK);
+                let _ = KillTimer(main_hwnd, TIMER_UI_PUSH);
+                let _ = ShowWindow(main_hwnd, SW_HIDE);
+            }
+        }
+
+        // Persist queued JSON writes before tearing down WebView2 controllers
+        crate::storage::flush_disk_writes();
+
         // Explicitly close and release all WebView2 controllers BEFORE DestroyWindow so COM/RPC
-        // teardown completes immediately without leaving 0-window zombie processes behind!
+        // teardown completes cleanly without leaving 0-window zombie processes behind!
         self.flush_closed_webviews();
         let tab_ctrls: Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)> = {
             let mut st = self.state.borrow_mut();
@@ -979,15 +994,7 @@ impl BrowserApp {
         self.chrome_wv.borrow_mut().take();
         self.env.borrow_mut().take();
 
-        crate::storage::flush_disk_writes();
-
-        let popup_hwnd = self.popup_hwnd.get();
-        let main_hwnd = self.hwnd.get();
         unsafe {
-            if !main_hwnd.0.is_null() {
-                let _ = KillTimer(main_hwnd, TIMER_SLEEP_CHECK);
-                let _ = KillTimer(main_hwnd, TIMER_UI_PUSH);
-            }
             if !popup_hwnd.0.is_null() {
                 let _ = DestroyWindow(popup_hwnd);
                 self.popup_hwnd.set(HWND::default());
@@ -1526,7 +1533,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
 
         WM_DESTROY => {
-            crate::storage::flush_disk_writes();
+            if !app.closing.get() {
+                crate::storage::flush_disk_writes();
+            }
             app.state.borrow().storage.cleanup_incognito();
             // Drop the Rc stored in GWLP_USERDATA
             let ptr = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
