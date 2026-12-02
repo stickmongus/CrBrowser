@@ -395,16 +395,24 @@
     <div class="modal" id="modal-body"></div>
   </div>
 
+<!--__CR_BOOT__-->
 <script>
-const post = (action, extra = {}) => window.chrome?.webview?.postMessage({ action, ...extra });
+const post = (action, extra = {}) => window.chrome?.webview?.postMessage({
+  action,
+  __cr_token: window.__CR_TOKEN || '',
+  ...extra
+});
 function currentRoute() {
+  if (typeof window.__CR_ROUTE === 'string' && window.__CR_ROUTE.trim()) {
+    return window.__CR_ROUTE.trim().toLowerCase();
+  }
   const h = (location.hash || '').replace(/^#\/?/, '').split('?')[0].trim();
   if (h) return h.toLowerCase();
   const p = location.pathname.replace(/^\/+/, '').replace(/^app\.html\/?/, '');
   return (p || 'newtab').toLowerCase();
 }
 let route = currentRoute();
-let data = null;
+let data = window.__CR_BOOT_DATA || null;
 let searchFilter = '';
 window.addEventListener('hashchange', () => {
   route = currentRoute();
@@ -1668,7 +1676,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.2.0 (최신 · 메이저 업그레이드 — 6대 핵심 기능 탑재)</h2>
+        <h2>v2.2.1 (최신 · 기본 내장 페이지 완전 인메모리 렌더링 전환)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>새 탭 · 코드 에디터 · 설정 · 북마크 등 내장 페이지 빈 화면 완전 해결</b>: 가상 호스트(<code>cbrowser.example</code>)와 디스크 <code>app.html</code> 매핑을 전면 제거하고, 상단 UI와 동일한 <b>100% 인메모리 <code>NavigateToString</code> + 부트 데이터 내장 방식</b>으로 전환해 첫 프레임(0ms)부터 즉시 렌더링<br>
+          • <b>프로세스 전용 브리지 토큰 보안 검증</b>: 인메모리 내장 페이지와 Rust 백엔드 간 통신을 프로세스별 고유 토큰으로 검증해 보안성 강화<br>
+          • <b>내장 페이지 새로고침·뒤로가기 복원</b>: <code>F5</code> 새로고침과 외부 사이트에서 <code>뒤로 가기</code> 시에도 빈 화면 없이 원래 내장 페이지가 즉시 복원되도록 보강
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.2.0 (메이저 업그레이드 — 6대 핵심 기능 탑재)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>탭 그룹 (Tab Groups)</b>: 탭 우클릭에서 색상별 그룹 생성·할당·제거 + 그룹 배지 클릭으로 원클릭 접기/펼치기 및 세션 자동 복원<br>
           • <b>사이트 권한 관리</b>: 귀찮은 사이트 알림 요청 자동 차단 + 주소창 자물쇠 팝업에서 사이트별 알림·위치·카메라·마이크·클립보드 허용/차단 관리<br>
@@ -1813,7 +1829,7 @@ function render() {
         <div class="panel">
           <h2>화면을 표시하는 중 문제가 발생했습니다</h2>
           <p style="color:var(--muted);margin:0 0 14px;">${esc(String(err && err.message ? err.message : err))}</p>
-          <button class="btn btn-primary" onclick="location.hash='#newtab';location.reload();">새 탭으로 복구</button>
+          <button class="btn btn-primary" onclick="post('navigate',{input:'crbrowser://newtab'});">새 탭으로 복구</button>
         </div>
       </div>`;
   }
@@ -1823,6 +1839,15 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   const msg = ev.data;
   if (!msg) return;
   if (msg.type === 'page_data') {
+    if (typeof msg.route === 'string' && msg.route.trim()) {
+      const nextRoute = msg.route.trim().toLowerCase();
+      if (nextRoute !== route) {
+        window.__CR_ROUTE = nextRoute;
+        route = nextRoute;
+        searchFilter = '';
+        ideState.mounted = false;
+      }
+    }
     data = msg;
     render();
   } else if (msg.type === 'local_file_opened') {
@@ -1865,9 +1890,13 @@ window.addEventListener('keydown', (e) => {
     }
   }
 });
-post('request_data', { route });
-setTimeout(() => { if (!data) post('request_data', { route: currentRoute() }); }, 200);
-setTimeout(() => { if (!data) post('request_data', { route: currentRoute() }); }, 750);
+if (data) {
+  render();
+} else {
+  post('request_data', { route });
+  setTimeout(() => { if (!data) post('request_data', { route: currentRoute() }); }, 200);
+  setTimeout(() => { if (!data) post('request_data', { route: currentRoute() }); }, 750);
+}
 </script>
 </body>
 </html>

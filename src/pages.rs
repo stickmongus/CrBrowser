@@ -6,20 +6,6 @@ pub const CHROME_HTML: &str = include_str!("../assets/chrome.html");
 pub const POPUP_HTML: &str = include_str!("../assets/popup.html");
 pub const PAGES_HTML: &str = include_str!("../assets/pages.html");
 
-pub fn to_webview_url(display_url: &str) -> String {
-    let trimmed = display_url.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("crbrowser://")
-        .or_else(|| trimmed.strip_prefix("cbrowser://"))
-    {
-        let route = rest.trim_matches('/');
-        let route = if route.is_empty() { "newtab" } else { route };
-        let ver = crate::updater::APP_VERSION;
-        return format!("{INTERNAL_HOST}/app.html?v={ver}#{route}");
-    }
-    trimmed.to_string()
-}
-
 pub fn to_display_url(webview_url: &str) -> String {
     if let Some(rest) = webview_url.strip_prefix(INTERNAL_HOST) {
         let route = if let Some((_, hash)) = rest.split_once('#') {
@@ -46,6 +32,37 @@ pub fn is_internal_url(url: &str) -> bool {
     url.starts_with(INTERNAL_HOST)
         || url.starts_with("crbrowser://")
         || url.starts_with("cbrowser://")
+}
+
+pub fn internal_route_name(url: &str) -> String {
+    let display = to_display_url(url);
+    if let Some(rest) = display.strip_prefix("crbrowser://") {
+        let base = rest.split(['?', '#']).next().unwrap_or(rest).trim_matches('/');
+        if !base.is_empty() {
+            return base.to_ascii_lowercase();
+        }
+    }
+    "newtab".to_string()
+}
+
+/// Builds a 100% self-contained HTML string for `crbrowser://*` internal pages with the initial
+/// route, per-process bridge token, and full `page_data` JSON embedded directly in `<script>`.
+/// Loads via `NavigateToString` — zero virtual host, zero disk I/O, zero HTTP cache, zero blank screens!
+pub fn build_internal_page_html(route: &str, token: &str, boot_json: &str) -> String {
+    let route_json = serde_json::to_string(route).unwrap_or_else(|_| "\"newtab\"".to_string());
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    let safe_boot = boot_json
+        .replace("</", "<\\/")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let inject = format!(
+        "<script>window.__CR_ROUTE={route_json};window.__CR_TOKEN={token_json};window.__CR_BOOT_DATA={safe_boot};</script>"
+    );
+    if PAGES_HTML.contains("<!--__CR_BOOT__-->") {
+        PAGES_HTML.replacen("<!--__CR_BOOT__-->", &inject, 1)
+    } else {
+        format!("{inject}{PAGES_HTML}")
+    }
 }
 
 pub fn internal_route_title(url: &str) -> Option<&'static str> {

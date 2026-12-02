@@ -54,6 +54,8 @@ pub struct Tab {
     pub webview_creating: bool,
     pub cdp_adblock_active: Option<bool>,
     pub last_cleaned_url: Option<String>,
+    pub last_internal_url: Option<String>,
+    pub pending_error_html: bool,
     pub https_upgraded_from: Option<String>,
     pub https_fallback_hosts: HashSet<String>,
     pub controller: Option<ICoreWebView2Controller>,
@@ -249,6 +251,11 @@ impl BrowserState {
                 .unwrap_or("새 탭")
                 .to_string()
         };
+        let init_internal = if pages::is_internal_url(&display_url) {
+            Some(display_url.clone())
+        } else {
+            None
+        };
         let tab = Tab {
             id,
             title: init_title,
@@ -271,6 +278,8 @@ impl BrowserState {
             webview_creating: false,
             cdp_adblock_active: None,
             last_cleaned_url: None,
+            last_internal_url: init_internal,
+            pending_error_html: false,
             https_upgraded_from: None,
             https_fallback_hosts: HashSet::new(),
             controller: None,

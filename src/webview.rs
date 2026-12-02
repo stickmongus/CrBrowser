@@ -16,7 +16,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
-    COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
+    COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
     COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
@@ -94,6 +94,11 @@ const VIDEO_PIP_JS: &str = r#"
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn internal_bridge_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| format!("cr_{}_{}", std::process::id(), now_millis()))
 }
 
 fn theme_bg_color(app: &BrowserApp) -> COREWEBVIEW2_COLOR {
@@ -410,11 +415,6 @@ fn load_and_create_env(
 }
 
 pub fn init_environment(app: Rc<BrowserApp>) {
-    // Write embedded internal pages app to v2_dir/ui/app.html for instant virtual-host loading
-    let ui_dir = app.state.borrow().storage.v2_dir.join("ui");
-    let _ = std::fs::create_dir_all(&ui_dir);
-    let _ = std::fs::write(ui_dir.join("app.html"), pages::PAGES_HTML.as_bytes());
-
     let user_data_dir = app
         .state
         .borrow()
@@ -739,10 +739,13 @@ pub fn ensure_tab_webview(app: &Rc<BrowserApp>, tab_id: u64) {
             apply_content_color_scheme(&app_clone, &ctrl, &wv, is_init_internal);
             configure_content_webview(&app_clone, tab_id, &ctrl, &wv, muted, mobile);
 
-            let nav_url = pages::to_webview_url(&initial_url);
-            let nav_w = to_wide(&nav_url);
-            unsafe {
-                let _ = wv.Navigate(PCWSTR(nav_w.as_ptr()));
+            if is_init_internal {
+                load_internal_page(&app_clone, &wv, &initial_url);
+            } else {
+                let nav_w = to_wide(&initial_url);
+                unsafe {
+                    let _ = wv.Navigate(PCWSTR(nav_w.as_ptr()));
+                }
             }
             app_clone.layout_webviews();
             push_ui_state(&app_clone);
@@ -783,27 +786,9 @@ fn configure_content_webview(
             }
         }
 
-        // Map https://cbrowser.local directly to v2_dir/ui (zero DNS/TLS delay!)
-        if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
-            let ui_dir = app
-                .state
-                .borrow()
-                .storage
-                .v2_dir
-                .join("ui")
-                .to_string_lossy()
-                .to_string();
-            let ui_w = to_wide(&ui_dir);
-            let _ = wv3.SetVirtualHostNameToFolderMapping(
-                w!("cbrowser.example"),
-                PCWSTR(ui_w.as_ptr()),
-                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
-            );
-        }
-
-        // Early document_start cosmetic adblock CSS injection (prevents ad flicker before DOMContentLoaded)
+        // Early document_start cosmetic adblock CSS injection (external http/https pages only)
         let early_css_js = format!(
-            "if (location.hostname !== 'cbrowser.example') {{ {} }}",
+            "if ((location.protocol === 'http:' || location.protocol === 'https:') && location.hostname !== 'cbrowser.example') {{ {} }}",
             adblock::COSMETIC_ADBLOCK_SCRIPT
         );
         let early_w = to_wide(&early_css_js);
@@ -941,28 +926,64 @@ fn configure_content_webview(
                     }
                 }
             }
-            let next_internal = if !uri.is_empty() && !uri.starts_with("data:") {
-                Some(pages::is_internal_url(&uri))
-            } else {
-                None
-            };
-            {
+            let is_about_blank = uri.eq_ignore_ascii_case("about:blank");
+            let mut restore_internal_url: Option<String> = None;
+            let (next_internal, effective_url) = {
                 let mut st = app_c.state.borrow_mut();
                 if let Some(tab) = st.tab_by_id_mut(tab_id) {
                     tab.loading = true;
-                    if !uri.is_empty() && !uri.starts_with("data:") {
-                        tab.url = pages::to_display_url(&uri);
+                    if is_about_blank {
+                        if tab.pending_error_html {
+                            tab.pending_error_html = false;
+                            (Some(false), tab.url.clone())
+                        } else if pages::is_internal_url(&tab.url) {
+                            (Some(true), tab.url.clone())
+                        } else if let Some(prev) = tab.last_internal_url.clone() {
+                            tab.url = prev.clone();
+                            if let Some(t) = pages::internal_route_title(&prev) {
+                                tab.title = t.to_string();
+                            }
+                            restore_internal_url = Some(prev.clone());
+                            (Some(true), prev)
+                        } else {
+                            (None, tab.url.clone())
+                        }
+                    } else if !uri.is_empty() && !uri.starts_with("data:") {
+                        let disp = pages::to_display_url(&uri);
+                        let is_int = pages::is_internal_url(&disp);
+                        tab.url = disp.clone();
+                        if is_int {
+                            tab.last_internal_url = Some(disp.clone());
+                        }
                         tab.ads_blocked = 0;
                         tab.blocked_popups.clear();
                         tab.right_click_unlocked = false;
+                        (Some(is_int), disp)
+                    } else {
+                        (None, tab.url.clone())
                     }
+                } else {
+                    (None, uri.clone())
                 }
+            };
+            if let Some(prev_internal) = restore_internal_url {
+                unsafe {
+                    let _ = args.SetCancel(true);
+                }
+                apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, true);
+                sync_tab_adblock_if_changed(&app_c, tab_id, &wv_c, false);
+                load_internal_page(&app_c, &wv_c, &prev_internal);
+                app_c.update_window_title();
+                push_ui_state(&app_c);
+                return Ok(());
             }
             if let Some(is_int) = next_internal {
                 apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, is_int);
-                let ad_en = should_enable_adblock_for_url(&app_c, &uri);
+                let ad_en = !is_int && should_enable_adblock_for_url(&app_c, &effective_url);
                 sync_tab_adblock_if_changed(&app_c, tab_id, &wv_c, ad_en);
-                apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &uri);
+                if !is_int {
+                    apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &effective_url);
+                }
             }
             push_ui_state(&app_c);
             Ok(())
@@ -1020,13 +1041,13 @@ fn configure_content_webview(
             };
 
             if is_internal {
-                let is_code = app_c
+                let tab_url = app_c
                     .state
                     .borrow()
                     .tab_by_id(tab_id)
-                    .map(|t| t.url.contains("crbrowser://code"))
-                    .unwrap_or(false);
-                push_internal_page_data(&app_c, &wv_c, is_code);
+                    .map(|t| t.url.clone())
+                    .unwrap_or_else(|| "crbrowser://newtab".to_string());
+                push_internal_page_data(&app_c, &wv_c, &tab_url);
             } else {
                 unsafe {
                     if apply_adblock {
@@ -1102,9 +1123,11 @@ fn configure_content_webview(
                 (b.as_bool(), f.as_bool(), s)
             };
 
+            let is_about_blank = src.eq_ignore_ascii_case("about:blank");
             let display_url = pages::to_display_url(&src);
             let mut show_err_html = None;
             let mut https_fallback_url = None;
+            let effective_tab_url: String;
 
             {
                 let mut st = app_c.state.borrow_mut();
@@ -1112,26 +1135,33 @@ fn configure_content_webview(
                     tab.loading = false;
                     tab.can_go_back = can_back;
                     tab.can_go_forward = can_fwd;
-                    if !display_url.is_empty() && !display_url.starts_with("data:") {
+                    if !is_about_blank && !display_url.is_empty() && !display_url.starts_with("data:") {
                         tab.url = display_url.clone();
                     }
                     if let Some(t) = pages::internal_route_title(&tab.url) {
                         tab.title = t.to_string();
                     }
                 }
+                effective_tab_url = st
+                    .tab_by_id(tab_id)
+                    .map(|t| t.url.clone())
+                    .unwrap_or_default();
 
                 if is_success.as_bool() {
                     if let Some(tab) = st.tab_by_id_mut(tab_id) {
                         tab.https_upgraded_from = None;
                     }
-                    let title = st
-                        .tab_by_id(tab_id)
-                        .map(|t| t.title.clone())
-                        .unwrap_or_default();
-                    st.storage.record_visit(&display_url, &title);
+                    if !is_about_blank && !pages::is_internal_url(&effective_tab_url) {
+                        let title = st
+                            .tab_by_id(tab_id)
+                            .map(|t| t.title.clone())
+                            .unwrap_or_default();
+                        st.storage.record_visit(&display_url, &title);
+                    }
                     st.save_session();
                 } else if err_status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
                     && err_status != COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+                    && !is_about_blank
                     && !display_url.starts_with("data:")
                     && !display_url.is_empty()
                 {
@@ -1152,6 +1182,9 @@ fn configure_content_webview(
                     } else {
                         let (code, msg) = describe_web_error(err_status);
                         show_err_html = Some(pages::error_page_html(&display_url, code, msg));
+                        if let Some(tab) = st.tab_by_id_mut(tab_id) {
+                            tab.pending_error_html = true;
+                        }
                     }
                 }
             }
@@ -1168,8 +1201,8 @@ fn configure_content_webview(
                 }
             }
 
-            if pages::is_internal_url(&display_url) {
-                push_internal_page_data(&app_c, &wv_c, display_url.contains("crbrowser://code"));
+            if pages::is_internal_url(&effective_tab_url) {
+                push_internal_page_data(&app_c, &wv_c, &effective_tab_url);
             }
 
             app_c.update_window_title();
@@ -1195,7 +1228,10 @@ fn configure_content_webview(
                     String::new()
                 }
             };
-            if !src.is_empty() && !src.starts_with("data:") {
+            if !src.is_empty()
+                && !src.starts_with("data:")
+                && !src.eq_ignore_ascii_case("about:blank")
+            {
                 let display = pages::to_display_url(&src);
                 {
                     let mut st = app_c.state.borrow_mut();
@@ -1208,7 +1244,7 @@ fn configure_content_webview(
                     st.save_session();
                 }
                 if pages::is_internal_url(&display) {
-                    push_internal_page_data(&app_c, &wv_c, display.contains("crbrowser://code"));
+                    push_internal_page_data(&app_c, &wv_c, &display);
                 }
                 app_c.update_window_title();
                 push_ui_state(&app_c);
@@ -1930,42 +1966,53 @@ fn configure_content_webview(
                     return Ok(());
                 }
             };
-            if src.starts_with(pages::INTERNAL_HOST) {
-                handle_internal_page_message(&app_c, tab_id, &json_str);
-            } else if let Ok(v) = serde_json::from_str::<Value>(&json_str) {
-                match v["__cr_ext"].as_str() {
-                    Some("find_count") => {
-                        let cur = v["current"].as_u64().unwrap_or(0) as usize;
-                        let tot = v["total"].as_u64().unwrap_or(0) as usize;
-                        let is_focused = app_c.state.borrow().focused_tab_id() == Some(tab_id);
-                        if is_focused {
-                            {
-                                let mut st = app_c.state.borrow_mut();
-                                st.find_current = cur;
-                                st.find_total = tot;
+            if let Ok(v) = serde_json::from_str::<Value>(&json_str) {
+                let tab_is_internal = app_c
+                    .state
+                    .borrow()
+                    .tab_by_id(tab_id)
+                    .map(|t| pages::is_internal_url(&t.url))
+                    .unwrap_or(false);
+                let token_ok = v["__cr_token"].as_str() == Some(internal_bridge_token());
+                let src_ok = src.eq_ignore_ascii_case("about:blank")
+                    || src.starts_with(pages::INTERNAL_HOST);
+                if tab_is_internal && src_ok && token_ok {
+                    handle_internal_page_message(&app_c, tab_id, &json_str);
+                } else {
+                    match v["__cr_ext"].as_str() {
+                        Some("find_count") => {
+                            let cur = v["current"].as_u64().unwrap_or(0) as usize;
+                            let tot = v["total"].as_u64().unwrap_or(0) as usize;
+                            let is_focused = app_c.state.borrow().focused_tab_id() == Some(tab_id);
+                            if is_focused {
+                                {
+                                    let mut st = app_c.state.borrow_mut();
+                                    st.find_current = cur;
+                                    st.find_total = tot;
+                                }
+                                push_ui_state(&app_c);
                             }
-                            push_ui_state(&app_c);
                         }
-                    }
-                    Some("inline_translate")
-                        if app_c.state.borrow().storage.settings.ext_inline_translate =>
-                    {
-                        if let (Some(req_id), Some(text)) =
-                            (v["req_id"].as_u64(), v["text"].as_str())
+                        Some("inline_translate")
+                            if app_c.state.borrow().storage.settings.ext_inline_translate =>
                         {
-                            let t = text.trim();
-                            if !t.is_empty() && t.chars().count() <= 600 {
-                                extensions::spawn_inline_translate(
-                                    app_c.hwnd.get(),
-                                    crate::window::WM_APP_TRANSLATE_RESULT,
-                                    tab_id,
-                                    req_id,
-                                    t.to_string(),
-                                );
+                            if let (Some(req_id), Some(text)) =
+                                (v["req_id"].as_u64(), v["text"].as_str())
+                            {
+                                let t = text.trim();
+                                if !t.is_empty() && t.chars().count() <= 600 {
+                                    extensions::spawn_inline_translate(
+                                        app_c.hwnd.get(),
+                                        crate::window::WM_APP_TRANSLATE_RESULT,
+                                        tab_id,
+                                        req_id,
+                                        t.to_string(),
+                                    );
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             Ok(())
@@ -2467,7 +2514,9 @@ pub fn flush_ui_state_now(app: &BrowserApp) {
     }
 }
 
-fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2, include_workspace: bool) {
+fn build_internal_page_data_json(app: &BrowserApp, display_url: &str) -> Option<String> {
+    let route = pages::internal_route_name(display_url);
+    let include_workspace = route == "code";
     let payload = {
         let st = app.state.borrow();
         let ws_files = if include_workspace {
@@ -2477,6 +2526,7 @@ fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2, include_workspa
         };
         json!({
             "type": "page_data",
+            "route": route,
             "settings": st.storage.settings,
             "bookmarks": st.storage.bookmarks,
             "history": st.storage.history,
@@ -2489,7 +2539,22 @@ fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2, include_workspa
             "version": crate::updater::APP_VERSION,
         })
     };
-    if let Ok(s) = serde_json::to_string(&payload) {
+    serde_json::to_string(&payload).ok()
+}
+
+fn load_internal_page(app: &BrowserApp, wv: &ICoreWebView2, display_url: &str) {
+    let route = pages::internal_route_name(display_url);
+    let boot_json =
+        build_internal_page_data_json(app, display_url).unwrap_or_else(|| "null".to_string());
+    let html = pages::build_internal_page_html(&route, internal_bridge_token(), &boot_json);
+    let html_w = to_wide(&html);
+    unsafe {
+        let _ = wv.NavigateToString(PCWSTR(html_w.as_ptr()));
+    }
+}
+
+fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2, display_url: &str) {
+    if let Some(s) = build_internal_page_data_json(app, display_url) {
         let w = to_wide(&s);
         unsafe {
             let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
@@ -2498,19 +2563,19 @@ fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2, include_workspa
 }
 
 fn broadcast_internal_pages(app: &BrowserApp) {
-    let targets: Vec<(ICoreWebView2, bool)> = {
+    let targets: Vec<(ICoreWebView2, String)> = {
         let st = app.state.borrow();
         st.tabs
             .iter()
             .filter(|t| pages::is_internal_url(&t.url))
             .filter_map(|t| {
                 let wv = t.webview.clone()?;
-                Some((wv, t.url.contains("crbrowser://code")))
+                Some((wv, t.url.clone()))
             })
             .collect()
     };
-    for (wv, is_code) in targets {
-        push_internal_page_data(app, &wv, is_code);
+    for (wv, url) in targets {
+        push_internal_page_data(app, &wv, &url);
     }
 }
 
@@ -2581,14 +2646,14 @@ pub fn activate_tab(app: &Rc<BrowserApp>, tab_id: u64) {
         let st = app.state.borrow();
         st.tab_by_id(tab_id).and_then(|t| {
             if pages::is_internal_url(&t.url) {
-                Some((t.webview.clone()?, t.url.contains("crbrowser://code")))
+                Some((t.webview.clone()?, t.url.clone()))
             } else {
                 None
             }
         })
     };
-    if let Some((wv, is_code)) = refresh_internal {
-        push_internal_page_data(app, &wv, is_code);
+    if let Some((wv, url)) = refresh_internal {
+        push_internal_page_data(app, &wv, &url);
     }
     app.layout_webviews();
     app.update_window_title();
@@ -2759,24 +2824,42 @@ pub fn navigate_active(app: &Rc<BrowserApp>, raw_input: &str) {
 }
 
 pub fn navigate_tab(app: &Rc<BrowserApp>, tab_id: u64, display_url: &str) {
-    let wv_opt = {
+    let norm = pages::to_display_url(display_url);
+    let is_int = pages::is_internal_url(&norm);
+    let (wv_opt, ctrl_opt, was_internal) = {
         let mut st = app.state.borrow_mut();
         if let Some(tab) = st.tab_by_id_mut(tab_id) {
-            tab.url = pages::to_display_url(display_url);
-            tab.webview.clone()
+            let prev_int = pages::is_internal_url(&tab.url);
+            tab.url = norm.clone();
+            if is_int {
+                tab.last_internal_url = Some(norm.clone());
+                if let Some(t) = pages::internal_route_title(&norm) {
+                    tab.title = t.to_string();
+                }
+            }
+            (tab.webview.clone(), tab.controller.clone(), prev_int)
         } else {
-            None
+            (None, None, false)
         }
     };
     if let Some(wv) = wv_opt {
-        let real_url = pages::to_webview_url(display_url);
-        let w = to_wide(&real_url);
-        unsafe {
-            let _ = wv.Navigate(PCWSTR(w.as_ptr()));
-        }
-        let norm = pages::to_display_url(display_url);
-        if pages::is_internal_url(&norm) {
-            push_internal_page_data(app, &wv, norm.contains("crbrowser://code"));
+        if is_int {
+            if let Some(ctrl) = ctrl_opt {
+                apply_content_color_scheme(app, &ctrl, &wv, true);
+            }
+            sync_tab_adblock_if_changed(app, tab_id, &wv, false);
+            if was_internal {
+                push_internal_page_data(app, &wv, &norm);
+            } else {
+                load_internal_page(app, &wv, &norm);
+            }
+            app.state.borrow_mut().save_session();
+            app.update_window_title();
+        } else {
+            let w = to_wide(&norm);
+            unsafe {
+                let _ = wv.Navigate(PCWSTR(w.as_ptr()));
+            }
         }
     } else {
         ensure_tab_webview(app, tab_id);
@@ -2822,17 +2905,21 @@ fn reload_active(app: &Rc<BrowserApp>) {
 }
 
 fn reload_tab(app: &Rc<BrowserApp>, tab_id: u64) {
-    let (wv_opt, loading) = {
+    let (wv_opt, loading, tab_url) = {
         let st = app.state.borrow();
         st.tab_by_id(tab_id)
-            .map(|t| (t.webview.clone(), t.loading))
-            .unwrap_or((None, false))
+            .map(|t| (t.webview.clone(), t.loading, t.url.clone()))
+            .unwrap_or((None, false, String::new()))
     };
     if let Some(wv) = wv_opt {
-        unsafe {
-            if loading {
+        if loading {
+            unsafe {
                 let _ = wv.Stop();
-            } else {
+            }
+        } else if pages::is_internal_url(&tab_url) {
+            load_internal_page(app, &wv, &tab_url);
+        } else {
+            unsafe {
                 let _ = wv.Reload();
             }
         }
@@ -3257,14 +3344,14 @@ fn open_tab_in_split(app: &Rc<BrowserApp>, tab_id: u64) {
         let st = app.state.borrow();
         st.tab_by_id(tab_id).and_then(|t| {
             if pages::is_internal_url(&t.url) {
-                Some((t.webview.clone()?, t.url.contains("crbrowser://code")))
+                Some((t.webview.clone()?, t.url.clone()))
             } else {
                 None
             }
         })
     };
-    if let Some((wv, is_code)) = refresh_internal {
-        push_internal_page_data(app, &wv, is_code);
+    if let Some((wv, url)) = refresh_internal {
+        push_internal_page_data(app, &wv, &url);
     }
     app.layout_webviews();
     app.update_window_title();
@@ -4568,15 +4655,13 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
     let action = v["action"].as_str().unwrap_or("");
     match action {
         "request_data" => {
-            let req_is_code = v["route"].as_str() == Some("code");
+            let req_route = v["route"].as_str().map(|r| format!("crbrowser://{r}"));
             let target = app.state.borrow().tab_by_id(tab_id).and_then(|t| {
-                Some((
-                    t.webview.clone()?,
-                    req_is_code || t.url.contains("crbrowser://code"),
-                ))
+                let url = req_route.clone().unwrap_or_else(|| t.url.clone());
+                Some((t.webview.clone()?, url))
             });
-            if let Some((wv, is_code)) = target {
-                push_internal_page_data(app, &wv, is_code);
+            if let Some((wv, url)) = target {
+                push_internal_page_data(app, &wv, &url);
             }
         }
         "navigate" => {
