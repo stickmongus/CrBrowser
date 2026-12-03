@@ -15,7 +15,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, ICoreWebView2Environment,
     ICoreWebView2Environment6, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2Profile2, ICoreWebView2Profile7, ICoreWebView2Settings2, ICoreWebView2Settings4,
+    ICoreWebView2NavigationCompletedEventArgs2, ICoreWebView2Profile2, ICoreWebView2Profile7,
+    ICoreWebView2Settings2, ICoreWebView2Settings4,
     ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_2,
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8,
     COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
@@ -1461,9 +1462,13 @@ fn configure_content_webview(
             let Some(args) = args else { return Ok(()) };
             let mut is_success = windows::Win32::Foundation::BOOL(1);
             let mut err_status = COREWEBVIEW2_WEB_ERROR_STATUS(0);
+            let mut http_status: i32 = 0;
             unsafe {
                 let _ = args.IsSuccess(&mut is_success);
                 let _ = args.WebErrorStatus(&mut err_status);
+                if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                    let _ = args2.HttpStatusCode(&mut http_status);
+                }
             }
 
             let (can_back, can_fwd, src) = unsafe {
@@ -1516,7 +1521,15 @@ fn configure_content_webview(
                         st.storage.record_visit(&display_url, &title);
                     }
                     st.save_session();
-                } else if err_status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                } else if http_status >= 400 {
+                    // Server returned a real HTTP 4xx/5xx HTML page (e.g. Google /sorry/index HTTP 429
+                    // robot check, Cloudflare HTTP 403/503 challenge, custom 404/401/500 pages).
+                    // Never overwrite the server's live page with CrBrowser's offline error page!
+                    if let Some(tab) = st.tab_by_id_mut(tab_id) {
+                        tab.https_upgraded_from = None;
+                    }
+                } else if http_status == 0
+                    && err_status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
                     && err_status != COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
                     && !is_about_blank
                     && !display_url.starts_with("data:")

@@ -135,19 +135,20 @@ pub fn clean_tracking_url(raw_url: &str) -> Option<String> {
     }
     let mut parsed = Url::parse(raw_url).ok()?;
     parsed.query()?;
-    // Keep `si` on Google auth / OAuth URLs where `si` may be session state
+    // `si` is only a share-tracking ID on YouTube / Spotify; keep it on Google Search & auth/session URLs
     let host = parsed.host_str().unwrap_or("").to_lowercase();
-    let is_auth_host = host.contains("accounts.")
-        || host.contains("login.")
-        || host.contains("auth.")
-        || host.contains("oauth.");
+    let strip_si = host == "youtu.be"
+        || host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "spotify.com"
+        || host.ends_with(".spotify.com");
 
     let mut kept: Vec<(String, String)> = Vec::new();
     let mut removed_any = false;
     for (k, v) in parsed.query_pairs() {
         let kl = k.to_lowercase();
-        let is_tracker = if kl == "si" && is_auth_host {
-            false
+        let is_tracker = if kl == "si" {
+            strip_si
         } else {
             kl.starts_with("utm_") || TRACKING_PARAMS.contains(&kl.as_str())
         };
@@ -311,7 +312,7 @@ fn translate_to_korean(text: &str, max_chars: usize) -> Result<String, String> {
     let truncated: String = trimmed.chars().take(max_chars).collect();
     let encoded: String = url::form_urlencoded::byte_serialize(truncated.as_bytes()).collect();
     let path = format!("/translate_a/single?client=gtx&sl=auto&tl=ko&dt=t&q={encoded}");
-    let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) CrBrowser");
+    let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     let host_w = to_wide("translate.googleapis.com");
     let path_w = to_wide(&path);
 
@@ -465,7 +466,7 @@ fn fetch_search_suggestions(engine: &str, query: &str) -> Vec<String> {
         )
     };
 
-    let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) CrBrowser");
+    let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
     let host_w = to_wide(host);
     let path_w = to_wide(&path);
 
