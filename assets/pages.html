@@ -1965,7 +1965,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.5.4 (최신 · 3점 메뉴 호버 사이드 펼침 &amp; 단축키·세션 복원·TTS 6가지 개선)</h2>
+        <h2>v2.5.5 (최신 · 3점 메뉴 독립 플로팅 서브메뉴로 전면 개선 — 깜빡임·겹침 완전 해소)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>독립 플로팅 서브메뉴 창 도입</b>: 기존 메인 메뉴 창 크기를 늘렸다 줄이는 방식에서 발생하던 DirectComposition 화면 겹침·좌표 튐·깜빡임을 근본적으로 제거 — 메인 메뉴 창은 고정한 채 왼쪽에 별도 둥근 카드형 서브메뉴 창이 뜨도록 구조 개편<br>
+          • <b>항목별 맞춤 높이 &amp; 행 정렬</b>: <b>탭 · 화면 구성</b>, <b>페이지 도구</b>, <b>도구 더보기</b> 각각 내용에 딱 맞는 높이로 호버한 항목 바로 옆에 깔끔하게 표시되며, 모니터 왼쪽 여백이 부족할 경우 자동으로 오른쪽에 펼쳐짐
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.5.4 (3점 메뉴 호버 사이드 펼침 &amp; 단축키·세션 복원·TTS 6가지 개선)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>3점 메뉴 마우스 호버 사이드 서브메뉴</b>: <b>탭 · 화면 구성</b>, <b>페이지 도구</b>, <b>도구 더보기</b>에 마우스를 올리면 메인 메뉴 위치 변동 없이 왼쪽으로 서브메뉴가 자연스럽게 펼쳐지도록 개선 (카테고리 간 즉시 전환, 대각선 이동 보호, <code>Esc</code>/<code>→</code>로 닫기)<br>
           • <b><code>Shift+Esc</code> 작업 관리자 단축키 수정</b>: 일반 <code>Esc</code> 처리에 가려 도달하지 못하던 <code>Shift+Esc</code> 분기 순서를 교정해 브라우저 작업 관리자가 정상 실행되도록 수정<br>

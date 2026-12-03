@@ -293,6 +293,7 @@ fn apply_theme_to_all_webviews(app: &BrowserApp) {
         app.chrome_ctrl.borrow().clone(),
         app.vtabs_ctrl.borrow().clone(),
         app.popup_ctrl.borrow().clone(),
+        app.submenu_ctrl.borrow().clone(),
     ]
     .into_iter()
     .flatten()
@@ -674,6 +675,70 @@ fn init_popup_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
 
     unsafe {
         let _ = env.CreateCoreWebView2Controller(popup_hwnd, &handler);
+    }
+    init_submenu_webview(app, env);
+}
+
+fn init_submenu_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
+    let submenu_hwnd = app.submenu_hwnd.get();
+    if submenu_hwnd.0.is_null() {
+        return;
+    }
+    let app_clone = Rc::clone(&app);
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |res, ctrl_opt| {
+            if res.is_err() {
+                return Ok(());
+            }
+            let Some(ctrl) = ctrl_opt else {
+                return Ok(());
+            };
+            set_theme_bg(&app_clone, &ctrl);
+            let wv = unsafe { ctrl.CoreWebView2()? };
+
+            unsafe {
+                let _ = ctrl.SetIsVisible(false);
+                if let Ok(settings) = wv.Settings() {
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                    let _ = settings.SetAreDevToolsEnabled(false);
+                    let _ = settings.SetIsStatusBarEnabled(false);
+                    let _ = settings.SetIsZoomControlEnabled(false);
+                }
+            }
+
+            let app_msg = Rc::clone(&app_clone);
+            let mut token = EventRegistrationToken::default();
+            let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut raw = PWSTR::null();
+                    unsafe {
+                        if args.WebMessageAsJson(&mut raw).is_ok() {
+                            let json_str = take_pwstr(raw);
+                            handle_popup_message(&app_msg, &json_str);
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = wv.add_WebMessageReceived(&msg_handler, &mut token);
+            }
+
+            attach_accelerator_handler(&ctrl, Rc::clone(&app_clone), false);
+
+            *app_clone.submenu_ctrl.borrow_mut() = Some(ctrl);
+            *app_clone.submenu_wv.borrow_mut() = Some(wv.clone());
+
+            let html_w = to_wide(pages::POPUP_HTML);
+            unsafe {
+                let _ = wv.NavigateToString(PCWSTR(html_w.as_ptr()));
+            }
+            Ok(())
+        },
+    ));
+
+    unsafe {
+        let _ = env.CreateCoreWebView2Controller(submenu_hwnd, &handler);
     }
 }
 
@@ -4630,9 +4695,41 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         return;
     };
     let action = v["action"].as_str().unwrap_or("");
-    if action == "resize_main_menu" {
-        let flyout_w = v["flyout_w"].as_i64().unwrap_or(0) as i32;
-        app.resize_main_menu_flyout(flyout_w);
+    if action == "open_main_submenu" {
+        if let Some(sub) = v["sub"].as_str() {
+            let row_y = v["row_y"].as_i64().unwrap_or(0) as i32;
+            let snap = app.state.borrow().ui_snapshot();
+            let sub_h = match sub {
+                "layout" => if snap.split_active { 314 } else { 282 },
+                "page" => 512,
+                "more" => 294,
+                _ => 280,
+            };
+            let payload = json!({
+                "kind": "main_submenu",
+                "sub": sub,
+                "state": snap,
+            });
+            if let Ok(s) = serde_json::to_string(&payload) {
+                app.show_submenu(278, sub_h, row_y, &s);
+            }
+        }
+        return;
+    }
+    if action == "close_main_submenu" {
+        app.hide_submenu();
+        return;
+    }
+    if action == "submenu_pointer" {
+        let inside = v["inside"].as_bool().unwrap_or(false);
+        if let Some(wv) = app.popup_wv.borrow().clone() {
+            if let Ok(s) = serde_json::to_string(&json!({ "kind": "submenu_pointer", "inside": inside })) {
+                let w = to_wide(&s);
+                unsafe {
+                    let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+                }
+            }
+        }
         return;
     }
     let in_side_panel = app.state.borrow().popup_kind == PopupKind::SidePanel;

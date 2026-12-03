@@ -512,6 +512,7 @@ pub struct SavedPlacement {
 pub struct BrowserApp {
     pub hwnd: Cell<HWND>,
     pub popup_hwnd: Cell<HWND>,
+    pub submenu_hwnd: Cell<HWND>,
     pub dpi: Cell<u32>,
     pub initial_url: RefCell<Option<String>>,
     pub initial_pos: Cell<Option<(i32, i32)>>,
@@ -523,12 +524,14 @@ pub struct BrowserApp {
     pub vtabs_wv: RefCell<Option<ICoreWebView2>>,
     pub popup_ctrl: RefCell<Option<ICoreWebView2Controller>>,
     pub popup_wv: RefCell<Option<ICoreWebView2>>,
+    pub submenu_ctrl: RefCell<Option<ICoreWebView2Controller>>,
+    pub submenu_wv: RefCell<Option<ICoreWebView2>>,
     pub state: RefCell<BrowserState>,
     pub dragging_split: Cell<bool>,
     pub saved_placement: RefCell<Option<SavedPlacement>>,
     pub popup_no_activate: Cell<bool>,
     pub popup_anchor: Cell<(i32, i32)>,
-    pub popup_base_rect: Cell<(i32, i32, i32, i32)>,
+    pub popup_screen_rect: Cell<(i32, i32, i32, i32)>,
     pub pending_close: RefCell<Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)>>,
     pub ui_push_pending: Cell<bool>,
     pub ui_last_push_ms: Cell<u64>,
@@ -547,6 +550,7 @@ impl BrowserApp {
         Rc::new(Self {
             hwnd: Cell::new(HWND::default()),
             popup_hwnd: Cell::new(HWND::default()),
+            submenu_hwnd: Cell::new(HWND::default()),
             dpi: Cell::new(96),
             initial_url: RefCell::new(initial_url),
             initial_pos: Cell::new(initial_pos),
@@ -558,12 +562,14 @@ impl BrowserApp {
             vtabs_wv: RefCell::new(None),
             popup_ctrl: RefCell::new(None),
             popup_wv: RefCell::new(None),
+            submenu_ctrl: RefCell::new(None),
+            submenu_wv: RefCell::new(None),
             state: RefCell::new(BrowserState::new(incognito, profile_id)),
             dragging_split: Cell::new(false),
             saved_placement: RefCell::new(None),
             popup_no_activate: Cell::new(false),
             popup_anchor: Cell::new((0, 0)),
-            popup_base_rect: Cell::new((0, 0, 0, 0)),
+            popup_screen_rect: Cell::new((0, 0, 0, 0)),
             pending_close: RefCell::new(Vec::new()),
             ui_push_pending: Cell::new(false),
             ui_last_push_ms: Cell::new(0),
@@ -1002,11 +1008,12 @@ impl BrowserApp {
         let final_x = px.clamp(work.left + 4, (work.right - pw - 4).max(work.left + 4));
         let final_y = py.clamp(work.top + 4, (work.bottom - ph - 4).max(work.top + 4));
 
+        self.hide_submenu();
         self.state.borrow_mut().popup_kind = kind;
         self.popup_no_activate.set(no_activate);
         self.popup_anchor.set((logical_x, logical_y));
-        self.popup_base_rect
-            .set((logical_x, logical_y, logical_w, logical_h));
+        self.popup_screen_rect
+            .set((final_x, final_y, final_x + pw, final_y + ph));
 
         let popup_wv_opt = self.popup_wv.borrow().clone();
         if let Some(wv) = popup_wv_opt {
@@ -1020,7 +1027,7 @@ impl BrowserApp {
         }
 
         let popup_ctrl_opt = self.popup_ctrl.borrow().clone();
-        if let Some(ctrl) = popup_ctrl_opt {
+        if let Some(ctrl) = popup_ctrl_opt.as_ref() {
             unsafe {
                 let _ = ctrl.SetBounds(RECT {
                     left: 0,
@@ -1044,32 +1051,35 @@ impl BrowserApp {
                 if no_activate { SW_SHOWNOACTIVATE } else { SW_SHOW },
             );
         }
+        if let Some(ctrl) = popup_ctrl_opt {
+            unsafe {
+                let _ = ctrl.NotifyParentWindowPositionChanged();
+            }
+        }
     }
 
-    /// Expands or collapses the 3-dot Main Menu popup leftward to host a hover flyout submenu,
-    /// keeping the right edge rock-solid so the main menu items never shift under the cursor.
-    pub fn resize_main_menu_flyout(&self, flyout_logical_w: i32) {
+    /// Shows the dedicated floating hover submenu window right next to the 3-dot Main Menu
+    /// without moving or resizing `popup_hwnd` (zero flicker, zero cursor coordinate shift).
+    pub fn show_submenu(
+        &self,
+        logical_w: i32,
+        logical_h: i32,
+        row_offset_y: i32,
+        payload_json: &str,
+    ) {
         if self.state.borrow().popup_kind != PopupKind::MainMenu {
             return;
         }
-        let popup_hwnd = self.popup_hwnd.get();
-        if popup_hwnd.0.is_null() {
+        let submenu_hwnd = self.submenu_hwnd.get();
+        if submenu_hwnd.0.is_null() {
             return;
         }
+        let (pop_l, pop_t, pop_r, pop_b) = self.popup_screen_rect.get();
+        if pop_r <= pop_l {
+            return;
+        }
+
         let main_hwnd = self.hwnd.get();
-        let (base_x, base_y, base_w, base_h) = self.popup_base_rect.get();
-        if base_w <= 0 || base_h <= 0 {
-            return;
-        }
-        let extra = flyout_logical_w.clamp(0, 360);
-
-        let mut client_origin = POINT { x: 0, y: 0 };
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(main_hwnd, &mut client_origin);
-        }
-        let top_inset = self.chrome_top_inset();
-        let side_inset = self.border_inset();
-
         let mon = unsafe { MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST) };
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1082,41 +1092,84 @@ impl BrowserApp {
         let max_w = (work.right - work.left - 16).max(160);
         let max_h = (work.bottom - work.top - 16).max(120);
 
-        let base_px = client_origin.x + side_inset + self.scale(base_x);
-        let base_pw = self.scale(base_w).max(120).min(max_w);
-        let base_final_x = base_px.clamp(work.left + 4, (work.right - base_pw - 4).max(work.left + 4));
-        let right_edge = base_final_x + base_pw;
+        let sw = self.scale(logical_w).max(160).min(max_w);
+        let sh = self.scale(logical_h).max(60).min(max_h);
+        let gap = self.scale(4);
 
-        let pw = self.scale(base_w + extra).max(120).min(max_w);
-        let ph = self.scale(base_h).max(40).min(max_h);
-        let py = client_origin.y + top_inset + self.scale(base_y);
-        let final_x = (right_edge - pw).clamp(work.left + 4, (work.right - pw - 4).max(work.left + 4));
-        let final_y = py.clamp(work.top + 4, (work.bottom - ph - 4).max(work.top + 4));
+        // Prefer opening to the left of the 3-dot menu; flip right only if monitor left edge blocks it
+        let left_x = pop_l - sw - gap;
+        let final_x = if left_x >= work.left + 4 {
+            left_x
+        } else {
+            (pop_r + gap).clamp(work.left + 4, (work.right - sw - 4).max(work.left + 4))
+        };
 
-        unsafe {
-            let _ = SetWindowPos(
-                popup_hwnd,
-                HWND_TOP,
-                final_x,
-                final_y,
-                pw,
-                ph,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
+        // Align neatly beside the hovered row while keeping the card framed cleanly alongside the main menu
+        let desired_y = pop_t + self.scale(row_offset_y) - self.scale(34);
+        let min_y = pop_t.max(work.top + 4);
+        let max_y = (pop_b - sh)
+            .min(work.bottom - sh - 4)
+            .max(min_y);
+        let final_y = desired_y.clamp(min_y, max_y);
+
+        if let Some(wv) = self.submenu_wv.borrow().clone() {
+            let wide: Vec<u16> = payload_json
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(wide.as_ptr()));
+            }
         }
-        if let Some(ctrl) = self.popup_ctrl.borrow().clone() {
+
+        let sub_ctrl_opt = self.submenu_ctrl.borrow().clone();
+        if let Some(ctrl) = sub_ctrl_opt.as_ref() {
             unsafe {
                 let _ = ctrl.SetBounds(RECT {
                     left: 0,
                     top: 0,
-                    right: pw,
-                    bottom: ph,
+                    right: sw,
+                    bottom: sh,
                 });
+                let _ = ctrl.SetIsVisible(true);
+            }
+        }
+
+        unsafe {
+            let _ = SetWindowPos(
+                submenu_hwnd,
+                HWND_TOP,
+                final_x,
+                final_y,
+                sw,
+                sh,
+                SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(submenu_hwnd, SW_SHOWNOACTIVATE);
+        }
+        if let Some(ctrl) = sub_ctrl_opt {
+            unsafe {
+                let _ = ctrl.NotifyParentWindowPositionChanged();
+            }
+        }
+    }
+
+    pub fn hide_submenu(&self) {
+        let submenu_hwnd = self.submenu_hwnd.get();
+        if !submenu_hwnd.0.is_null() {
+            unsafe {
+                let _ = ShowWindow(submenu_hwnd, SW_HIDE);
+            }
+        }
+        if let Some(ctrl) = self.submenu_ctrl.borrow().clone() {
+            unsafe {
+                let _ = ctrl.SetIsVisible(false);
             }
         }
     }
 
     pub fn hide_popup(&self) {
+        self.hide_submenu();
         let had = {
             let mut st = self.state.borrow_mut();
             let prev = st.popup_kind != PopupKind::None;
@@ -1176,7 +1229,7 @@ impl BrowserApp {
     pub fn apply_window_theme(&self) {
         let (_, _, _, is_dark) = self.theme_colors();
         let dark = BOOL(if is_dark { 1 } else { 0 });
-        for h in [self.hwnd.get(), self.popup_hwnd.get()] {
+        for h in [self.hwnd.get(), self.popup_hwnd.get(), self.submenu_hwnd.get()] {
             if !h.0.is_null() {
                 unsafe {
                     let _ = DwmSetWindowAttribute(
@@ -1367,8 +1420,12 @@ impl BrowserApp {
         self.hide_popup();
 
         let popup_hwnd = self.popup_hwnd.get();
+        let submenu_hwnd = self.submenu_hwnd.get();
         let main_hwnd = self.hwnd.get();
         unsafe {
+            if !submenu_hwnd.0.is_null() {
+                let _ = ShowWindow(submenu_hwnd, SW_HIDE);
+            }
             if !popup_hwnd.0.is_null() {
                 let _ = ShowWindow(popup_hwnd, SW_HIDE);
             }
@@ -1398,6 +1455,7 @@ impl BrowserApp {
             return;
         }
         let popup_hwnd = self.popup_hwnd.get();
+        let submenu_hwnd = self.submenu_hwnd.get();
         let main_hwnd = self.hwnd.get();
         if !main_hwnd.0.is_null() {
             unsafe {
@@ -1422,6 +1480,13 @@ impl BrowserApp {
             drop(wv);
             drop(ctrl);
         }
+        if let Some(ctrl) = self.submenu_ctrl.borrow_mut().take() {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            drop(ctrl);
+        }
+        self.submenu_wv.borrow_mut().take();
         if let Some(ctrl) = self.popup_ctrl.borrow_mut().take() {
             unsafe {
                 let _ = ctrl.Close();
@@ -1446,6 +1511,10 @@ impl BrowserApp {
         self.env.borrow_mut().take();
 
         unsafe {
+            if !submenu_hwnd.0.is_null() {
+                let _ = DestroyWindow(submenu_hwnd);
+                self.submenu_hwnd.set(HWND::default());
+            }
             if !popup_hwnd.0.is_null() {
                 let _ = DestroyWindow(popup_hwnd);
                 self.popup_hwnd.set(HWND::default());
@@ -1559,6 +1628,18 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
         };
         RegisterClassExW(&popup_class);
 
+        let submenu_class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(submenu_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: popup_brush,
+            lpszClassName: w!("CBrowserSubmenuWindow"),
+            ..Default::default()
+        };
+        RegisterClassExW(&submenu_class);
+
         let title = if app.state.borrow().storage.incognito {
             w!("CrBrowser (시크릿)")
         } else {
@@ -1670,14 +1751,34 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
         )?;
         app.popup_hwnd.set(popup_hwnd);
 
+        // Dedicated floating submenu window for 3-dot hover flyouts (never steals focus or resizes main menu)
+        let submenu_ptr = Rc::into_raw(Rc::clone(app)) as *const std::ffi::c_void;
+        let submenu_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE,
+            w!("CBrowserSubmenuWindow"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            278,
+            320,
+            hwnd,
+            None,
+            hinstance,
+            Some(submenu_ptr),
+        )?;
+        app.submenu_hwnd.set(submenu_hwnd);
+
         app.apply_window_theme();
         let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            popup_hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const _,
-            std::mem::size_of_val(&corner) as u32,
-        );
+        for h in [popup_hwnd, submenu_hwnd] {
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+        }
 
         let _ = SetTimer(hwnd, TIMER_SLEEP_CHECK, 60_000, None);
 
@@ -2132,7 +2233,7 @@ unsafe extern "system" fn main_wnd_proc(
             if active_state == 0 {
                 // Main window deactivated; if newly active window is not our popup, hide popup
                 let other = HWND(lparam.0 as *mut std::ffi::c_void);
-                if other != app.popup_hwnd.get() {
+                if other != app.popup_hwnd.get() && other != app.submenu_hwnd.get() {
                     app.hide_popup();
                 }
             }
@@ -2211,7 +2312,71 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_ACTIVATE => {
             let active_state = (wparam.0 & 0xFFFF) as u32;
             if active_state == 0 && !app.popup_no_activate.get() {
-                app.hide_popup();
+                let other = HWND(lparam.0 as *mut std::ffi::c_void);
+                let sub = app.submenu_hwnd.get();
+                let is_sub = !sub.0.is_null()
+                    && !other.0.is_null()
+                    && (other == sub
+                        || windows::Win32::UI::WindowsAndMessaging::IsChild(sub, other).as_bool());
+                if !is_sub {
+                    app.hide_popup();
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DESTROY => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                0,
+            ) as *const BrowserApp;
+            if !ptr.is_null() {
+                drop(Rc::from_raw(ptr));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn submenu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
+        let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+        if !cs.lpCreateParams.is_null() {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                cs.lpCreateParams as isize,
+            );
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let Some(app) = get_app(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+
+    match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE => {
+            LRESULT(3) // MA_NOACTIVATE: never steal focus from main menu popup
+        }
+        WM_ACTIVATE => {
+            let active_state = (wparam.0 & 0xFFFF) as u32;
+            if active_state == 0 {
+                let other = HWND(lparam.0 as *mut std::ffi::c_void);
+                let pop = app.popup_hwnd.get();
+                let is_pop = !pop.0.is_null()
+                    && !other.0.is_null()
+                    && (other == pop
+                        || windows::Win32::UI::WindowsAndMessaging::IsChild(pop, other).as_bool());
+                if !is_pop {
+                    app.hide_popup();
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
