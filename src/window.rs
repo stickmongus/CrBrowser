@@ -37,7 +37,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
-    FindWindowW, GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement,
+    GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageTimeoutW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongW,
@@ -64,46 +64,66 @@ struct CopyDataStruct {
     lp_data: *const std::ffi::c_void,
 }
 
-/// If a normal, live CrBrowser window is already open, forwards `url` via `WM_COPYDATA` and returns true.
+/// If a normal, default-profile CrBrowser window is already open, forwards `url` via `WM_COPYDATA` and returns true.
 pub fn try_forward_to_existing_instance(url: Option<&str>) -> bool {
-    unsafe {
-        let Ok(existing) = FindWindowW(w!("CBrowserMainWindow"), PCWSTR::null()) else {
-            return false;
-        };
-        if existing.0.is_null() || !IsWindow(existing).as_bool() {
-            return false;
-        }
-        // Never forward to a hidden/zombie/closing window
-        if !IsWindowVisible(existing).as_bool() && !IsIconic(existing).as_bool() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(existing, Some(&mut pid));
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
-        }
-        let payload = url.unwrap_or("").as_bytes();
-        let cds = CopyDataStruct {
-            dw_data: COPYDATA_OPEN_URL_MAGIC,
-            cb_data: payload.len() as u32,
-            lp_data: if payload.is_empty() {
-                std::ptr::null()
-            } else {
-                payload.as_ptr() as *const std::ffi::c_void
-            },
-        };
-        let mut result: usize = 0;
-        let sent = SendMessageTimeoutW(
-            existing,
-            WM_COPYDATA,
-            WPARAM(0),
-            LPARAM(&cds as *const CopyDataStruct as isize),
-            SMTO_ABORTIFHUNG,
-            1500,
-            Some(&mut result),
-        );
-        sent.0 != 0 && result != 0
+    struct Ctx {
+        windows: Vec<HWND>,
     }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        if IsWindow(hwnd).as_bool()
+            && (IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool())
+        {
+            let mut cls = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut cls);
+            if len > 0 && String::from_utf16_lossy(&cls[..len as usize]) == "CBrowserMainWindow" {
+                ctx.windows.push(hwnd);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+
+    let payload = url.unwrap_or("").as_bytes();
+    let cds = CopyDataStruct {
+        dw_data: COPYDATA_OPEN_URL_MAGIC,
+        cb_data: payload.len() as u32,
+        lp_data: if payload.is_empty() {
+            std::ptr::null()
+        } else {
+            payload.as_ptr() as *const std::ffi::c_void
+        },
+    };
+
+    for existing in ctx.windows {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(existing, Some(&mut pid));
+            if pid != 0 {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+            let mut result: usize = 0;
+            let sent = SendMessageTimeoutW(
+                existing,
+                WM_COPYDATA,
+                WPARAM(0),
+                LPARAM(&cds as *const CopyDataStruct as isize),
+                SMTO_ABORTIFHUNG,
+                1500,
+                Some(&mut result),
+            );
+            if sent.0 != 0 && result != 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[repr(C)]
@@ -1885,6 +1905,14 @@ unsafe extern "system" fn main_wnd_proc(
             if !cds_ptr.is_null() {
                 let cds = &*cds_ptr;
                 if cds.dw_data == COPYDATA_OPEN_URL_MAGIC {
+                    // Never hijack normal external links into Incognito or secondary-profile windows
+                    let accept_default = {
+                        let st = app.state.borrow();
+                        !st.storage.incognito && st.storage.profile_id == "default"
+                    };
+                    if !accept_default {
+                        return LRESULT(0);
+                    }
                     if IsIconic(hwnd).as_bool() {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                     }

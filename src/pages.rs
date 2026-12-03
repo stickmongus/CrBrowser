@@ -412,7 +412,7 @@ pub fn error_page_html(failed_url: &str, error_code: &str, message: &str) -> Str
     <div class="url">{esc_url}</div>
     <div class="code">ERR_{esc_code}</div>
     <div class="actions">
-      <button class="primary" onclick="location.href='{esc_url}'">다시 시도</button>
+      <button class="primary" data-url="{esc_url}" onclick="location.href=this.dataset.url">다시 시도</button>
       <button class="ghost" onclick="history.back()">이전 페이지</button>
     </div>
   </div>

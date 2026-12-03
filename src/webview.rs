@@ -1047,6 +1047,7 @@ fn configure_content_webview(
                             (Some(true), tab.url.clone())
                         } else if let Some(prev) = tab.last_internal_url.clone() {
                             tab.url = prev.clone();
+                            tab.favicon.clear();
                             if let Some(t) = pages::internal_route_title(&prev) {
                                 tab.title = t.to_string();
                             }
@@ -1060,6 +1061,7 @@ fn configure_content_webview(
                         let is_int = pages::is_internal_url(&disp);
                         tab.url = disp.clone();
                         if is_int {
+                            tab.favicon.clear();
                             tab.last_internal_url = Some(disp.clone());
                         }
                         tab.ads_blocked = 0;
@@ -1079,6 +1081,7 @@ fn configure_content_webview(
                 }
                 apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, true);
                 sync_tab_adblock_if_changed(&app_c, tab_id, &wv_c, false);
+                apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &prev_internal);
                 load_internal_page(&app_c, &wv_c, &prev_internal);
                 app_c.update_window_title();
                 push_ui_state(&app_c);
@@ -1088,9 +1091,7 @@ fn configure_content_webview(
                 apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, is_int);
                 let ad_en = !is_int && should_enable_adblock_for_url(&app_c, &effective_url);
                 sync_tab_adblock_if_changed(&app_c, tab_id, &wv_c, ad_en);
-                if !is_int {
-                    apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &effective_url);
-                }
+                apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &effective_url);
             }
             push_ui_state(&app_c);
             Ok(())
@@ -1529,7 +1530,7 @@ fn configure_content_webview(
         }
     }
 
-    // 10. ZoomFactorChanged
+    // 10. ZoomFactorChanged (also persists Ctrl+Wheel / pinch zoom per-host!)
     {
         let app_c = Rc::clone(app);
         let ctrl_c = ctrl.clone();
@@ -1539,8 +1540,27 @@ fn configure_content_webview(
             unsafe {
                 let _ = ctrl_c.ZoomFactor(&mut z);
             }
-            if let Some(tab) = app_c.state.borrow_mut().tab_by_id_mut(tab_id) {
-                tab.zoom = z;
+            let rounded = ((z.clamp(0.25, 3.0)) * 100.0).round() / 100.0;
+            {
+                let mut st = app_c.state.borrow_mut();
+                let mut save_host: Option<String> = None;
+                if let Some(tab) = st.tab_by_id_mut(tab_id) {
+                    let user_changed = (tab.zoom - rounded).abs() > 0.005;
+                    tab.zoom = rounded;
+                    if user_changed && !pages::is_internal_url(&tab.url) {
+                        save_host = adblock::extract_host(&tab.url);
+                    }
+                }
+                if let Some(host) = save_host {
+                    if !st.storage.incognito {
+                        if (rounded - 1.0).abs() < 0.01 {
+                            st.storage.settings.site_zooms.remove(&host);
+                        } else {
+                            st.storage.settings.site_zooms.insert(host, rounded);
+                        }
+                        st.storage.save_settings();
+                    }
+                }
             }
             push_ui_state(&app_c);
             Ok(())
@@ -1550,17 +1570,26 @@ fn configure_content_webview(
         }
     }
 
-    // 11. HTML5 Video Fullscreen support (e.g. YouTube fullscreen)
+    // 11. HTML5 Video Fullscreen support (e.g. YouTube fullscreen; only for visible tabs!)
     {
         let app_c = Rc::clone(app);
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |_, _| {
+            let (is_visible, currently_fs) = {
+                let st = app_c.state.borrow();
+                (
+                    st.left_tab_id == Some(tab_id) || st.right_tab_id == Some(tab_id),
+                    st.fullscreen,
+                )
+            };
+            if !is_visible {
+                return Ok(());
+            }
             let mut fs = windows::Win32::Foundation::BOOL(0);
             unsafe {
                 let _ = wv_c.ContainsFullScreenElement(&mut fs);
             }
-            let currently_fs = app_c.state.borrow().fullscreen;
             if fs.as_bool() != currently_fs {
                 app_c.toggle_fullscreen();
             }
@@ -2279,12 +2308,20 @@ fn configure_content_webview(
         }
     }
 
-    // 15b. WindowCloseRequested (allows website window.close() to close its tab cleanly)
+    // 15b. WindowCloseRequested (allows website window.close() to close unpinned tabs cleanly)
     {
         let app_c = Rc::clone(app);
         let mut token = EventRegistrationToken::default();
         let handler = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-            close_tab(&app_c, tab_id);
+            let is_pinned = app_c
+                .state
+                .borrow()
+                .tab_by_id(tab_id)
+                .map(|t| t.pinned)
+                .unwrap_or(false);
+            if !is_pinned {
+                close_tab(&app_c, tab_id);
+            }
             Ok(())
         }));
         unsafe {
@@ -2304,6 +2341,7 @@ fn configure_content_webview(
                 st.tab_by_id_mut(tab_id)
                     .map(|t| {
                         t.loading = false;
+                        t.pending_error_html = true;
                         t.url.clone()
                     })
                     .unwrap_or_default()
@@ -3069,6 +3107,7 @@ pub fn navigate_tab(app: &Rc<BrowserApp>, tab_id: u64, display_url: &str) {
             let prev_int = pages::is_internal_url(&tab.url);
             tab.url = norm.clone();
             if is_int {
+                tab.favicon.clear();
                 tab.last_internal_url = Some(norm.clone());
                 if let Some(t) = pages::internal_route_title(&norm) {
                     tab.title = t.to_string();
@@ -3083,6 +3122,7 @@ pub fn navigate_tab(app: &Rc<BrowserApp>, tab_id: u64, display_url: &str) {
         if is_int {
             if let Some(ctrl) = ctrl_opt {
                 apply_content_color_scheme(app, &ctrl, &wv, true);
+                apply_saved_site_zoom(app, tab_id, &ctrl, &norm);
             }
             sync_tab_adblock_if_changed(app, tab_id, &wv, false);
             if was_internal {
@@ -3484,6 +3524,7 @@ fn toggle_bookmark_bar(app: &Rc<BrowserApp>) {
     }
     app.layout_webviews();
     push_ui_state(app);
+    broadcast_internal_pages(app);
 }
 
 fn cycle_search_engine(app: &Rc<BrowserApp>) {
@@ -3607,9 +3648,15 @@ fn set_find_open(app: &Rc<BrowserApp>, open: bool) {
         }
     }
     if !open {
-        let wv_opt = app.state.borrow().focused_tab().and_then(|t| t.webview.clone());
-        if let Some(wv) = wv_opt {
-            let w = to_wide(CLEAR_FIND_HIGHLIGHT_JS);
+        let all_wvs: Vec<ICoreWebView2> = app
+            .state
+            .borrow()
+            .tabs
+            .iter()
+            .filter_map(|t| t.webview.clone())
+            .collect();
+        let w = to_wide(CLEAR_FIND_HIGHLIGHT_JS);
+        for wv in all_wvs {
             unsafe {
                 let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
             }
@@ -3679,7 +3726,8 @@ fn run_find_in_page(app: &Rc<BrowserApp>, query: &str, backward: bool) {
     (document.head || document.documentElement).appendChild(st);
   }}
   let state = window.__crFindState;
-  if (!state || state.q !== ql) {{
+  const stale = !state || state.q !== ql || !state.ranges.every(r => r.startContainer && r.startContainer.isConnected);
+  if (stale) {{
     const ranges = [];
     const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, {{
       acceptNode(node) {{
@@ -3893,13 +3941,27 @@ fn optimize_memory_now(app: &Rc<BrowserApp>) {
 fn suspend_tab_wv(app: &Rc<BrowserApp>, tab_id: u64, wv: &ICoreWebView2) {
     if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
         let app_c = Rc::clone(app);
+        let wv3_c = wv3.clone();
         let h = TrySuspendCompletedHandler::create(Box::new(move |res, ok| {
             if res.is_ok() && ok {
-                if let Some(t) = app_c.state.borrow_mut().tab_by_id_mut(tab_id) {
-                    t.suspended = true;
+                let became_visible = {
+                    let mut st = app_c.state.borrow_mut();
+                    let vis = st.left_tab_id == Some(tab_id) || st.right_tab_id == Some(tab_id);
+                    if !vis {
+                        if let Some(t) = st.tab_by_id_mut(tab_id) {
+                            t.suspended = true;
+                        }
+                    }
+                    vis
+                };
+                if became_visible {
+                    unsafe {
+                        let _ = wv3_c.Resume();
+                    }
+                } else {
+                    push_ui_state(&app_c);
+                    broadcast_internal_pages(&app_c);
                 }
-                push_ui_state(&app_c);
-                broadcast_internal_pages(&app_c);
             }
             Ok(())
         }));
@@ -3961,6 +4023,7 @@ fn clear_all_browsing_data(app: &Rc<BrowserApp>) {
     }
     push_ui_state(app);
     broadcast_internal_pages(app);
+    refresh_downloads_popup_if_open(app);
 }
 
 fn build_omnibox_suggestions(
@@ -5254,6 +5317,7 @@ fn cancel_download(app: &Rc<BrowserApp>, id: &str) {
     }
     push_ui_state(app);
     broadcast_internal_pages(app);
+    refresh_downloads_popup_if_open(app);
 }
 
 fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &str) {
@@ -7571,11 +7635,17 @@ fn dedupe_tabs(app: &Rc<BrowserApp>) {
     let to_close: Vec<u64> = {
         let st = app.state.borrow();
         let focused = st.focused_tab_id();
+        let left_id = st.left_tab_id;
+        let right_id = st.right_tab_id;
         let mut seen = std::collections::HashSet::new();
         let mut dup_ids = Vec::new();
-        // Keep focused tab first so we never unexpectedly close the active tab!
-        if let Some(fid) = focused {
-            if let Some(t) = st.tab_by_id(fid) {
+        // Seed protected tabs first (focused, split panes, and pinned tabs) so unpinned duplicates of pinned tabs are cleaned up!
+        for t in &st.tabs {
+            if Some(t.id) == focused
+                || Some(t.id) == left_id
+                || Some(t.id) == right_id
+                || t.pinned
+            {
                 let key = t.url.trim().trim_end_matches('/').to_ascii_lowercase();
                 if !key.is_empty() && key != "crbrowser://newtab" {
                     seen.insert(key);
@@ -7583,7 +7653,11 @@ fn dedupe_tabs(app: &Rc<BrowserApp>) {
             }
         }
         for t in &st.tabs {
-            if Some(t.id) == focused || t.pinned {
+            if Some(t.id) == focused
+                || Some(t.id) == left_id
+                || Some(t.id) == right_id
+                || t.pinned
+            {
                 continue;
             }
             let key = t.url.trim().trim_end_matches('/').to_ascii_lowercase();
@@ -7631,17 +7705,28 @@ fn suspend_single_tab(app: &Rc<BrowserApp>, tab_id: u64) {
     };
     if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
         let app_c = Rc::clone(app);
+        let wv3_c = wv3.clone();
         let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
             if hr.is_ok() && ok {
-                {
+                let became_visible = {
                     let mut st = app_c.state.borrow_mut();
-                    if let Some(t) = st.tab_by_id_mut(tab_id) {
-                        t.suspended = true;
+                    let vis = st.left_tab_id == Some(tab_id) || st.right_tab_id == Some(tab_id);
+                    if !vis {
+                        if let Some(t) = st.tab_by_id_mut(tab_id) {
+                            t.suspended = true;
+                        }
+                        st.set_toast("탭을 절전 모드로 전환했습니다", "success");
                     }
-                    st.set_toast("탭을 절전 모드로 전환했습니다", "success");
+                    vis
+                };
+                if became_visible {
+                    unsafe {
+                        let _ = wv3_c.Resume();
+                    }
+                } else {
+                    push_ui_state(&app_c);
+                    broadcast_internal_pages(&app_c);
                 }
-                push_ui_state(&app_c);
-                broadcast_internal_pages(&app_c);
             }
             Ok(())
         }));
@@ -7856,6 +7941,7 @@ fn clear_browsing_data_selective(
     }
     push_ui_state(app);
     broadcast_internal_pages(app);
+    refresh_downloads_popup_if_open(app);
 }
 
 /// Clears disk cache, cache storage, and cookies asynchronously right before process teardown.

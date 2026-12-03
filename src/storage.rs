@@ -390,11 +390,20 @@ impl Storage {
         let speed_dial: Vec<SpeedDialItem> = read_json(&v2_dir.join("speed_dial.json"))
             .unwrap_or_else(default_speed_dial);
 
-        let downloads: Vec<DownloadRecord> = if incognito {
+        let mut downloads: Vec<DownloadRecord> = if incognito {
             Vec::new()
         } else {
             read_json(&v2_dir.join("downloads.json")).unwrap_or_default()
         };
+        let mut fixed_stale_downloads = false;
+        for d in &mut downloads {
+            if d.state == "in_progress" {
+                d.state = "interrupted".to_string();
+                d.paused = false;
+                d.speed_bps = 0;
+                fixed_stale_downloads = true;
+            }
+        }
 
         let userscripts: Vec<UserScript> =
             read_json(&v2_dir.join("userscripts.json")).unwrap_or_default();
@@ -428,6 +437,9 @@ impl Storage {
             storage.save_settings();
             storage.save_bookmarks();
             storage.save_speed_dial();
+            if fixed_stale_downloads {
+                storage.save_downloads();
+            }
         }
         storage
     }

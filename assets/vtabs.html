@@ -188,6 +188,7 @@ const GLOBE_SVG = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line
 const CLOSE_SVG = '<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>';
 
 let lastState = null;
+let pendingRenderState = null;
 let filterText = '';
 let dragId = null;
 let dropInside = false;
@@ -200,12 +201,17 @@ function esc(s) {
 function render(s) {
   if (!s) return;
   lastState = s;
+  if (dragId !== null) {
+    pendingRenderState = s;
+    return;
+  }
   document.documentElement.dataset.theme = s.settings.theme || 'dark';
   document.documentElement.style.setProperty('--accent', s.settings.accent_color || '#4f8cff');
   document.body.classList.toggle('collapsed', !!s.settings.vertical_tabs_collapsed);
   document.getElementById('vt-count').textContent = `열린 탭 (${s.tabs.length})`;
 
   const list = document.getElementById('vt-list');
+  const prevScrollTop = list.scrollTop;
   list.innerHTML = '';
   const q = filterText.trim().toLowerCase();
   const groupMap = new Map((s.groups || []).map(g => [g.id, g]));
@@ -332,9 +338,15 @@ function render(s) {
       if (tid) {
         post({ type: 'tab_drag_end', id: tid, dropped_inside: wasInside });
       }
+      if (pendingRenderState) {
+        const next = pendingRenderState;
+        pendingRenderState = null;
+        render(next);
+      }
     };
     list.appendChild(row);
   }
+  list.scrollTop = prevScrollTop;
 }
 
 document.getElementById('vt-list').addEventListener('dragover', (e) => {

@@ -1551,7 +1551,7 @@ function renderCodeEditor(forceRebuild = false) {
             <span style="font-weight:400;font-size:11px;">실시간 HTML/CSS/JS</span>
           </div>
           <iframe class="ide-preview-frame" id="ide-pv" sandbox="allow-scripts allow-modals"></iframe>
-          <div style="border-top:1px solid var(--border);background:var(--panel);padding:5px 8px;display:flex;flex-direction:column;gap:4px;flex-shrink:0;">
+          <div style="border-top:1px solid var(--border);background:var(--card);padding:5px 8px;display:flex;flex-direction:column;gap:4px;flex-shrink:0;">
             <div style="font-size:10.5px;font-weight:700;color:var(--muted);display:flex;justify-content:space-between;">
               <span>STDIN (표준 입력)</span>
               <span style="font-weight:400;">C scanf · Python input() · Rust stdin</span>
@@ -1965,7 +1965,17 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.5.2 (최신 · 3점 메인 메뉴 전면 개편 — 깔끔한 상단 퀵 타일 &amp; 드릴다운 서브메뉴)</h2>
+        <h2>v2.5.3 (최신 · 안정성·경합·UI 12가지 버그 일괄 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>외부 링크 시크릿/타 프로필 오열림 차단</b>: 외부 앱 링크·단일 인스턴스 전달 시 시크릿 창과 보조 프로필 창을 건너뛰고 일반 기본 프로필 창에서만 열리도록 수정<br>
+          • <b>강제 종료 후 다운로드 영구 고착 수정</b>: 비정상 종료 시 <code>downloads.json</code>에 남은 <code>in_progress</code> 항목을 시작 시 자동 정리해 영구 배지·종료 경고 고착 해소 + 취소/초기화 시 다운로드 팝업 실시간 동기화<br>
+          • <b>세로 탭 스크롤/드래그 보호 &amp; 탭 절전 경합 수정</b>: 세로 탭 갱신 시 스크롤 위치 보존 및 드래그 중 리렌더 보류, 비동기 <code>TrySuspend</code> 완료 시점에 활성화된 탭은 즉시 <code>Resume()</code>해 화면 정지 방지<br>
+          • <b>내부 페이지 파비콘·배율 초기화 &amp; Ctrl+휠 배율 저장</b>: 외부 → <code>crbrowser://*</code> 이동 시 이전 사이트 파비콘·배율 자동 초기화, <code>Ctrl + 마우스 휠</code> 확대/축소도 사이트별 <code>site_zooms</code>에 영구 저장<br>
+          • <b>크래시 복구·찾기·중복 정리·CSS 보강</b>: <code>ProcessFailed</code> 복구 카드 덮어쓰기 및 오류 페이지 따옴표 URL 다시 시도 수정, <code>Ctrl+F</code> 닫기 시 전체 탭 하이라이트 정리·SPA 재탐색, 고정 탭 <code>window.close()</code> 보호·중복 정리 기준 포함, 백그라운드 탭 전체화면 간섭 차단, 북마크바 토글 설정 동기화, 팝업/IDE 미정의 CSS 변수(<code>--hover</code>, <code>--panel</code>) 교정
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.5.2 (3점 메인 메뉴 전면 개편 — 깔끔한 상단 퀵 타일 &amp; 드릴다운 서브메뉴)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>3점 메뉴 깔끔하게 정리</b>: 40개 이상 나열되던 메뉴를 스크롤 없는 깔끔한 구성으로 전면 개편 — 상단 3칸 퀵 타일(새 탭 · 새 창 · 시크릿), 확대/축소 + 전체화면 통합 바, 핵심 4개 메뉴(방문 기록 · 다운로드 · 북마크 · 확장 프로그램)<br>
           • <b>3개 카테고리 서브메뉴 드릴다운</b>: <b>탭 · 화면 구성 ›</b>, <b>페이지 도구 ›</b>, <b>도구 더보기 ›</b>로 정돈해 모든 기능을 그대로 유지하면서 한눈에 찾기 쉽게 개선 (<code>Esc</code> / <code>←</code> 키로 뒤로 이동, 활성 상태 <code>ON</code> 배지 및 상태 점 표시)
