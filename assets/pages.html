@@ -1995,7 +1995,16 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.6.0 (최신 · 독립 앱 창(PWA) · 최근 닫은 탭 복원 · 다운로드 완료 카드 · 탭 관리 보강)</h2>
+        <h2>v2.6.1 (최신 · 빈 화면·WebView2 엔진 자동 복구 &amp; 안정성 4가지 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>빈 회색/검은 화면 원천 차단 &amp; 자동 복구</b>: WebView2 환경 초기화 실패(업데이트 직후·세션 충돌 등) 시 자동 재시도(최대 3회) 및 안전 복구 모드 폴백을 추가해 빈 화면 고착을 원천 제거<br>
+          • <b>WebView2 프로세스 종료 실시간 복구</b>: 브라우저 프로세스(<code>BROWSER_PROCESS_EXITED</code>) 예기치 않은 종료 시 열려 있던 모든 탭을 유지한 채 상단 셸과 탭을 자동 복구하고, 일시적 GPU·서브프레임 재시작은 페이지를 덮어쓰지 않도록 구분 처리 + <code>webview_creating</code> 고착 버그 수정<br>
+          • <b>단일 탭 <code>window.close()</code> 창 종료 차단</b>: 탭이 1개일 때 웹사이트(로그인·인증 리다이렉트 등)의 <code>window.close()</code>가 브라우저 전체를 닫지 못하도록 보호<br>
+          • <b>고DPI 서브메뉴 화면 하단 이탈 &amp; 전체화면 복원 보강</b>: 150~175% DPI나 작은 해상도에서도 <code>페이지 도구</code> 서브메뉴가 화면 아래로 잘리지 않도록 클램핑 보정, 최대화 ↔ 전체화면 전환 시 <code>WS_MAXIMIZE</code> 플래그 잔존 및 창 이동 시 WebView 위치 동기화 개선
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.6.0 (독립 앱 창(PWA) · 최근 닫은 탭 복원 · 다운로드 완료 카드 · 탭 관리 보강)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>사이트 독립 앱 창 (PWA) &amp; 바탕화면 바로가기</b>: 3점 메뉴 <b>페이지 도구</b> 및 <code>Ctrl+K</code> 팔레트에서 현재 사이트를 탭바·주소창 없는 36px 슬림 타이틀바 앱 창(<code>--app=URL</code>)으로 열거나 바탕화면 <code>.lnk</code> 바로가기를 바로 생성 가능<br>
           • <b>최근 닫은 탭 목록 골라 복원</b>: 3점 메뉴의 <b>최근 닫은 탭</b> 호버 서브메뉴, <code>Ctrl+K</code> 명령 팔레트, <b>방문 기록</b> 페이지 상단에서 최근 닫은 탭 중 원하는 항목을 골라 즉시 복원<br>

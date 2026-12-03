@@ -464,6 +464,7 @@ const TIMER_SLEEP_CHECK: usize = 1001;
 pub const TIMER_UI_PUSH: usize = 1002;
 pub const TIMER_CLOSE_FINISH: usize = 1003;
 pub const TIMER_DL_BANNER: usize = 1004;
+pub const TIMER_ENV_RETRY: usize = 1005;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
 pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 2;
 pub const WM_APP_TRANSLATE_RESULT: u32 = WM_APP + 3;
@@ -539,6 +540,8 @@ pub struct BrowserApp {
     pub closing: Cell<bool>,
     pub close_finished: Cell<bool>,
     pub extensions_synced: Cell<bool>,
+    pub env_retry_count: Cell<u8>,
+    pub env_recovering: Cell<bool>,
 }
 
 impl BrowserApp {
@@ -578,6 +581,8 @@ impl BrowserApp {
             closing: Cell::new(false),
             close_finished: Cell::new(false),
             extensions_synced: Cell::new(false),
+            env_retry_count: Cell::new(0),
+            env_recovering: Cell::new(false),
         })
     }
 
@@ -930,7 +935,9 @@ impl BrowserApp {
                 let _ = GetMonitorInfoW(mon, &mut mi);
                 let r = mi.rcMonitor;
 
-                SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as i32));
+                let strip_mask = (WS_OVERLAPPEDWINDOW.0
+                    | windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZE.0) as i32;
+                SetWindowLongW(hwnd, GWL_STYLE, style & !strip_mask);
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
@@ -955,6 +962,7 @@ impl BrowserApp {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
                     );
                 }
+                self.state.borrow_mut().maximized = IsZoomed(hwnd).as_bool();
             }
         }
         self.layout_webviews();
@@ -1106,12 +1114,11 @@ impl BrowserApp {
             (pop_r + gap).clamp(work.left + 4, (work.right - sw - 4).max(work.left + 4))
         };
 
-        // Align neatly beside the hovered row while keeping the card framed cleanly alongside the main menu
+        // Align neatly beside the hovered row while guaranteeing the card never clips off-screen
         let desired_y = pop_t + self.scale(row_offset_y) - self.scale(34);
-        let min_y = pop_t.max(work.top + 4);
-        let max_y = (pop_b - sh)
-            .min(work.bottom - sh - 4)
-            .max(min_y);
+        let work_max_y = (work.bottom - sh - 4).max(work.top + 4);
+        let min_y = pop_t.max(work.top + 4).min(work_max_y);
+        let max_y = (pop_b - sh).min(work_max_y).max(min_y);
         let final_y = desired_y.clamp(min_y, max_y);
 
         if let Some(wv) = self.submenu_wv.borrow().clone() {
@@ -1529,6 +1536,7 @@ impl BrowserApp {
                 let _ = KillTimer(main_hwnd, TIMER_SLEEP_CHECK);
                 let _ = KillTimer(main_hwnd, TIMER_UI_PUSH);
                 let _ = KillTimer(main_hwnd, TIMER_DL_BANNER);
+                let _ = KillTimer(main_hwnd, TIMER_ENV_RETRY);
                 let _ = ShowWindow(main_hwnd, SW_HIDE);
             }
         }
@@ -2095,6 +2103,23 @@ unsafe extern "system" fn main_wnd_proc(
 
         WM_MOVE => {
             app.hide_popup();
+            if let Some(ctrl) = app.chrome_ctrl.borrow().clone() {
+                let _ = ctrl.NotifyParentWindowPositionChanged();
+            }
+            if let Some(ctrl) = app.vtabs_ctrl.borrow().clone() {
+                let _ = ctrl.NotifyParentWindowPositionChanged();
+            }
+            let vis_ctrls: Vec<ICoreWebView2Controller> = {
+                let st = app.state.borrow();
+                [st.left_tab_id, st.right_tab_id]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| st.tab_by_id(id).and_then(|t| t.controller.clone()))
+                    .collect()
+            };
+            for ctrl in vis_ctrls {
+                let _ = ctrl.NotifyParentWindowPositionChanged();
+            }
             LRESULT(0)
         }
 
@@ -2352,6 +2377,11 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_DL_BANNER);
                 if app.state.borrow().popup_kind == PopupKind::DownloadComplete {
                     app.hide_popup();
+                }
+            } else if wparam.0 == TIMER_ENV_RETRY {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_ENV_RETRY);
+                if !app.closing.get() && app.env.borrow().is_none() {
+                    webview::init_environment(Rc::clone(&app));
                 }
             }
             LRESULT(0)

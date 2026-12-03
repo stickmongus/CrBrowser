@@ -35,6 +35,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED,
@@ -433,36 +436,123 @@ fn load_and_create_env(
 }
 
 pub fn init_environment(app: Rc<BrowserApp>) {
-    let user_data_dir = app
+    let attempt = app.env_retry_count.get();
+    let base_data_dir = app
         .state
         .borrow()
         .storage
         .webview_data_dir
         .to_string_lossy()
         .to_string();
+
+    // Attempts 0..=2 use the primary user data dir (with minimal options on attempt 2 in case an
+    // older/conflicting WebView2 process holds the dir with incompatible flags).
+    // Attempt 3 falls back to a clean isolated temp recovery directory so the window NEVER stalls
+    // on a permanent blank gray screen.
+    let (user_data_dir, use_recovery_dir) = if attempt >= 3 {
+        let dir = std::env::temp_dir().join(format!(
+            "CrBrowser_Recovery_{}_{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        (dir.to_string_lossy().to_string(), true)
+    } else {
+        (base_data_dir, false)
+    };
     let user_data_w = to_wide(&user_data_dir);
 
     let options = CoreWebView2EnvironmentOptions::default();
-    unsafe {
-        options.set_additional_browser_arguments("--process-per-site".to_string());
-        options.set_are_browser_extensions_enabled(true);
+    if attempt < 2 || use_recovery_dir {
+        unsafe {
+            options.set_additional_browser_arguments("--process-per-site".to_string());
+            options.set_are_browser_extensions_enabled(true);
+        }
     }
     let env_opts: ICoreWebView2EnvironmentOptions = options.into();
 
     let app_clone = Rc::clone(&app);
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |res, env_opt| {
-            if res.is_err() {
+            if app_clone.closing.get() {
+                return Ok(());
+            }
+            if res.is_err() || env_opt.is_none() {
+                let next_attempt = app_clone.env_retry_count.get().saturating_add(1);
+                app_clone.env_retry_count.set(next_attempt);
+                if next_attempt <= 3 {
+                    let hwnd = app_clone.hwnd.get();
+                    if !hwnd.0.is_null() {
+                        let delay_ms = if next_attempt == 1 { 450 } else { 650 };
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                                hwnd,
+                                crate::window::TIMER_ENV_RETRY,
+                                delay_ms,
+                                None,
+                            );
+                        }
+                    }
+                } else {
+                    app_clone.env_recovering.set(false);
+                    let err_msg = format!(
+                        "WebView2 브라우저 엔진을 초기화하지 못했습니다.\n\n\
+                         다른 CrBrowser 창이나 백그라운드 WebView2 프로세스가 충돌했을 수 있습니다.\n\
+                         브라우저를 닫고 다시 실행해 주세요.\n(오류 코드: {:?})",
+                        res.err()
+                    );
+                    let w_msg = to_wide(&err_msg);
+                    unsafe {
+                        MessageBoxW(
+                            app_clone.hwnd.get(),
+                            PCWSTR(w_msg.as_ptr()),
+                            w!("CrBrowser - 초기화 오류"),
+                            windows::Win32::UI::WindowsAndMessaging::MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                }
                 return Ok(());
             }
             if let Some(env) = env_opt {
+                let was_recovering = app_clone.env_recovering.replace(false);
+                app_clone.env_retry_count.set(0);
                 *app_clone.env.borrow_mut() = Some(env.clone());
                 init_chrome_webview(Rc::clone(&app_clone), env.clone());
                 init_popup_webview(Rc::clone(&app_clone), env.clone());
-                if app_clone.state.borrow().storage.settings.vertical_tabs {
+                if app_clone.state.borrow().storage.settings.vertical_tabs
+                    && !app_clone.state.borrow().app_mode
+                {
                     ensure_vtabs_webview(&app_clone);
                 }
-                init_startup_tabs(Rc::clone(&app_clone));
+                if app_clone.state.borrow().tabs.is_empty() {
+                    init_startup_tabs(Rc::clone(&app_clone));
+                } else {
+                    // Live recovery after BROWSER_PROCESS_EXITED: preserve all open tabs and reload visible ones!
+                    let visible_ids: Vec<u64> = {
+                        let st = app_clone.state.borrow();
+                        [st.left_tab_id, st.right_tab_id]
+                            .into_iter()
+                            .flatten()
+                            .collect()
+                    };
+                    for vid in visible_ids {
+                        ensure_tab_webview(&app_clone, vid);
+                    }
+                    app_clone.layout_webviews();
+                    app_clone.update_window_title();
+                }
+                if use_recovery_dir {
+                    app_clone.state.borrow_mut().set_toast(
+                        "기존 WebView2 세션 충돌로 안전 복구 모드로 실행되었습니다",
+                        "warn",
+                    );
+                } else if was_recovering {
+                    app_clone.state.borrow_mut().set_toast(
+                        "브라우저 렌더링 엔진이 자동 복구되었습니다",
+                        "success",
+                    );
+                }
+                push_ui_state(&app_clone);
             }
             Ok(())
         },
@@ -481,6 +571,83 @@ pub fn init_environment(app: Rc<BrowserApp>) {
             app.open_path_in_shell("https://go.microsoft.com/fwlink/p/?LinkId=2124703", false);
         }
         app.request_close();
+    }
+}
+
+fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
+    if app.closing.get() || app.env_recovering.replace(true) {
+        return;
+    }
+    app.hide_popup();
+    // Drop dead controllers/webviews so fresh ones can be cleanly recreated on a new environment
+    app.chrome_ctrl.borrow_mut().take();
+    app.chrome_wv.borrow_mut().take();
+    app.vtabs_ctrl.borrow_mut().take();
+    app.vtabs_wv.borrow_mut().take();
+    app.popup_ctrl.borrow_mut().take();
+    app.popup_wv.borrow_mut().take();
+    app.submenu_ctrl.borrow_mut().take();
+    app.submenu_wv.borrow_mut().take();
+    app.env.borrow_mut().take();
+    app.extensions_synced.set(false);
+    {
+        let mut st = app.state.borrow_mut();
+        for t in &mut st.tabs {
+            t.controller = None;
+            t.webview = None;
+            t.webview_creating = false;
+            t.suspended = false;
+            t.loading = false;
+        }
+    }
+    app.env_retry_count.set(0);
+    let hwnd = app.hwnd.get();
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                hwnd,
+                crate::window::TIMER_ENV_RETRY,
+                350,
+                None,
+            );
+        }
+    }
+}
+
+fn attach_ui_process_failed(
+    app: &Rc<BrowserApp>,
+    wv: &ICoreWebView2,
+    reload_html: &'static str,
+    relayout: bool,
+) {
+    let app_c = Rc::clone(app);
+    let wv_c = wv.clone();
+    let mut token = EventRegistrationToken::default();
+    let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+        if let Some(a) = args {
+            unsafe {
+                let _ = a.ProcessFailedKind(&mut kind);
+            }
+        }
+        if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+            recover_from_browser_process_exit(&app_c);
+        } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+            || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+        {
+            let html_w = to_wide(reload_html);
+            unsafe {
+                let _ = wv_c.NavigateToString(PCWSTR(html_w.as_ptr()));
+            }
+            if relayout {
+                app_c.layout_webviews();
+                push_ui_state(&app_c);
+            }
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = wv.add_ProcessFailed(&handler, &mut token);
     }
 }
 
@@ -527,8 +694,9 @@ fn init_chrome_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
                 let _ = wv.add_WebMessageReceived(&msg_handler, &mut token);
             }
 
-            // Global shortcuts while focused in Chrome UI
+            // Global shortcuts while focused in Chrome UI + auto-recover if shell renderer crashes
             attach_accelerator_handler(&ctrl, Rc::clone(&app_clone), true);
+            attach_ui_process_failed(&app_clone, &wv, pages::CHROME_HTML, true);
 
             *app_clone.chrome_ctrl.borrow_mut() = Some(ctrl);
             *app_clone.chrome_wv.borrow_mut() = Some(wv.clone());
@@ -538,6 +706,7 @@ fn init_chrome_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
                 let _ = wv.NavigateToString(PCWSTR(html_w.as_ptr()));
             }
             app_clone.layout_webviews();
+            push_ui_state(&app_clone);
             Ok(())
         },
     ));
@@ -602,6 +771,7 @@ fn ensure_vtabs_webview(app: &Rc<BrowserApp>) {
                 let _ = wv.add_WebMessageReceived(&msg_handler, &mut token);
             }
             attach_accelerator_handler(&ctrl, Rc::clone(&app_clone), true);
+            attach_ui_process_failed(&app_clone, &wv, pages::VTABS_HTML, true);
             *app_clone.vtabs_ctrl.borrow_mut() = Some(ctrl);
             *app_clone.vtabs_wv.borrow_mut() = Some(wv.clone());
 
@@ -661,6 +831,7 @@ fn init_popup_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
             }
 
             attach_accelerator_handler(&ctrl, Rc::clone(&app_clone), false);
+            attach_ui_process_failed(&app_clone, &wv, pages::POPUP_HTML, false);
 
             *app_clone.popup_ctrl.borrow_mut() = Some(ctrl);
             *app_clone.popup_wv.borrow_mut() = Some(wv.clone());
@@ -725,6 +896,7 @@ fn init_submenu_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
             }
 
             attach_accelerator_handler(&ctrl, Rc::clone(&app_clone), false);
+            attach_ui_process_failed(&app_clone, &wv, pages::POPUP_HTML, false);
 
             *app_clone.submenu_ctrl.borrow_mut() = Some(ctrl);
             *app_clone.submenu_wv.borrow_mut() = Some(wv.clone());
@@ -862,6 +1034,9 @@ pub fn ensure_tab_webview(app: &Rc<BrowserApp>, tab_id: u64) {
     }
 
     let Some(env) = app.env.borrow().clone() else {
+        if let Some(t) = app.state.borrow_mut().tab_by_id_mut(tab_id) {
+            t.webview_creating = false;
+        }
         return;
     };
     let hwnd = app.hwnd.get();
@@ -869,7 +1044,10 @@ pub fn ensure_tab_webview(app: &Rc<BrowserApp>, tab_id: u64) {
 
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |res, ctrl_opt| {
-            if res.is_err() {
+            if res.is_err() || ctrl_opt.is_none() {
+                if let Some(t) = app_clone.state.borrow_mut().tab_by_id_mut(tab_id) {
+                    t.webview_creating = false;
+                }
                 return Ok(());
             }
             let Some(ctrl) = ctrl_opt else {
@@ -2409,18 +2587,18 @@ fn configure_content_webview(
         }
     }
 
-    // 15b. WindowCloseRequested (allows website window.close() to close unpinned tabs cleanly)
+    // 15b. WindowCloseRequested (allows website window.close() to close unpinned tabs cleanly,
+    //      but NEVER lets a site close the very last tab and terminate the whole browser window!)
     {
         let app_c = Rc::clone(app);
         let mut token = EventRegistrationToken::default();
         let handler = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-            let is_pinned = app_c
-                .state
-                .borrow()
-                .tab_by_id(tab_id)
-                .map(|t| t.pinned)
-                .unwrap_or(false);
-            if !is_pinned {
+            let can_close = {
+                let st = app_c.state.borrow();
+                let is_pinned = st.tab_by_id(tab_id).map(|t| t.pinned).unwrap_or(false);
+                !is_pinned && st.tabs.len() > 1
+            };
+            if can_close {
                 close_tab(&app_c, tab_id);
             }
             Ok(())
@@ -2430,12 +2608,28 @@ fn configure_content_webview(
         }
     }
 
-    // 15c. ProcessFailed (graceful renderer crash recovery card!)
+    // 15c. ProcessFailed (distinguish browser-process exit vs renderer crash vs transient GPU/subframe exits!)
     {
         let app_c = Rc::clone(app);
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
-        let handler = ProcessFailedEventHandler::create(Box::new(move |_, _| {
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+            if let Some(a) = args {
+                unsafe {
+                    let _ = a.ProcessFailedKind(&mut kind);
+                }
+            }
+            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                recover_from_browser_process_exit(&app_c);
+                return Ok(());
+            }
+            if kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                && kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+            {
+                // Transient GPU / Utility / Subframe process restarts automatically without wiping the page
+                return Ok(());
+            }
             let failed_url = {
                 let mut st = app_c.state.borrow_mut();
                 st.set_toast("탭 렌더링 프로세스가 예기치 않게 종료되었습니다", "warn");
