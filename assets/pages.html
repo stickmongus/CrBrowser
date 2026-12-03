@@ -963,10 +963,36 @@ function renderSettings() {
       <div class="panel">
         <h2>${ic('shield', 'ic-md')}<span>광고 · 트래커 · 팝업 차단</span></h2>
         <div class="row">
-          <div class="row-info"><div class="row-title">내장 광고 및 트래커 차단기</div><div class="row-sub">네트워크 요청 단계 + 화면 광고 요소 숨김 (누적 ${(s.ads_blocked_total||0).toLocaleString()}개 차단)</div></div>
+          <div class="row-info"><div class="row-title">내장 광고 및 트래커 차단기</div><div class="row-sub">네트워크 요청 차단 + 사이트별 코스메틱 숨김 + YouTube 사전 필터링 (누적 ${(s.ads_blocked_total||0).toLocaleString()}개 차단)</div></div>
           <label class="switch"><input type="checkbox" id="s-adblock" ${s.adblock_enabled?'checked':''}><span class="slider"></span></label>
         </div>
-        ${s.adblock_whitelist.length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">광고 차단 예외 도메인:</div><div class="tag-list" id="wl-ad"></div></div>` : ''}
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">필터 리스트 자동 구독 (List-KR 한국어 + Peter Lowe)</div>
+            <div class="row-sub">
+              네트워크 도메인 <strong>${((data.adblock_stats && data.adblock_stats.network_domains) || 0).toLocaleString()}</strong>개 · 코스메틱 <strong>${((data.adblock_stats && data.adblock_stats.cosmetic_rules) || 0).toLocaleString()}</strong>개
+              ${s.adblock_last_updated_ms ? ` · 최근 갱신: ${new Date(s.adblock_last_updated_ms).toLocaleString('ko-KR')}` : ' · 아직 다운로드 전'}
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <button class="btn" id="btn-ad-upd" ${data.adblock_updating ? 'disabled' : ''}>${data.adblock_updating ? '업데이트 중...' : '필터 지금 업데이트'}</button>
+            <label class="switch" title="24시간마다 자동 업데이트"><input type="checkbox" id="s-ad-auto" ${s.adblock_auto_update!==false?'checked':''}><span class="slider"></span></label>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">사용자 차단 규칙 추가</div>
+            <div class="row-sub">도메인(<code>ads.example.com</code>) 또는 사이트별 CSS 숨김(<code>site.com##.banner</code>)을 직접 등록할 수 있습니다</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <input class="input" id="s-ad-rule" style="width:260px;" placeholder="ads.example.com 또는 site.com##.ad">
+            <button class="btn btn-primary" id="btn-ad-rule-add">추가</button>
+          </div>
+        </div>
+        ${(s.adblock_custom_domains || []).length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">사용자 차단 도메인:</div><div class="tag-list" id="wl-ad-cdom"></div></div>` : ''}
+        ${(s.adblock_custom_cosmetic || []).length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">요소 선택기 / 사용자 CSS 숨김 규칙:</div><div class="tag-list" id="wl-ad-ccss"></div></div>` : ''}
+        ${(s.adblock_allowed_domains || []).length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">개별 허용 도메인 (방패 로그 예외):</div><div class="tag-list" id="wl-ad-allow"></div></div>` : ''}
+        ${s.adblock_whitelist.length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">광고 차단 예외 사이트:</div><div class="tag-list" id="wl-ad"></div></div>` : ''}
         <div class="row">
           <div class="row-info"><div class="row-title">스마트 팝업 차단기</div><div class="row-sub">사용자가 직접 클릭하지 않은 자동 팝업을 차단합니다</div></div>
           <label class="switch"><input type="checkbox" id="s-popup" ${s.popup_blocker_enabled?'checked':''}><span class="slider"></span></label>
@@ -1090,6 +1116,17 @@ function renderSettings() {
   document.getElementById('s-bmbar').onchange = (e) => post('update_settings', { show_bookmark_bar: e.target.checked });
   document.getElementById('s-vtabs').onchange = (e) => post('update_settings', { vertical_tabs: e.target.checked });
   document.getElementById('s-adblock').onchange = (e) => post('update_settings', { adblock_enabled: e.target.checked });
+  document.getElementById('s-ad-auto').onchange = (e) => post('update_settings', { adblock_auto_update: e.target.checked });
+  document.getElementById('btn-ad-upd').onclick = () => post('update_adblock_lists');
+  const adRuleIn = document.getElementById('s-ad-rule');
+  const addCustomRule = () => {
+    const val = (adRuleIn.value || '').trim();
+    if (!val) return;
+    post('add_adblock_custom_rule', { rule: val });
+    adRuleIn.value = '';
+  };
+  document.getElementById('btn-ad-rule-add').onclick = addCustomRule;
+  adRuleIn.onkeydown = (e) => { if (e.key === 'Enter') addCustomRule(); };
   document.getElementById('s-popup').onchange = (e) => post('update_settings', { popup_blocker_enabled: e.target.checked });
   document.getElementById('s-block-notif').onchange = (e) => post('update_settings', { block_notifications_by_default: e.target.checked });
   document.getElementById('s-https-first').onchange = (e) => post('update_settings', { https_first: e.target.checked });
@@ -1118,6 +1155,45 @@ function renderSettings() {
       btn.onclick = () => post('remove_adblock_whitelist', { host: h });
       sp.appendChild(btn);
       wlAd.appendChild(sp);
+    }
+  }
+  const wlAdCdom = document.getElementById('wl-ad-cdom');
+  if (wlAdCdom) {
+    for (const d of (s.adblock_custom_domains || [])) {
+      const sp = document.createElement('span');
+      sp.className = 'tag';
+      sp.textContent = d;
+      const btn = document.createElement('button');
+      btn.innerHTML = ic('x', 'ic-sm');
+      btn.onclick = () => post('remove_adblock_custom_domain', { domain: d });
+      sp.appendChild(btn);
+      wlAdCdom.appendChild(sp);
+    }
+  }
+  const wlAdCcss = document.getElementById('wl-ad-ccss');
+  if (wlAdCcss) {
+    for (const r of (s.adblock_custom_cosmetic || [])) {
+      const sp = document.createElement('span');
+      sp.className = 'tag';
+      sp.textContent = r;
+      const btn = document.createElement('button');
+      btn.innerHTML = ic('x', 'ic-sm');
+      btn.onclick = () => post('remove_adblock_custom_cosmetic', { rule: r });
+      sp.appendChild(btn);
+      wlAdCcss.appendChild(sp);
+    }
+  }
+  const wlAdAllow = document.getElementById('wl-ad-allow');
+  if (wlAdAllow) {
+    for (const d of (s.adblock_allowed_domains || [])) {
+      const sp = document.createElement('span');
+      sp.className = 'tag';
+      sp.textContent = d;
+      const btn = document.createElement('button');
+      btn.innerHTML = ic('x', 'ic-sm');
+      btn.onclick = () => post('remove_adblock_allowed_domain', { domain: d });
+      sp.appendChild(btn);
+      wlAdAllow.appendChild(sp);
     }
   }
   const wlPop = document.getElementById('wl-pop');
@@ -1185,15 +1261,15 @@ function renderExtensions() {
         <h2>${ic('shield', 'ic-md')}<span>기본 내장 확장 기능</span></h2>
         <div class="row">
           <div class="row-info">
-            <div class="row-title">광고 · 트래커 차단기 (CDP 네이티브)</div>
-            <div class="row-sub">글로벌·국내 350+ 광고/트래커 네트워크 차단 및 조기 코스메틱 숨김 (누적 ${(s.ads_blocked_total||0).toLocaleString()}개)</div>
+            <div class="row-title">광고 · 트래커 차단기 (CDP 네이티브 + List-KR)</div>
+            <div class="row-sub">List-KR 한국어 필터 + Peter Lowe 자동 구독, 사이트별 코스메틱 숨김, 요소 선택 차단기 지원 (누적 ${(s.ads_blocked_total||0).toLocaleString()}개)</div>
           </div>
           <label class="switch"><input type="checkbox" id="ext-ad" ${s.adblock_enabled?'checked':''}><span class="slider"></span></label>
         </div>
         <div class="row">
           <div class="row-info">
-            <div class="row-title">YouTube 강화 (광고 자동 스킵 · 배속 단축키)</div>
-            <div class="row-sub">유튜브 광고 자동 건너뛰기/음소거 고속 스킵 + <code>[</code> / <code>]</code> / <code>\\</code> 키로 재생 속도 조절</div>
+            <div class="row-title">YouTube 강화 (재생 전 광고 제거 · 경고 팝업 우회 · 배속 단축키)</div>
+            <div class="row-sub"><code>document_start</code> JSON 광고 사전 제거 + 차단 경고 팝업 자동 해제 + Shorts 스폰서 스킵 + <code>[</code> / <code>]</code> / <code>\\</code> 배속 조절</div>
           </div>
           <label class="switch"><input type="checkbox" id="ext-yt" ${s.ext_youtube_enhancer?'checked':''}><span class="slider"></span></label>
         </div>

@@ -41,6 +41,11 @@ pub struct Settings {
     pub adblock_enabled: bool,
     pub popup_blocker_enabled: bool,
     pub adblock_whitelist: Vec<String>,
+    pub adblock_auto_update: bool,
+    pub adblock_last_updated_ms: u64,
+    pub adblock_custom_domains: Vec<String>,
+    pub adblock_allowed_domains: Vec<String>,
+    pub adblock_custom_cosmetic: Vec<String>,
     pub popup_whitelist: Vec<String>,
     pub accent_color: String,
     pub theme: String,
@@ -78,6 +83,11 @@ impl Default for Settings {
             adblock_enabled: true,
             popup_blocker_enabled: true,
             adblock_whitelist: Vec::new(),
+            adblock_auto_update: true,
+            adblock_last_updated_ms: 0,
+            adblock_custom_domains: Vec::new(),
+            adblock_allowed_domains: Vec::new(),
+            adblock_custom_cosmetic: Vec::new(),
             popup_whitelist: Vec::new(),
             accent_color: "#4f8cff".to_string(),
             theme: "dark".to_string(),
@@ -284,6 +294,9 @@ fn default_profiles() -> Vec<ProfileInfo> {
 }
 
 impl Storage {
+    pub fn adblock_cache_dir(&self) -> PathBuf {
+        self.base_dir.join("adblock_lists")
+    }
     pub fn load(incognito: bool, raw_profile_id: &str) -> Self {
         let local_appdata = std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)

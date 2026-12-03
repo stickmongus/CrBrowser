@@ -56,6 +56,8 @@ pub struct Tab {
     pub mobile_view: bool,
     pub right_click_unlocked: bool,
     pub ads_blocked: u32,
+    pub blocked_domains: HashMap<String, u32>,
+    pub recent_requests: Vec<(String, String)>,
     pub blocked_popups: Vec<String>,
     pub zoom: f64,
     pub last_active_ms: u64,
@@ -120,6 +122,8 @@ pub struct ActiveTabDetailDto {
     pub mobile_view: bool,
     pub right_click_unlocked: bool,
     pub ads_blocked: u32,
+    pub blocked_domains: Vec<(String, u32)>,
+    pub site_custom_cosmetic_count: usize,
     pub adblock_site_enabled: bool,
     pub blocked_popups: Vec<String>,
     pub popup_site_allowed: bool,
@@ -158,6 +162,8 @@ pub struct UiSnapshot {
     pub update_downloading: bool,
     pub extension_count: usize,
     pub workspace_count: usize,
+    pub adblock_stats: adblock::AdblockStats,
+    pub adblock_updating: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -201,11 +207,17 @@ pub struct BrowserState {
     pub update_received_bytes: u64,
     pub update_total_bytes: u64,
     pub update_error: Option<String>,
+    pub adblock_updating: bool,
 }
 
 impl BrowserState {
     pub fn new(incognito: bool, profile_id: &str, app_mode: bool) -> Self {
         let storage = Storage::load(incognito, profile_id);
+        let _ = adblock::reload_engine(
+            &storage.adblock_cache_dir(),
+            &storage.settings.adblock_custom_domains,
+            &storage.settings.adblock_allowed_domains,
+        );
         Self {
             storage,
             app_mode,
@@ -240,6 +252,7 @@ impl BrowserState {
             update_received_bytes: 0,
             update_total_bytes: 0,
             update_error: None,
+            adblock_updating: false,
         }
     }
 
@@ -309,6 +322,8 @@ impl BrowserState {
             mobile_view: false,
             right_click_unlocked: false,
             ads_blocked: 0,
+            blocked_domains: HashMap::new(),
+            recent_requests: Vec::new(),
             blocked_popups: Vec::new(),
             zoom: 1.0,
             last_active_ms: now_millis(),
@@ -479,6 +494,17 @@ impl BrowserState {
                 && !adblock::is_host_whitelisted(&host, &self.storage.settings.adblock_whitelist);
             let popup_site_allowed = !host.is_empty()
                 && adblock::is_host_whitelisted(&host, &self.storage.settings.popup_whitelist);
+            let site_custom_cosmetic_count = adblock::count_custom_cosmetic_for_host(
+                &host,
+                &self.storage.settings.adblock_custom_cosmetic,
+            );
+            let mut blocked_domains: Vec<(String, u32)> = t
+                .blocked_domains
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect();
+            blocked_domains.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            blocked_domains.truncate(12);
             ActiveTabDetailDto {
                 id: t.id,
                 title: t.title.clone(),
@@ -495,6 +521,8 @@ impl BrowserState {
                 mobile_view: t.mobile_view,
                 right_click_unlocked: t.right_click_unlocked,
                 ads_blocked: t.ads_blocked,
+                blocked_domains,
+                site_custom_cosmetic_count,
                 adblock_site_enabled,
                 blocked_popups: t.blocked_popups.clone(),
                 popup_site_allowed,
@@ -578,6 +606,8 @@ impl BrowserState {
                 .filter(|e| e.enabled)
                 .count(),
             workspace_count: self.storage.workspaces.len(),
+            adblock_stats: adblock::engine_stats(),
+            adblock_updating: self.adblock_updating,
         }
     }
 }

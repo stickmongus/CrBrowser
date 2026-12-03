@@ -473,6 +473,7 @@ pub const WM_APP_TRANSLATE_BATCH_RESULT: u32 = WM_APP + 5;
 pub const WM_APP_CODE_RUN_RESULT: u32 = WM_APP + 6;
 pub const WM_APP_SUGGEST_RESULT: u32 = WM_APP + 7;
 pub const WM_APP_CRX_INSTALL_RESULT: u32 = WM_APP + 8;
+pub const WM_APP_ADBLOCK_UPDATED: u32 = WM_APP + 9;
 const SPLIT_DIVIDER_LOGICAL: i32 = 6;
 const RESIZE_BORDER_LOGICAL: i32 = 5;
 
@@ -2331,6 +2332,17 @@ unsafe extern "system" fn main_wnd_proc(
                 let outcome = unsafe { Box::from_raw(ptr) };
                 if !app.closing.get() {
                     webview::handle_crx_install_outcome(&app, *outcome);
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_ADBLOCK_UPDATED => {
+            let ptr = lparam.0 as *mut crate::adblock::AdblockUpdateOutcome;
+            if !ptr.is_null() {
+                let outcome = unsafe { Box::from_raw(ptr) };
+                if !app.closing.get() {
+                    webview::handle_adblock_update_outcome(&app, *outcome);
                 }
             }
             LRESULT(0)

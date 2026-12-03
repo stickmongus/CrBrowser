@@ -267,26 +267,152 @@ fn sync_tab_adblock_if_changed(app: &BrowserApp, tab_id: u64, wv: &ICoreWebView2
 }
 
 fn sync_adblock_to_all_tabs(app: &BrowserApp) {
-    let items: Vec<(u64, ICoreWebView2, bool)> = {
-        let st = app.state.borrow();
+    sync_adblock_to_all_tabs_inner(app, false);
+}
+
+fn force_sync_adblock_to_all_tabs(app: &BrowserApp) {
+    sync_adblock_to_all_tabs_inner(app, true);
+}
+
+fn sync_adblock_to_all_tabs_inner(app: &BrowserApp, force_cdp: bool) {
+    let items: Vec<(u64, ICoreWebView2, bool, String, Vec<String>)> = {
+        let mut st = app.state.borrow_mut();
         let enabled_global = st.storage.settings.adblock_enabled;
         let wl = st.storage.settings.adblock_whitelist.clone();
+        let custom_css = st.storage.settings.adblock_custom_cosmetic.clone();
         st.tabs
-            .iter()
+            .iter_mut()
             .filter_map(|t| {
                 let wv = t.webview.clone()?;
+                let host = adblock::extract_host(&t.url).unwrap_or_default();
                 let en = enabled_global
                     && !t.url.is_empty()
                     && !pages::is_internal_url(&t.url)
-                    && adblock::extract_host(&t.url)
-                        .map(|h| !adblock::is_host_whitelisted(&h, &wl))
-                        .unwrap_or(true);
-                Some((t.id, wv, en))
+                    && !adblock::is_host_whitelisted(&host, &wl);
+                if force_cdp {
+                    t.cdp_adblock_active = None;
+                }
+                Some((t.id, wv, en, host, custom_css.clone()))
             })
             .collect()
     };
-    for (id, wv, en) in items {
+    for (id, wv, en, host, custom_css) in items {
         sync_tab_adblock_if_changed(app, id, &wv, en);
+        if force_cdp && !host.is_empty() {
+            unsafe {
+                if en {
+                    let js = adblock::cosmetic_script_for_host(&host, &custom_css);
+                    let js_w = to_wide(&js);
+                    let _ = wv.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                } else {
+                    let rm = w!("document.getElementById('__cbrowser_adblock_css')?.remove();");
+                    let _ = wv.ExecuteScript(rm, None);
+                }
+            }
+        }
+    }
+}
+
+fn trigger_adblock_list_update(app: &BrowserApp, show_start_toast: bool) {
+    let (cache_dir, custom_domains, allowed_domains) = {
+        let mut st = app.state.borrow_mut();
+        if st.adblock_updating {
+            if show_start_toast {
+                st.set_toast("광고 필터 리스트를 이미 업데이트 중입니다", "info");
+            }
+            return;
+        }
+        st.adblock_updating = true;
+        if show_start_toast {
+            st.set_toast("List-KR · Peter Lowe 광고 필터를 업데이트하는 중...", "info");
+        }
+        (
+            st.storage.adblock_cache_dir(),
+            st.storage.settings.adblock_custom_domains.clone(),
+            st.storage.settings.adblock_allowed_domains.clone(),
+        )
+    };
+    push_ui_state(app);
+    broadcast_internal_pages(app);
+    adblock::spawn_filter_list_update(
+        app.hwnd.get(),
+        crate::window::WM_APP_ADBLOCK_UPDATED,
+        cache_dir,
+        custom_domains,
+        allowed_domains,
+    );
+}
+
+fn maybe_auto_update_adblock_lists(app: &BrowserApp) {
+    let should_update = {
+        let st = app.state.borrow();
+        if !st.storage.settings.adblock_enabled
+            || !st.storage.settings.adblock_auto_update
+            || st.adblock_updating
+        {
+            false
+        } else {
+            let now = now_millis();
+            let last = st.storage.settings.adblock_last_updated_ms;
+            let day_ms: u64 = 24 * 60 * 60 * 1000;
+            last == 0 || now.saturating_sub(last) >= day_ms
+        }
+    };
+    if should_update {
+        trigger_adblock_list_update(app, false);
+    }
+}
+
+pub fn handle_adblock_update_outcome(app: &BrowserApp, outcome: adblock::AdblockUpdateOutcome) {
+    {
+        let mut st = app.state.borrow_mut();
+        st.adblock_updating = false;
+        if outcome.ok {
+            st.storage.settings.adblock_last_updated_ms = outcome.updated_ms;
+            st.storage.save_settings();
+            st.set_toast(&outcome.message, "success");
+        } else {
+            st.set_toast(&outcome.message, "warn");
+        }
+    }
+    force_sync_adblock_to_all_tabs(app);
+    push_ui_state(app);
+    broadcast_internal_pages(app);
+}
+
+fn reload_adblock_engine_and_sync(app: &BrowserApp) {
+    let (cache_dir, custom_domains, allowed_domains) = {
+        let st = app.state.borrow();
+        (
+            st.storage.adblock_cache_dir(),
+            st.storage.settings.adblock_custom_domains.clone(),
+            st.storage.settings.adblock_allowed_domains.clone(),
+        )
+    };
+    let _ = adblock::reload_engine(&cache_dir, &custom_domains, &allowed_domains);
+    force_sync_adblock_to_all_tabs(app);
+}
+
+fn start_element_picker(app: &BrowserApp, tab_id: u64) {
+    let wv_opt = {
+        let st = app.state.borrow();
+        st.tab_by_id(tab_id).and_then(|t| {
+            if pages::is_internal_url(&t.url) || t.url.is_empty() {
+                None
+            } else {
+                t.webview.clone()
+            }
+        })
+    };
+    if let Some(wv) = wv_opt {
+        let js_w = to_wide(adblock::ELEMENT_PICKER_JS);
+        unsafe {
+            let _ = wv.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+        }
+        app.state
+            .borrow_mut()
+            .set_toast("숨길 요소를 클릭하세요 (휠/↑↓ 범위 조절 · ESC 취소)", "info");
+        push_ui_state(app);
     }
 }
 
@@ -553,6 +679,7 @@ pub fn init_environment(app: Rc<BrowserApp>) {
                         "success",
                     );
                 }
+                maybe_auto_update_adblock_lists(&app_clone);
                 push_ui_state(&app_clone);
             }
             Ok(())
@@ -1139,13 +1266,25 @@ fn configure_content_webview(
             }
         }
 
-        // Early document_start cosmetic adblock CSS injection (external http/https pages only)
-        let early_css_js = format!(
-            "if ((location.protocol === 'http:' || location.protocol === 'https:') && location.hostname !== 'cbrowser.example') {{ {} }}",
-            adblock::COSMETIC_ADBLOCK_SCRIPT
-        );
-        let early_w = to_wide(&early_css_js);
-        let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(early_w.as_ptr()), None);
+        // Early document_start cosmetic adblock CSS + YouTube JSON pre-roll stripper
+        let (early_ad_on, early_yt_on) = {
+            let st = app.state.borrow();
+            let s = &st.storage.settings;
+            let yt_allowed = !adblock::is_host_whitelisted("youtube.com", &s.adblock_whitelist);
+            (s.adblock_enabled, s.adblock_enabled && s.ext_youtube_enhancer && yt_allowed)
+        };
+        if early_ad_on {
+            let early_css_js = format!(
+                "if ((location.protocol === 'http:' || location.protocol === 'https:') && location.hostname !== 'cbrowser.example') {{ {} }}",
+                adblock::COSMETIC_ADBLOCK_SCRIPT
+            );
+            let early_w = to_wide(&early_css_js);
+            let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(early_w.as_ptr()), None);
+        }
+        if early_yt_on {
+            let yt_early_w = to_wide(extensions::YOUTUBE_ADBLOCK_EARLY_JS);
+            let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(yt_early_w.as_ptr()), None);
+        }
     }
 
     if !app.extensions_synced.replace(true) {
@@ -1164,6 +1303,42 @@ fn configure_content_webview(
         let init_en = should_enable_adblock_for_url(app, &initial_url);
         sync_tab_adblock_if_changed(app, tab_id, wv, init_en);
 
+        if let Ok(req_recv) = unsafe { wv.GetDevToolsProtocolEventReceiver(w!("Network.requestWillBeSent")) } {
+            let app_c = Rc::clone(app);
+            let mut token = EventRegistrationToken::default();
+            let handler =
+                DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut json_raw = PWSTR::null();
+                    unsafe {
+                        if args.ParameterObjectAsJson(&mut json_raw).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    let payload = take_pwstr(json_raw);
+                    if let Ok(val) = serde_json::from_str::<Value>(&payload) {
+                        if let (Some(req_id), Some(req_url)) = (
+                            val["requestId"].as_str(),
+                            val["request"]["url"].as_str(),
+                        ) {
+                            if let Some(host) = adblock::extract_host(req_url) {
+                                let mut st = app_c.state.borrow_mut();
+                                if let Some(tab) = st.tab_by_id_mut(tab_id) {
+                                    if tab.recent_requests.len() >= 180 {
+                                        tab.recent_requests.remove(0);
+                                    }
+                                    tab.recent_requests.push((req_id.to_string(), host));
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            unsafe {
+                let _ = req_recv.add_DevToolsProtocolEventReceived(&handler, &mut token);
+            }
+        }
+
         if let Ok(receiver) = unsafe { wv.GetDevToolsProtocolEventReceiver(w!("Network.loadingFailed")) } {
             let app_c = Rc::clone(app);
             let mut token = EventRegistrationToken::default();
@@ -1180,12 +1355,25 @@ fn configure_content_webview(
                     if payload.contains("\"blockedReason\":\"inspector\"")
                         || payload.contains("ERR_BLOCKED_BY_CLIENT")
                     {
+                        let req_id_opt = serde_json::from_str::<Value>(&payload)
+                            .ok()
+                            .and_then(|v| v["requestId"].as_str().map(|s| s.to_string()));
                         let updated = {
                             let mut st = app_c.state.borrow_mut();
                             st.storage.settings.ads_blocked_total =
                                 st.storage.settings.ads_blocked_total.saturating_add(1);
                             if let Some(tab) = st.tab_by_id_mut(tab_id) {
                                 tab.ads_blocked = tab.ads_blocked.saturating_add(1);
+                                if let Some(ref rid) = req_id_opt {
+                                    if let Some(pos) =
+                                        tab.recent_requests.iter().rposition(|(id, _)| id == rid)
+                                    {
+                                        let (_, blocked_host) = tab.recent_requests.remove(pos);
+                                        if !blocked_host.is_empty() && tab.blocked_domains.len() < 80 {
+                                            *tab.blocked_domains.entry(blocked_host).or_insert(0) += 1;
+                                        }
+                                    }
+                                }
                                 true
                             } else {
                                 false
@@ -1315,6 +1503,8 @@ fn configure_content_webview(
                             tab.last_internal_url = Some(disp.clone());
                         }
                         tab.ads_blocked = 0;
+                        tab.blocked_domains.clear();
+                        tab.recent_requests.clear();
                         tab.blocked_popups.clear();
                         tab.right_click_unlocked = false;
                         (Some(is_int), disp)
@@ -1360,6 +1550,8 @@ fn configure_content_webview(
             let (
                 is_internal,
                 apply_adblock,
+                page_host,
+                custom_cosmetic,
                 ext_yt,
                 ext_yt_shorts,
                 ext_cookie,
@@ -1390,6 +1582,12 @@ fn configure_content_webview(
                 (
                     internal,
                     ad,
+                    host,
+                    if ad {
+                        s.adblock_custom_cosmetic.clone()
+                    } else {
+                        Vec::new()
+                    },
                     !internal && s.ext_youtube_enhancer,
                     !internal && s.ext_youtube_hide_shorts,
                     !internal && s.ext_cookie_blocker,
@@ -1409,7 +1607,8 @@ fn configure_content_webview(
             } else {
                 unsafe {
                     if apply_adblock {
-                        let js_w = to_wide(adblock::COSMETIC_ADBLOCK_SCRIPT);
+                        let cosmetic_js = adblock::cosmetic_script_for_host(&page_host, &custom_cosmetic);
+                        let js_w = to_wide(&cosmetic_js);
                         let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
                     } else {
                         let rm = w!("document.getElementById('__cbrowser_adblock_css')?.remove();");
@@ -2355,6 +2554,10 @@ fn configure_content_webview(
                     push_sub("우클릭 · 드래그 방지 해제", Box::new(move || {
                         unlock_right_click(&app_rc, tab_id);
                     }));
+                    let app_pk = Rc::clone(&app_c);
+                    push_sub("이 요소 숨기기 (광고 선택기)", Box::new(move || {
+                        start_element_picker(&app_pk, tab_id);
+                    }));
                     let app_pip = Rc::clone(&app_c);
                     push_sub("영상 PiP 모드 (화면 속 화면)", Box::new(move || {
                         trigger_pip(&app_pip, tab_id);
@@ -2511,6 +2714,29 @@ fn configure_content_webview(
                         }
                         Some("toggle_tts_from_page") => {
                             toggle_tts_reader(&app_c, tab_id);
+                        }
+                        Some("adblock_pick_rule") => {
+                            let host = adblock::normalize_domain(v["host"].as_str().unwrap_or(""));
+                            let sel = v["selector"].as_str().unwrap_or("").trim();
+                            if !host.is_empty() && !sel.is_empty() && sel.len() <= 260 {
+                                let rule = format!("{host}##{sel}");
+                                {
+                                    let mut st = app_c.state.borrow_mut();
+                                    if !st
+                                        .storage
+                                        .settings
+                                        .adblock_custom_cosmetic
+                                        .iter()
+                                        .any(|r| r == &rule)
+                                    {
+                                        st.storage.settings.adblock_custom_cosmetic.push(rule);
+                                        st.storage.save_settings();
+                                    }
+                                    st.set_toast(format!("요소 숨김 규칙 저장됨 ({host})"), "success");
+                                }
+                                push_ui_state(&app_c);
+                                broadcast_internal_pages(&app_c);
+                            }
                         }
                         _ => {}
                     }
@@ -3134,6 +3360,8 @@ fn build_internal_page_data_json(app: &BrowserApp, display_url: &str) -> Option<
             "workspace_dir": st.storage.workspace_dir().to_string_lossy().to_string(),
             "task_manager": task_manager,
             "incognito": st.storage.incognito,
+            "adblock_stats": adblock::engine_stats(),
+            "adblock_updating": st.adblock_updating,
             "version": crate::updater::APP_VERSION,
         })
     };
@@ -4216,7 +4444,7 @@ fn toggle_site_adblock(app: &Rc<BrowserApp>) {
         }
         st.storage.save_settings();
     }
-    sync_adblock_to_all_tabs(app);
+    force_sync_adblock_to_all_tabs(app);
     reload_tab(app, tab_id);
     push_ui_state(app);
     broadcast_internal_pages(app);
@@ -4915,10 +5143,23 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 .as_ref()
                 .map(|a| a.blocked_popups.len())
                 .unwrap_or(0);
-            let h = (260 + pop_count.min(4) * 38) as i32;
+            let dom_count = snap
+                .active
+                .as_ref()
+                .map(|a| a.blocked_domains.len())
+                .unwrap_or(0);
+            let has_host = snap
+                .active
+                .as_ref()
+                .map(|a| !a.host.is_empty())
+                .unwrap_or(false);
+            let base_h = if has_host { 324 } else { 236 };
+            let extra_dom = if dom_count > 0 { 32 + dom_count.min(6) * 30 } else { 0 };
+            let extra_pop = if pop_count > 0 { 28 + pop_count.min(3) * 34 } else { 0 };
+            let h = ((base_h + extra_dom + extra_pop) as i32).min(560);
             let payload = json!({ "kind": "shield", "state": snap });
             if let Ok(s) = serde_json::to_string(&payload) {
-                app.show_popup(PopupKind::Shield, x - 260, y, 310, h, false, &s);
+                app.show_popup(PopupKind::Shield, x - 290, y, 340, h, false, &s);
             }
         }
         "open_downloads_popup" => {
@@ -5458,11 +5699,80 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                     "info",
                 );
             }
-            sync_adblock_to_all_tabs(app);
+            force_sync_adblock_to_all_tabs(app);
             push_ui_state(app);
             broadcast_internal_pages(app);
         }
         "toggle_site_popup" => toggle_site_popup_whitelist(app),
+        "start_element_picker" => {
+            app.hide_popup();
+            if let Some(id) = app.state.borrow().focused_tab_id() {
+                start_element_picker(app, id);
+            }
+        }
+        "allow_blocked_domain" => {
+            if let Some(raw) = v["domain"].as_str() {
+                let dom = adblock::normalize_domain(raw);
+                if !dom.is_empty() {
+                    {
+                        let mut st = app.state.borrow_mut();
+                        if !st
+                            .storage
+                            .settings
+                            .adblock_allowed_domains
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&dom))
+                        {
+                            st.storage.settings.adblock_allowed_domains.push(dom.clone());
+                            st.storage.save_settings();
+                        }
+                        st.set_toast(format!("'{dom}' 차단 예외 허용됨 (새로고침 시 반영)"), "info");
+                    }
+                    reload_adblock_engine_and_sync(app);
+                    push_ui_state(app);
+                    broadcast_internal_pages(app);
+                }
+            }
+        }
+        "clear_site_cosmetic_rules" => {
+            let host = app
+                .state
+                .borrow()
+                .focused_tab()
+                .and_then(|t| adblock::extract_host(&t.url))
+                .unwrap_or_default();
+            if !host.is_empty() {
+                let removed = {
+                    let mut st = app.state.borrow_mut();
+                    let before = st.storage.settings.adblock_custom_cosmetic.len();
+                    st.storage.settings.adblock_custom_cosmetic.retain(|rule| {
+                        if let Some((doms, _)) = rule.split_once("##") {
+                            let matches = doms.split(',').any(|d| {
+                                let dl = d.trim().to_ascii_lowercase();
+                                !dl.is_empty() && (host == dl || host.ends_with(&format!(".{dl}")))
+                            });
+                            !matches
+                        } else {
+                            true
+                        }
+                    });
+                    let removed = before.saturating_sub(st.storage.settings.adblock_custom_cosmetic.len());
+                    st.storage.save_settings();
+                    if removed > 0 {
+                        st.set_toast(format!("'{host}' 숨김 규칙 {removed}개 초기화됨"), "info");
+                    }
+                    removed
+                };
+                if removed > 0 {
+                    force_sync_adblock_to_all_tabs(app);
+                    push_ui_state(app);
+                    broadcast_internal_pages(app);
+                }
+            }
+        }
+        "update_adblock_lists" => {
+            trigger_adblock_list_update(app, true);
+        }
         "open_blocked_popup" => {
             if let Some(u) = v["url"].as_str() {
                 allow_and_open_blocked_popup(app, u);
@@ -6085,6 +6395,9 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 if let Some(b) = v["adblock_enabled"].as_bool() {
                     s.adblock_enabled = b;
                 }
+                if let Some(b) = v["adblock_auto_update"].as_bool() {
+                    s.adblock_auto_update = b;
+                }
                 if let Some(b) = v["popup_blocker_enabled"].as_bool() {
                     s.popup_blocker_enabled = b;
                 }
@@ -6175,6 +6488,102 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             sync_adblock_to_all_tabs(app);
             push_ui_state(app);
             broadcast_internal_pages(app);
+        }
+        "update_adblock_lists" => {
+            trigger_adblock_list_update(app, true);
+        }
+        "add_adblock_custom_rule" => {
+            let raw = v["rule"].as_str().unwrap_or("").trim();
+            if !raw.is_empty() {
+                if raw.contains("##") {
+                    let rule = raw.to_string();
+                    {
+                        let mut st = app.state.borrow_mut();
+                        if !st
+                            .storage
+                            .settings
+                            .adblock_custom_cosmetic
+                            .iter()
+                            .any(|r| r == &rule)
+                        {
+                            st.storage.settings.adblock_custom_cosmetic.push(rule);
+                            st.storage.save_settings();
+                            st.set_toast("사용자 코스메틱 차단 규칙이 추가되었습니다", "success");
+                        }
+                    }
+                    force_sync_adblock_to_all_tabs(app);
+                } else {
+                    let dom = adblock::normalize_domain(raw);
+                    if !dom.is_empty() && dom.contains('.') {
+                        {
+                            let mut st = app.state.borrow_mut();
+                            if !st
+                                .storage
+                                .settings
+                                .adblock_custom_domains
+                                .iter()
+                                .any(|d| d.eq_ignore_ascii_case(&dom))
+                            {
+                                st.storage.settings.adblock_custom_domains.push(dom.clone());
+                                st.storage.save_settings();
+                                st.set_toast(format!("사용자 차단 도메인 추가됨: {dom}"), "success");
+                            }
+                        }
+                        reload_adblock_engine_and_sync(app);
+                    } else {
+                        app.state
+                            .borrow_mut()
+                            .set_toast("올바른 도메인(예: ads.example.com) 또는 CSS 규칙(예: site.com##.banner)을 입력하세요", "warn");
+                    }
+                }
+                push_ui_state(app);
+                broadcast_internal_pages(app);
+            }
+        }
+        "remove_adblock_custom_domain" => {
+            if let Some(dom) = v["domain"].as_str() {
+                {
+                    let mut st = app.state.borrow_mut();
+                    st.storage
+                        .settings
+                        .adblock_custom_domains
+                        .retain(|d| !d.eq_ignore_ascii_case(dom));
+                    st.storage.save_settings();
+                }
+                reload_adblock_engine_and_sync(app);
+                push_ui_state(app);
+                broadcast_internal_pages(app);
+            }
+        }
+        "remove_adblock_allowed_domain" => {
+            if let Some(dom) = v["domain"].as_str() {
+                {
+                    let mut st = app.state.borrow_mut();
+                    st.storage
+                        .settings
+                        .adblock_allowed_domains
+                        .retain(|d| !d.eq_ignore_ascii_case(dom));
+                    st.storage.save_settings();
+                }
+                reload_adblock_engine_and_sync(app);
+                push_ui_state(app);
+                broadcast_internal_pages(app);
+            }
+        }
+        "remove_adblock_custom_cosmetic" => {
+            if let Some(rule) = v["rule"].as_str() {
+                {
+                    let mut st = app.state.borrow_mut();
+                    st.storage
+                        .settings
+                        .adblock_custom_cosmetic
+                        .retain(|r| r != rule);
+                    st.storage.save_settings();
+                }
+                force_sync_adblock_to_all_tabs(app);
+                push_ui_state(app);
+                broadcast_internal_pages(app);
+            }
         }
         "remove_popup_whitelist" => {
             if let Some(host) = v["host"].as_str() {
