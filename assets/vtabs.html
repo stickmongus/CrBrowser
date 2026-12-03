@@ -110,6 +110,15 @@
     font-size: 10px; padding: 1px 4px; border-radius: 4px;
     background: rgba(79,140,255,0.2); color: #8cb8ff; font-weight: 700; flex-shrink: 0;
   }
+  .vtab-audio {
+    width: 20px; height: 20px; border: 0; border-radius: 50%;
+    background: transparent; color: var(--accent); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    padding: 0;
+  }
+  .vtab-audio:hover { background: rgba(79,140,255,0.18); }
+  .vtab-audio.muted { color: var(--muted); }
+  .vtab-audio svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .vtab-x {
     width: 20px; height: 20px; border: 0; border-radius: 5px;
     background: transparent; color: var(--muted); cursor: pointer;
@@ -149,7 +158,13 @@
   body.collapsed #btn-dedupe,
   body.collapsed #btn-horiz { display: none !important; }
   body.collapsed .head { justify-content: center; }
-  body.collapsed .vtab { justify-content: center; padding: 0; }
+  body.collapsed .vtab { justify-content: center; padding: 0; position: relative; }
+  body.collapsed .vtab-audio {
+    position: absolute; right: 2px; bottom: 2px;
+    width: 15px; height: 15px; background: var(--bg);
+    border: 1px solid var(--border); box-shadow: 0 1px 4px rgba(0,0,0,0.45);
+  }
+  body.collapsed .vtab-audio svg { width: 9.5px; height: 9.5px; }
   body.collapsed .foot-btn { padding: 0; }
   body.collapsed .vgrp { height: 6px; padding: 0; border-radius: 3px; }
 </style>
@@ -186,6 +201,8 @@
 const post = (msg) => window.chrome?.webview?.postMessage(msg);
 const GLOBE_SVG = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg>';
 const CLOSE_SVG = '<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>';
+const VOL_ON_SVG = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+const VOL_OFF_SVG = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
 
 let lastState = null;
 let pendingRenderState = null;
@@ -278,6 +295,16 @@ function render(s) {
       b.className = 'vtab-badge';
       b.textContent = '고정';
       row.appendChild(b);
+    }
+
+    if (t.audible || t.muted) {
+      const a = document.createElement('button');
+      a.className = 'vtab-audio' + (t.muted ? ' muted' : '');
+      a.innerHTML = t.muted ? VOL_OFF_SVG : VOL_ON_SVG;
+      a.title = t.muted ? '음소거 해제' : '음소거';
+      a.onmousedown = (e) => { e.stopPropagation(); e.preventDefault(); };
+      a.onclick = (e) => { e.stopPropagation(); post({ type: 'toggle_tab_mute', id: t.id }); };
+      row.appendChild(a);
     }
 
     if (!t.pinned) {

@@ -1703,7 +1703,26 @@ fn configure_content_webview(
             };
 
             if allow {
-                create_tab(&app_c, &uri, "", false, true, false);
+                let app_redir = {
+                    let st = app_c.state.borrow();
+                    if st.app_mode {
+                        let cur_host = st
+                            .tab_by_id(tab_id)
+                            .and_then(|t| adblock::extract_host(&t.url))
+                            .unwrap_or_default();
+                        let next_host = adblock::extract_host(&uri).unwrap_or_default();
+                        Some(cur_host.is_empty() || next_host.eq_ignore_ascii_case(&cur_host))
+                    } else {
+                        None
+                    }
+                };
+                match app_redir {
+                    Some(true) => navigate_tab(&app_c, tab_id, &uri),
+                    Some(false) => open_url_in_normal_browser(&app_c, &uri),
+                    None => {
+                        create_tab(&app_c, &uri, "", false, true, false);
+                    }
+                }
             } else {
                 {
                     let mut st = app_c.state.borrow_mut();
@@ -1859,9 +1878,12 @@ fn configure_content_webview(
                         } else {
                             "interrupted"
                         };
+                        let mut completed_info: Option<(String, String, u64)> = None;
                         {
                             let mut st = app_s.state.borrow_mut();
                             let mut fname = String::new();
+                            let mut spath = String::new();
+                            let mut tbytes = 0u64;
                             if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id_s) {
                                 d.received_bytes = rec.max(0) as u64;
                                 if d.state != "cancelled" {
@@ -1872,11 +1894,16 @@ fn configure_content_webview(
                                     d.speed_bps = 0;
                                 }
                                 fname = d.filename.clone();
+                                spath = d.save_path.clone();
+                                tbytes = d.total_bytes.max(d.received_bytes);
                             }
                             if new_state != "in_progress" {
                                 st.active_downloads.remove(&id_s);
                                 if new_state == "completed" {
                                     st.set_toast(format!("다운로드 완료: {fname}"), "success");
+                                    if !spath.is_empty() {
+                                        completed_info = Some((fname, spath, tbytes));
+                                    }
                                 } else {
                                     st.set_toast(format!("다운로드 중단됨: {fname}"), "warn");
                                 }
@@ -1886,6 +1913,9 @@ fn configure_content_webview(
                         push_ui_state(&app_s);
                         broadcast_internal_pages(&app_s);
                         refresh_downloads_popup_if_open(&app_s);
+                        if let Some((fname, spath, tbytes)) = completed_info {
+                            open_download_complete_banner(&app_s, &fname, &spath, tbytes);
+                        }
                     }
                     Ok(())
                 }));
@@ -2867,12 +2897,27 @@ fn build_internal_page_data_json(app: &BrowserApp, display_url: &str) -> Option<
         } else {
             Vec::new()
         };
+        let recent_closed: Vec<Value> = st
+            .closed_tabs
+            .iter()
+            .enumerate()
+            .rev()
+            .take(15)
+            .map(|(idx, c)| {
+                json!({
+                    "index": idx,
+                    "title": if c.title.trim().is_empty() { &c.url } else { &c.title },
+                    "url": c.url,
+                })
+            })
+            .collect();
         json!({
             "type": "page_data",
             "route": route,
             "settings": st.storage.settings,
             "bookmarks": st.storage.bookmarks,
             "history": st.storage.history,
+            "recent_closed": recent_closed,
             "speed_dial": st.storage.speed_dial,
             "downloads": st.storage.downloads,
             "userscripts": st.storage.userscripts,
@@ -3125,13 +3170,88 @@ fn close_other_tabs(app: &Rc<BrowserApp>, keep_id: u64) {
     }
 }
 
+fn close_right_tabs(app: &Rc<BrowserApp>, keep_id: u64) {
+    let ids: Vec<u64> = {
+        let st = app.state.borrow();
+        if let Some(pos) = st.tabs.iter().position(|t| t.id == keep_id) {
+            st.tabs
+                .iter()
+                .skip(pos + 1)
+                .filter(|t| !t.pinned)
+                .map(|t| t.id)
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let count = ids.len();
+    for id in ids {
+        close_tab(app, id);
+    }
+    if count > 0 {
+        app.state
+            .borrow_mut()
+            .set_toast(format!("오른쪽 탭 {count}개를 닫았습니다"), "info");
+        push_ui_state(app);
+    }
+}
+
+fn suspend_other_tabs(app: &Rc<BrowserApp>, keep_id: u64) {
+    let targets: Vec<(u64, ICoreWebView2)> = {
+        let st = app.state.borrow();
+        st.tabs
+            .iter()
+            .filter(|t| {
+                t.id != keep_id
+                    && Some(t.id) != st.left_tab_id
+                    && Some(t.id) != st.right_tab_id
+                    && !t.suspended
+                    && !t.audible
+                    && !pages::is_internal_url(&t.url)
+            })
+            .filter_map(|t| t.webview.clone().map(|w| (t.id, w)))
+            .collect()
+    };
+    let count = targets.len();
+    for (tid, wv) in targets {
+        suspend_tab_wv(app, tid, &wv);
+    }
+    app.trim_process_memory();
+    app.state.borrow_mut().set_toast(
+        if count > 0 {
+            format!("다른 탭 {count}개를 절전 모드로 전환했습니다")
+        } else {
+            "절전 전환할 백그라운드 탭이 없습니다".to_string()
+        },
+        "success",
+    );
+    push_ui_state(app);
+    broadcast_internal_pages(app);
+}
+
 pub fn reopen_closed_tab(app: &Rc<BrowserApp>) {
     let closed = app.state.borrow_mut().closed_tabs.pop();
     if let Some(c) = closed {
         create_tab(app, &c.url, &c.title, c.pinned, true, false);
+        broadcast_internal_pages(app);
     } else {
         app.state.borrow_mut().set_toast("다시 열 닫은 탭이 없습니다", "info");
         push_ui_state(app);
+    }
+}
+
+pub fn reopen_closed_tab_at(app: &Rc<BrowserApp>, index: usize) {
+    let closed = {
+        let mut st = app.state.borrow_mut();
+        if index < st.closed_tabs.len() {
+            Some(st.closed_tabs.remove(index))
+        } else {
+            None
+        }
+    };
+    if let Some(c) = closed {
+        create_tab(app, &c.url, &c.title, c.pinned, true, false);
+        broadcast_internal_pages(app);
     }
 }
 
@@ -4508,6 +4628,13 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             }
         }
         "hide_popup" => app.hide_popup(),
+        "open_in_browser" => {
+            if let Some(u) = app.state.borrow().focused_tab().map(|t| t.url.clone()) {
+                open_url_in_normal_browser(app, &u);
+            }
+        }
+        "open_app_window" => open_current_as_app_window(app),
+        "create_app_shortcut" => create_current_app_shortcut(app),
         "open_main_menu" => {
             if app.state.borrow().popup_kind == PopupKind::MainMenu {
                 app.hide_popup();
@@ -4516,7 +4643,13 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             let x = v["x"].as_i64().unwrap_or(900) as i32;
             let y = v["y"].as_i64().unwrap_or(82) as i32;
             let snap = app.state.borrow().ui_snapshot();
-            let h = if snap.can_reopen_closed { 548 } else { 516 };
+            let h = if snap.app_mode {
+                352
+            } else if snap.can_reopen_closed {
+                548
+            } else {
+                516
+            };
             let payload = json!({ "kind": "main_menu", "state": snap, "reset": true });
             if let Ok(s) = serde_json::to_string(&payload) {
                 app.show_popup(PopupKind::MainMenu, x - 284, y, 294, h, false, &s);
@@ -4701,8 +4834,12 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             let snap = app.state.borrow().ui_snapshot();
             let sub_h = match sub {
                 "layout" => if snap.split_active { 314 } else { 282 },
-                "page" => 512,
+                "page" => 568,
                 "more" => 294,
+                "closed" => {
+                    let n = snap.recent_closed.len().clamp(1, 10) as i32;
+                    (86 + n * 34).min(420)
+                }
                 _ => 280,
             };
             let payload = json!({
@@ -4718,6 +4855,30 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
     }
     if action == "close_main_submenu" {
         app.hide_submenu();
+        return;
+    }
+    if action == "dl_banner_hover" {
+        if app.state.borrow().popup_kind == PopupKind::DownloadComplete {
+            let inside = v["inside"].as_bool().unwrap_or(false);
+            let hwnd = app.hwnd.get();
+            if !hwnd.0.is_null() {
+                unsafe {
+                    if inside {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                            hwnd,
+                            crate::window::TIMER_DL_BANNER,
+                        );
+                    } else {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                            hwnd,
+                            crate::window::TIMER_DL_BANNER,
+                            3500,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
         return;
     }
     if action == "submenu_pointer" {
@@ -4774,6 +4935,11 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         "new_window" => app.spawn_new_window(false, None),
         "new_incognito" => app.spawn_new_window(true, None),
         "reopen_closed" => reopen_closed_tab(app),
+        "reopen_closed_at" => {
+            if let Some(idx) = v["index"].as_u64() {
+                reopen_closed_tab_at(app, idx as usize);
+            }
+        }
         "toggle_split" => toggle_split_view(app),
         "swap_split" => swap_split_panes(app),
         "toggle_vertical_tabs" => toggle_vertical_tabs(app),
@@ -5151,6 +5317,16 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 close_tab(app, id);
             }
         }
+        "tab_close_right" => {
+            if let Some(id) = target_tab {
+                close_right_tabs(app, id);
+            }
+        }
+        "tab_suspend_others" => {
+            if let Some(id) = target_tab {
+                suspend_other_tabs(app, id);
+            }
+        }
         "tab_close_others" => {
             if let Some(id) = target_tab {
                 close_other_tabs(app, id);
@@ -5390,6 +5566,13 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 delete_workspace_preset(app, id);
             }
         }
+        "open_app_window" => open_current_as_app_window(app),
+        "create_app_shortcut" => create_current_app_shortcut(app),
+        "open_in_browser" => {
+            if let Some(u) = app.state.borrow().focused_tab().map(|t| t.url.clone()) {
+                open_url_in_normal_browser(app, &u);
+            }
+        }
         "exit" => app.post_deferred(DeferredAction::CloseWindow),
         _ => {}
     }
@@ -5455,6 +5638,11 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 } else {
                     navigate_tab(app, tab_id, &resolved);
                 }
+            }
+        }
+        "reopen_closed_at" => {
+            if let Some(idx) = v["index"].as_u64() {
+                reopen_closed_tab_at(app, idx as usize);
             }
         }
         "add_speed_dial" => {
@@ -6178,6 +6366,7 @@ fn open_command_palette(app: &BrowserApp) {
         json!({
             "kind": "command_palette",
             "tabs": snap.tabs,
+            "recent_closed": snap.recent_closed,
             "bookmarks": st.storage.bookmarks,
             "history": hist,
             "workspaces": st.storage.workspaces,
@@ -6527,6 +6716,7 @@ fn capture_tab_screenshot(app: &Rc<BrowserApp>, tab_id: u64, full_page: bool) {
             }
             push_ui_state(&app_c);
             broadcast_internal_pages(&app_c);
+            open_download_complete_banner(&app_c, &filename, &save_str, len);
         } else {
             app_c
                 .state
@@ -6567,6 +6757,121 @@ pub fn handle_translate_outcome(app: &Rc<BrowserApp>, outcome: extensions::Trans
     let w = to_wide(&js);
     unsafe {
         let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
+    }
+}
+
+fn open_url_in_normal_browser(app: &BrowserApp, url: &str) {
+    if url.trim().is_empty() {
+        return;
+    }
+    let is_default = {
+        let st = app.state.borrow();
+        !st.storage.incognito && st.storage.profile_id == "default"
+    };
+    if is_default && crate::window::try_forward_to_existing_instance(Some(url)) {
+        return;
+    }
+    app.spawn_new_window(false, Some(url));
+}
+
+fn open_current_as_app_window(app: &BrowserApp) {
+    let url = app
+        .state
+        .borrow()
+        .focused_tab()
+        .map(|t| t.url.clone())
+        .unwrap_or_default();
+    if url.is_empty() || pages::is_internal_url(&url) {
+        app.state
+            .borrow_mut()
+            .set_toast("웹페이지에서만 독립 앱 창으로 열 수 있습니다", "info");
+        push_ui_state(app);
+        return;
+    }
+    app.spawn_app_window(&url);
+    app.state
+        .borrow_mut()
+        .set_toast("독립 앱 창을 열었습니다", "success");
+    push_ui_state(app);
+}
+
+fn create_current_app_shortcut(app: &BrowserApp) {
+    let (title, url) = app
+        .state
+        .borrow()
+        .focused_tab()
+        .map(|t| (t.title.clone(), t.url.clone()))
+        .unwrap_or_default();
+    if url.is_empty() || pages::is_internal_url(&url) {
+        app.state
+            .borrow_mut()
+            .set_toast("웹페이지에서만 바탕화면 앱 바로가기를 만들 수 있습니다", "info");
+        push_ui_state(app);
+        return;
+    }
+    match app.create_desktop_app_shortcut(&title, &url) {
+        Ok(name) => {
+            app.state
+                .borrow_mut()
+                .set_toast(format!("바탕화면 바로가기 생성 완료: {name}"), "success");
+        }
+        Err(e) => {
+            app.state
+                .borrow_mut()
+                .set_toast(format!("바로가기 생성 실패: {e}"), "warn");
+        }
+    }
+    push_ui_state(app);
+}
+
+fn open_download_complete_banner(
+    app: &BrowserApp,
+    filename: &str,
+    save_path: &str,
+    total_bytes: u64,
+) {
+    let (can_show, theme, accent, chrome_h) = {
+        let st = app.state.borrow();
+        let ok = matches!(
+            st.popup_kind,
+            PopupKind::None | PopupKind::DownloadComplete
+        );
+        (
+            ok,
+            st.storage.settings.theme.clone(),
+            st.storage.settings.accent_color.clone(),
+            st.chrome_height_logical(),
+        )
+    };
+    if !can_show || save_path.is_empty() {
+        return;
+    }
+    let (cw, _) = app.client_logical_size();
+    let pw = 336;
+    let ph = 104;
+    let x = (cw - pw - 12).max(12);
+    let y = chrome_h + 6;
+    let payload = json!({
+        "kind": "download_complete",
+        "filename": filename,
+        "save_path": save_path,
+        "total_bytes": total_bytes,
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::DownloadComplete, x, y, pw, ph, true, &s);
+        let hwnd = app.hwnd.get();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    hwnd,
+                    crate::window::TIMER_DL_BANNER,
+                    6000,
+                    None,
+                );
+            }
+        }
     }
 }
 
@@ -7155,6 +7460,7 @@ fn save_page_pdf_to_path(app: &Rc<BrowserApp>, tab_id: u64, path: std::path::Pat
             }
             push_ui_state(&app_c);
             broadcast_internal_pages(&app_c);
+            open_download_complete_banner(&app_c, &fname, &path_str, size);
         } else {
             app_c
                 .state

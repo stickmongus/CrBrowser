@@ -38,6 +38,7 @@ pub enum PopupKind {
     Shortcuts,
     Extensions,
     Workspaces,
+    DownloadComplete,
 }
 
 pub struct Tab {
@@ -75,6 +76,13 @@ pub struct ClosedTab {
     pub url: String,
     pub title: String,
     pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClosedTabDto {
+    pub index: usize,
+    pub title: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,6 +134,7 @@ pub struct UiSnapshot {
     pub bookmarks: Vec<Bookmark>,
     pub settings: Settings,
     pub incognito: bool,
+    pub app_mode: bool,
     pub profile_id: String,
     pub profile_name: String,
     pub maximized: bool,
@@ -144,6 +153,7 @@ pub struct UiSnapshot {
     pub find_total: usize,
     pub toast: Option<ToastDto>,
     pub can_reopen_closed: bool,
+    pub recent_closed: Vec<ClosedTabDto>,
     pub update_available: Option<String>,
     pub update_downloading: bool,
     pub extension_count: usize,
@@ -159,6 +169,7 @@ pub struct ToastDto {
 
 pub struct BrowserState {
     pub storage: Storage,
+    pub app_mode: bool,
     pub tabs: Vec<Tab>,
     pub groups: Vec<TabGroup>,
     pub next_tab_id: u64,
@@ -193,10 +204,11 @@ pub struct BrowserState {
 }
 
 impl BrowserState {
-    pub fn new(incognito: bool, profile_id: &str) -> Self {
+    pub fn new(incognito: bool, profile_id: &str, app_mode: bool) -> Self {
         let storage = Storage::load(incognito, profile_id);
         Self {
             storage,
+            app_mode,
             tabs: Vec::new(),
             groups: Vec::new(),
             next_tab_id: 1,
@@ -239,7 +251,7 @@ impl BrowserState {
     }
 
     pub fn vertical_tabs_width_logical(&self) -> i32 {
-        if self.fullscreen || !self.storage.settings.vertical_tabs {
+        if self.fullscreen || self.app_mode || !self.storage.settings.vertical_tabs {
             0
         } else if self.storage.settings.vertical_tabs_collapsed {
             54
@@ -399,7 +411,7 @@ impl BrowserState {
     }
 
     pub fn save_session(&self) {
-        if !self.tabs.is_empty() {
+        if !self.app_mode && !self.tabs.is_empty() {
             self.storage.save_session(&self.build_session());
         }
     }
@@ -415,6 +427,9 @@ impl BrowserState {
     pub fn chrome_height_logical(&self) -> i32 {
         if self.fullscreen {
             return 0;
+        }
+        if self.app_mode {
+            return 36 + if self.find_open { 40 } else { 0 };
         }
         // Tab bar (40) + Toolbar (44) + Bookmark bar (32 if visible) + Find bar (40 if open)
         let mut h = 84;
@@ -507,6 +522,23 @@ impl BrowserState {
         };
         let latest_download = self.storage.downloads.first().cloned();
 
+        let recent_closed: Vec<ClosedTabDto> = self
+            .closed_tabs
+            .iter()
+            .enumerate()
+            .rev()
+            .take(10)
+            .map(|(index, c)| ClosedTabDto {
+                index,
+                title: if c.title.trim().is_empty() {
+                    c.url.clone()
+                } else {
+                    c.title.clone()
+                },
+                url: c.url.clone(),
+            })
+            .collect();
+
         UiSnapshot {
             tabs,
             groups: self.groups.clone(),
@@ -514,6 +546,7 @@ impl BrowserState {
             bookmarks: self.storage.bookmarks.clone(),
             settings: self.storage.settings.clone(),
             incognito: self.storage.incognito,
+            app_mode: self.app_mode,
             profile_id: self.storage.profile_id.clone(),
             profile_name: self.storage.profile_name.clone(),
             maximized: self.maximized,
@@ -532,6 +565,7 @@ impl BrowserState {
             find_total: self.find_total,
             toast: self.toast.clone(),
             can_reopen_closed: !self.closed_tabs.is_empty(),
+            recent_closed,
             update_available: self
                 .available_update
                 .as_ref()

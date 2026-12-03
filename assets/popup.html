@@ -562,6 +562,9 @@ function renderMainSubmenu(key, s) {
     wrap.appendChild(menuItem('camera', '현재 화면 스크린샷', '', 'screenshot_visible'));
     wrap.appendChild(menuItem('camera', '전체 페이지 스크린샷', '', 'screenshot_full'));
     wrap.appendChild(sep());
+    wrap.appendChild(menuItem('window', '독립 앱 창으로 열기 (PWA)', '', 'open_app_window'));
+    wrap.appendChild(menuItem('ext', '바탕화면 앱 바로가기 만들기', '', 'create_app_shortcut'));
+    wrap.appendChild(sep());
     wrap.appendChild(menuItem('unlock', '우클릭 · 드래그 방지 해제', '', 'unlock_right_click'));
     wrap.appendChild(menuItem('pip', '영상 PiP 모드', '', 'pip'));
     wrap.appendChild(toggleMenuItem('mobile', '모바일 뷰', '', 'mobile_view', !!act?.mobile_view));
@@ -580,6 +583,21 @@ function renderMainSubmenu(key, s) {
     wrap.appendChild(menuItem('command', '키보드 단축키 안내', 'Ctrl+/', 'open_shortcuts'));
     wrap.appendChild(menuItem('list', '업데이트 로그', '', 'open_changelog'));
     wrap.appendChild(menuItem('update', '업데이트 확인 (GitHub)', '', 'check_update'));
+  } else if (key === 'closed') {
+    wrap.appendChild(renderFlyoutHead('undo', '최근 닫은 탭'));
+    wrap.appendChild(menuItem('undo', '방금 닫은 탭 바로 복원', 'Ctrl+Shift+T', 'reopen_closed'));
+    const list = s.recent_closed || [];
+    if (list.length) {
+      wrap.appendChild(sep());
+      for (const c of list) {
+        const b = document.createElement('button');
+        b.className = 'item';
+        b.title = `${c.title}\n${c.url}`;
+        b.innerHTML = `<span class="item-left"><span class="item-icon">${svg('globe')}</span><span style="min-width:0;flex:1;"><div class="item-label">${esc(c.title)}</div><div style="font-size:10.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.url)}</div></span></span>`;
+        b.onclick = () => send('reopen_closed_at', { index: c.index });
+        wrap.appendChild(b);
+      }
+    }
   }
   root.appendChild(wrap);
 }
@@ -644,6 +662,42 @@ function renderMainMenu(s, resetPage = false) {
   mainEl.className = 'mm-root-list';
   root.appendChild(mainEl);
 
+  // Compact dedicated menu when running inside Standalone App Mode (--app=URL)
+  if (s.app_mode) {
+    mainEl.appendChild(menuItem('ext', '일반 브라우저 탭으로 열기', '', 'open_in_browser'));
+    mainEl.appendChild(menuItem('window', '바탕화면 앱 바로가기 만들기', '', 'create_app_shortcut'));
+    mainEl.appendChild(menuItem('copy', '현재 URL 복사', '', 'copy_toast', { message: 'URL이 클립보드에 복사되었습니다' }));
+    mainEl.lastChild.onclick = () => {
+      if (act && act.url) { try { navigator.clipboard.writeText(act.url); } catch {} }
+      send('copy_toast', { message: '현재 URL이 클립보드에 복사되었습니다' });
+      send('close_popup');
+    };
+    mainEl.appendChild(sep());
+    const zr = document.createElement('div');
+    zr.className = 'zoom-row';
+    zr.innerHTML = `<span style="font-size:12.5px;color:var(--text);">확대 / 축소</span>
+      <div class="zoom-controls">
+        <button class="mini-btn" id="z-out" title="축소">${svg('minus')}</button>
+        <button class="mini-btn" id="z-rst" title="기본 크기 (100%)" style="min-width:44px;">${act ? act.zoom_percent : 100}%</button>
+        <button class="mini-btn" id="z-in" title="확대">${svg('plus')}</button>
+        <span class="zoom-sep"></span>
+        <button class="mini-btn" id="z-fs" title="전체화면 (F11)">${svg('fullscreen')}</button>
+      </div>`;
+    mainEl.appendChild(zr);
+    zr.querySelector('#z-out').onclick = () => send('zoom_out');
+    zr.querySelector('#z-rst').onclick = () => send('zoom_reset');
+    zr.querySelector('#z-in').onclick = () => send('zoom_in');
+    zr.querySelector('#z-fs').onclick = () => send('fullscreen');
+    mainEl.appendChild(sep());
+    mainEl.appendChild(menuItem('search', '페이지에서 찾기', 'Ctrl+F', 'find_in_page'));
+    mainEl.appendChild(menuItem('printer', '인쇄...', 'Ctrl+P', 'print'));
+    mainEl.appendChild(toggleMenuItem('moon', '웹 강제 다크모드', '', 'toggle_force_dark', !!s.settings.force_dark_web));
+    mainEl.appendChild(menuItem('code', '개발자 도구', 'F12', 'devtools'));
+    mainEl.appendChild(sep());
+    mainEl.appendChild(menuItem('x', '앱 창 닫기', '', 'exit', {}, true));
+    return;
+  }
+
   mainEl.addEventListener('mouseover', (e) => {
     if (e.target.closest('[data-sub]')) return;
     if (mmOpenTimer) { clearTimeout(mmOpenTimer); mmOpenTimer = null; }
@@ -669,7 +723,10 @@ function renderMainMenu(s, resetPage = false) {
   tiles.querySelector('#mm-incog').onclick = () => send('new_incognito');
 
   if (s.can_reopen_closed) {
-    mainEl.appendChild(menuItem('undo', '닫은 탭 다시 열기', 'Ctrl+Shift+T', 'reopen_closed'));
+    const cnt = (s.recent_closed || []).length;
+    const closedRow = submenuTrigger('closed', 'undo', `최근 닫은 탭 (${cnt})`, false);
+    closedRow.onclick = () => send('reopen_closed');
+    mainEl.appendChild(closedRow);
   }
 
   mainEl.appendChild(sep());
@@ -776,12 +833,14 @@ function renderTabMenu(data) {
   root.appendChild(menuItem('mobile', t.mobile_view ? '데스크톱 뷰로 복원' : '모바일 뷰 전환', '', 'mobile_view', ex));
   root.appendChild(menuItem('unlock', '우클릭 방지 해제', '', 'unlock_right_click', ex));
   root.appendChild(menuItem('pip', '영상 PiP 모드', '', 'pip', ex));
+  root.appendChild(menuItem('zap', '이 탭 외 모두 절전 (메모리 확보)', '', 'tab_suspend_others', ex));
   root.appendChild(sep());
   if (data.can_reopen) {
     root.appendChild(menuItem('undo', '닫은 탭 다시 열기', 'Ctrl+Shift+T', 'reopen_closed'));
   }
   root.appendChild(menuItem('x', '탭 닫기', 'Ctrl+W', 'tab_close', ex));
   root.appendChild(menuItem('trash', '중복 탭 모두 정리', '', 'dedupe_tabs'));
+  root.appendChild(menuItem('trash', '오른쪽 탭 모두 닫기', '', 'tab_close_right', ex));
   root.appendChild(menuItem('trash', '다른 탭 모두 닫기', '', 'tab_close_others', ex, true));
 }
 
@@ -997,6 +1056,12 @@ function renderCommandPalette(d) {
       run: () => send('palette_switch_tab', { tab_id: t.id })
     });
   }
+  for (const c of (d.recent_closed || [])) {
+    allEntries.push({
+      tag: '닫은 탭', icon: 'undo', title: c.title || c.url, sub: c.url || '',
+      run: () => send('reopen_closed_at', { index: c.index })
+    });
+  }
   for (const w of (d.workspaces || [])) {
     allEntries.push({
       tag: '워크스페이스', icon: 'layers', title: `${w.name} (${(w.tabs||[]).length}개 탭)`, sub: '워크스페이스로 전환',
@@ -1018,6 +1083,8 @@ function renderCommandPalette(d) {
     ['현재 페이지 PDF로 저장', '', 'filePdf', () => send('save_page_pdf')],
     ['현재 페이지 스크랩북 저장', '', 'clip', () => send('clip_current_page')],
     ['현재 페이지 QR 코드 공유', '', 'qr', () => send('open_qr_popup')],
+    ['현재 사이트 독립 앱 창으로 열기 (PWA)', '', 'window', () => send('open_app_window')],
+    ['바탕화면 앱 바로가기 만들기', '', 'ext', () => send('create_app_shortcut')],
     ['현재 화면 스크린샷 저장', '', 'camera', () => send('screenshot_visible')],
     ['전체 페이지 스크린샷 저장', '', 'camera', () => send('screenshot_full')],
     ['웹 강제 다크모드 전환', '', 'moon', () => send('toggle_force_dark')],
@@ -1978,6 +2045,36 @@ function renderWorkspaces(d) {
   }
 }
 
+function renderDownloadComplete(d) {
+  root.innerHTML = '';
+  const card = document.createElement('div');
+  card.style.cssText = 'padding:6px 8px;display:flex;flex-direction:column;gap:8px;';
+  card.onmouseenter = () => send('dl_banner_hover', { inside: true });
+  card.onmouseleave = () => send('dl_banner_hover', { inside: false });
+  card.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+        <span style="width:20px;height:20px;border-radius:50%;background:rgba(56,193,114,0.2);color:var(--success);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;">
+          <svg viewBox="0 0 24 24" style="width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round;"><polyline points="20 6 9 17 4 12"/></svg>
+        </span>
+        <div style="min-width:0;">
+          <div style="font-size:12.5px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(d.filename || '파일')}</div>
+          <div style="font-size:11px;color:var(--muted);">다운로드 완료${d.total_bytes ? ' · ' + fmtBytes(d.total_bytes) : ''}</div>
+        </div>
+      </div>
+      <button class="mini-btn" id="dlc-close" title="닫기" style="border:0;background:transparent;padding:0;min-width:22px;height:22px;color:var(--muted);">${svg('x')}</button>
+    </div>
+    <div style="display:flex;gap:6px;">
+      <button class="btn-ui btn-ui-primary" id="dlc-open" style="flex:1;justify-content:center;padding:5px 10px;font-size:12px;">파일 열기</button>
+      <button class="btn-ui btn-ui-ghost" id="dlc-folder" style="flex:1;justify-content:center;padding:5px 10px;font-size:12px;">폴더 열기</button>
+    </div>
+  `;
+  card.querySelector('#dlc-close').onclick = () => send('close_popup');
+  card.querySelector('#dlc-open').onclick = () => send('download_open', { path: d.save_path });
+  card.querySelector('#dlc-folder').onclick = () => send('download_reveal', { path: d.save_path });
+  root.appendChild(card);
+}
+
 window.chrome?.webview?.addEventListener('message', (ev) => {
   const data = ev.data;
   if (!data) return;
@@ -2024,6 +2121,7 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   else if (data.kind === 'shortcuts') renderShortcuts();
   else if (data.kind === 'extensions') renderExtensions(data);
   else if (data.kind === 'workspaces') renderWorkspaces(data);
+  else if (data.kind === 'download_complete') renderDownloadComplete(data);
 });
 
 window.addEventListener('blur', () => {

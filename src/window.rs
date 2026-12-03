@@ -463,6 +463,7 @@ pub fn send_merge_tab(target: HWND, payload_json: &str) -> bool {
 const TIMER_SLEEP_CHECK: usize = 1001;
 pub const TIMER_UI_PUSH: usize = 1002;
 pub const TIMER_CLOSE_FINISH: usize = 1003;
+pub const TIMER_DL_BANNER: usize = 1004;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
 pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 2;
 pub const WM_APP_TRANSLATE_RESULT: u32 = WM_APP + 3;
@@ -544,6 +545,7 @@ impl BrowserApp {
     pub fn new(
         incognito: bool,
         profile_id: &str,
+        app_mode: bool,
         initial_url: Option<String>,
         initial_pos: Option<(i32, i32)>,
     ) -> Rc<Self> {
@@ -564,7 +566,7 @@ impl BrowserApp {
             popup_wv: RefCell::new(None),
             submenu_ctrl: RefCell::new(None),
             submenu_wv: RefCell::new(None),
-            state: RefCell::new(BrowserState::new(incognito, profile_id)),
+            state: RefCell::new(BrowserState::new(incognito, profile_id, app_mode)),
             dragging_split: Cell::new(false),
             saved_placement: RefCell::new(None),
             popup_no_activate: Cell::new(false),
@@ -1170,6 +1172,12 @@ impl BrowserApp {
 
     pub fn hide_popup(&self) {
         self.hide_submenu();
+        let main_hwnd = self.hwnd.get();
+        if !main_hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(main_hwnd, TIMER_DL_BANNER);
+            }
+        }
         let had = {
             let mut st = self.state.borrow_mut();
             let prev = st.popup_kind != PopupKind::None;
@@ -1245,6 +1253,9 @@ impl BrowserApp {
     }
 
     pub fn save_window_bounds(&self) {
+        if self.state.borrow().app_mode {
+            return;
+        }
         let hwnd = self.hwnd.get();
         if hwnd.0.is_null() {
             return;
@@ -1333,6 +1344,91 @@ impl BrowserApp {
             }
             let _ = cmd.spawn();
         }
+    }
+
+    pub fn spawn_app_window(&self, url: &str) {
+        if url.trim().is_empty() {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let prof = self.state.borrow().storage.profile_id.clone();
+            let mut cmd = std::process::Command::new(exe);
+            if !prof.is_empty() && prof != "default" {
+                cmd.arg("--profile").arg(&prof);
+            }
+            cmd.arg(format!("--app={}", url.trim()));
+            let _ = cmd.spawn();
+        }
+    }
+
+    pub fn create_desktop_app_shortcut(&self, title: &str, url: &str) -> Result<String, String> {
+        use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows_core::Interface;
+
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_str = exe.to_string_lossy().to_string();
+        let desktop = std::env::var("USERPROFILE")
+            .map(|p| std::path::PathBuf::from(p).join("Desktop"))
+            .map_err(|_| "바탕화면 경로를 찾을 수 없습니다".to_string())?;
+        let _ = std::fs::create_dir_all(&desktop);
+
+        let raw_name = if title.trim().is_empty() {
+            crate::adblock::extract_host(url).unwrap_or_else(|| "CrBrowser App".to_string())
+        } else {
+            title.trim().to_string()
+        };
+        let sanitized: String = raw_name
+            .chars()
+            .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control())
+            .take(56)
+            .collect::<String>()
+            .trim()
+            .trim_end_matches('.')
+            .to_string();
+        let safe_name = if sanitized.is_empty() {
+            "CrBrowser App".to_string()
+        } else {
+            sanitized
+        };
+        let lnk_path = desktop.join(format!("{safe_name}.lnk"));
+
+        let prof = self.state.borrow().storage.profile_id.clone();
+        let escaped_url = url.replace('"', "");
+        let args = if !prof.is_empty() && prof != "default" {
+            format!("--profile \"{prof}\" --app=\"{escaped_url}\"")
+        } else {
+            format!("--app=\"{escaped_url}\"")
+        };
+
+        let exe_w: Vec<u16> = exe_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+        let desc_w: Vec<u16> = format!("{safe_name} (CrBrowser 앱)")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let lnk_w: Vec<u16> = lnk_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("IShellLink 생성 실패: {e}"))?;
+            link.SetPath(PCWSTR(exe_w.as_ptr()))
+                .map_err(|e| e.to_string())?;
+            link.SetArguments(PCWSTR(args_w.as_ptr()))
+                .map_err(|e| e.to_string())?;
+            link.SetDescription(PCWSTR(desc_w.as_ptr()))
+                .map_err(|e| e.to_string())?;
+            link.SetIconLocation(PCWSTR(exe_w.as_ptr()), 0)
+                .map_err(|e| e.to_string())?;
+            let pf: IPersistFile = link.cast().map_err(|e| e.to_string())?;
+            pf.Save(PCWSTR(lnk_w.as_ptr()), true)
+                .map_err(|e| format!("바로가기 저장 실패: {e}"))?;
+        }
+        Ok(format!("{safe_name}.lnk"))
     }
 
     pub fn open_path_in_shell(&self, path: &str, reveal_folder: bool) {
@@ -1432,6 +1528,7 @@ impl BrowserApp {
             if !main_hwnd.0.is_null() {
                 let _ = KillTimer(main_hwnd, TIMER_SLEEP_CHECK);
                 let _ = KillTimer(main_hwnd, TIMER_UI_PUSH);
+                let _ = KillTimer(main_hwnd, TIMER_DL_BANNER);
                 let _ = ShowWindow(main_hwnd, SW_HIDE);
             }
         }
@@ -1647,7 +1744,9 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
         };
 
         let (init_x, init_y, init_w, init_h, start_max) = {
-            if let Some((px, py)) = app.initial_pos.get() {
+            if app.state.borrow().app_mode {
+                (CW_USEDEFAULT, CW_USEDEFAULT, 1120, 760, false)
+            } else if let Some((px, py)) = app.initial_pos.get() {
                 let w = 1180;
                 let h = 800;
                 let desired_x = px - 160;
@@ -2080,10 +2179,10 @@ unsafe extern "system" fn main_wnd_proc(
             if !cds_ptr.is_null() {
                 let cds = &*cds_ptr;
                 if cds.dw_data == COPYDATA_OPEN_URL_MAGIC {
-                    // Never hijack normal external links into Incognito or secondary-profile windows
+                    // Never hijack normal external links into Incognito, App Mode, or secondary-profile windows
                     let accept_default = {
                         let st = app.state.borrow();
-                        !st.storage.incognito && st.storage.profile_id == "default"
+                        !st.storage.incognito && !st.app_mode && st.storage.profile_id == "default"
                     };
                     if !accept_default {
                         return LRESULT(0);
@@ -2249,6 +2348,11 @@ unsafe extern "system" fn main_wnd_proc(
                 webview::flush_ui_state_now(&app);
             } else if wparam.0 == TIMER_CLOSE_FINISH {
                 app.finish_close();
+            } else if wparam.0 == TIMER_DL_BANNER {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_DL_BANNER);
+                if app.state.borrow().popup_kind == PopupKind::DownloadComplete {
+                    app.hide_popup();
+                }
             }
             LRESULT(0)
         }

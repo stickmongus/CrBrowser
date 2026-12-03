@@ -163,6 +163,13 @@
   }
   .tab-audio svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .tab-audio:hover { background: rgba(255,255,255,0.12); }
+  .tab.pinned .tab-audio {
+    position: absolute; right: 2px; bottom: 2px;
+    width: 15px; height: 15px; border-radius: 50%;
+    background: var(--bg-toolbar); border: 1px solid var(--border);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.45);
+  }
+  .tab.pinned .tab-audio svg { width: 9.5px; height: 9.5px; }
   .tab-close {
     width: 18px; height: 18px; border-radius: 50%;
     border: 0; background: transparent; color: var(--text-muted);
@@ -483,10 +490,94 @@
   }
   body.vtabs-mode #tabs-wrap, body.vtabs-mode #btn-new-tab { display: none !important; }
   body.vtabs-mode #vtabs-header-label { display: inline-flex; }
+
+  /* Standalone PWA App Mode slim titlebar (36px) */
+  #appbar {
+    display: none;
+    height: 36px;
+    align-items: center;
+    padding: 0 0 0 8px;
+    background: var(--bg-tabstrip);
+    border-bottom: 1px solid var(--border);
+    gap: 4px;
+  }
+  body.app-mode #tabstrip,
+  body.app-mode #toolbar,
+  body.app-mode #bookmark-bar { display: none !important; }
+  body.app-mode #appbar { display: flex; }
+  body.app-mode #toast { top: 42px; }
+  .app-nav-btn {
+    width: 26px; height: 26px; border: 0; border-radius: 6px;
+    background: transparent; color: var(--text-muted); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .app-nav-btn:hover:not(:disabled) { background: rgba(255,255,255,0.09); color: var(--text); }
+  [data-theme="light"] .app-nav-btn:hover:not(:disabled) { background: rgba(15,23,42,0.08); color: var(--text); }
+  .app-nav-btn:disabled { opacity: 0.32; cursor: default; }
+  .app-nav-btn svg { width: 13.5px; height: 13.5px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #app-brand {
+    display: inline-flex; align-items: center; gap: 7px; min-width: 0;
+    margin-left: 4px; max-width: 55vw; pointer-events: none;
+  }
+  #app-favicon {
+    width: 15px; height: 15px; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  #app-favicon img { width: 15px; height: 15px; border-radius: 3px; object-fit: contain; }
+  #app-favicon svg { width: 14px; height: 14px; stroke: var(--accent); fill: none; stroke-width: 2; }
+  #app-title {
+    font-size: 12.5px; font-weight: 600; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #app-host {
+    font-size: 11px; color: var(--text-muted); flex-shrink: 0;
+    padding: 1px 7px; border-radius: 999px; background: rgba(255,255,255,0.06);
+  }
+  [data-theme="light"] #app-host { background: rgba(15,23,42,0.06); }
+  #app-drag-region { flex: 1 0 32px; height: 100%; }
+  #appbar .win-btn { height: 36px; width: 42px; }
 </style>
 </head>
 <body>
   <div id="merge-hint">여기에 놓아 창 합치기</div>
+  <div id="appbar">
+    <button id="app-back" class="app-nav-btn" title="뒤로 (Alt+←)">
+      <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+    </button>
+    <button id="app-fwd" class="app-nav-btn" title="앞으로 (Alt+→)">
+      <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+    </button>
+    <button id="app-reload" class="app-nav-btn" title="새로고침 (F5)">
+      <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+    </button>
+    <div id="app-brand">
+      <span id="app-favicon"></span>
+      <span id="app-title">CrBrowser 앱</span>
+      <span id="app-host"></span>
+    </div>
+    <div id="app-drag-region"></div>
+    <button id="app-open-browser" class="app-nav-btn" title="일반 브라우저 탭으로 열기">
+      <svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+    </button>
+    <button id="app-shortcut" class="app-nav-btn" title="바탕화면 앱 바로가기 만들기">
+      <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+    </button>
+    <button id="app-menu" class="app-nav-btn" title="앱 메뉴">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.6" fill="currentColor" stroke="none"/></svg>
+    </button>
+    <button id="app-pin" class="win-btn" title="창 항상 위 (Alt+T)">
+      <svg viewBox="0 0 24 24"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+    </button>
+    <button id="app-min" class="win-btn" title="최소화">
+      <svg viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    </button>
+    <button id="app-max" class="win-btn" title="최대화 / 복원">
+      <svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>
+    </button>
+    <button id="app-close" class="win-btn close" title="닫기">
+      <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+    </button>
+  </div>
   <div id="tabstrip">
     <button id="btn-vtabs" title="세로 탭 모드 전환">
       <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
@@ -797,7 +888,7 @@ function updateTabElement(el, t, splitActive) {
   const displayTitle = t.title || '새 탭';
   if (r.title.textContent !== displayTitle) r.title.textContent = displayTitle;
 
-  const showAudio = !t.pinned && (t.audible || t.muted);
+  const showAudio = !!(t.audible || t.muted);
   r.audioBtn.style.display = showAudio ? 'flex' : 'none';
   if (showAudio) {
     const audioKey = t.muted ? 'muted' : 'audible';
@@ -816,19 +907,41 @@ function renderState(s) {
   document.documentElement.style.setProperty('--accent', s.settings.accent_color || '#4f8cff');
 
   $('incognito-badge').style.display = s.incognito ? 'inline-block' : 'none';
-  const isVtabs = !!s.settings.vertical_tabs;
+  document.body.classList.toggle('app-mode', !!s.app_mode);
+  const isVtabs = !!s.settings.vertical_tabs && !s.app_mode;
   document.body.classList.toggle('vtabs-mode', isVtabs);
   $('btn-vtabs').classList.toggle('active', isVtabs);
   if (isVtabs) {
     $('vtabs-brand').textContent = `CrBrowser · 탭 ${s.tabs.length}개`;
   }
   $('btn-pin-top').classList.toggle('pin-active', !!s.always_on_top);
+  $('app-pin').classList.toggle('pin-active', !!s.always_on_top);
   const isMax = !!s.maximized;
   if (lastMaximized !== isMax) {
     lastMaximized = isMax;
-    $('btn-max').innerHTML = isMax
+    const maxSvg = isMax
       ? '<svg viewBox="0 0 24 24"><rect x="7" y="4" width="13" height="13" rx="1.5"/><path d="M4 8v11a1.5 1.5 0 0 0 1.5 1.5H16"/></svg>'
       : '<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg>';
+    $('btn-max').innerHTML = maxSvg;
+    $('app-max').innerHTML = maxSvg;
+  }
+  if (s.app_mode) {
+    const a = s.active;
+    const t0 = s.tabs[0];
+    $('app-back').disabled = !(a && a.can_go_back);
+    $('app-fwd').disabled = !(a && a.can_go_forward);
+    $('app-title').textContent = (a && a.title) || 'CrBrowser 앱';
+    const hostEl = $('app-host');
+    hostEl.textContent = (a && a.host) || '';
+    hostEl.style.display = (a && a.host) ? 'inline-block' : 'none';
+    const favEl = $('app-favicon');
+    if (t0 && t0.loading) {
+      favEl.innerHTML = '<div class="spinner"></div>';
+    } else if (t0 && t0.favicon) {
+      favEl.innerHTML = `<img src="${t0.favicon.replace(/"/g, '&quot;')}" draggable="false">`;
+    } else {
+      favEl.innerHTML = GLOBE_SVG;
+    }
   }
 
   // Reconcile Tabs & Group Chips IN-PLACE so clicks / close buttons / drags are NEVER interrupted!
@@ -1154,6 +1267,23 @@ $('drag-region').addEventListener('mousedown', (e) => {
   if (e.button === 0 && e.detail === 1) post({ type: 'window_drag' });
 });
 $('drag-region').addEventListener('dblclick', () => post({ type: 'window_toggle_maximize' }));
+$('app-drag-region').addEventListener('mousedown', (e) => {
+  if (e.button === 0 && e.detail === 1) post({ type: 'window_drag' });
+});
+$('app-drag-region').addEventListener('dblclick', () => post({ type: 'window_toggle_maximize' }));
+$('app-back').onclick = () => post({ type: 'back' });
+$('app-fwd').onclick = () => post({ type: 'forward' });
+$('app-reload').onclick = () => post({ type: 'reload' });
+$('app-open-browser').onclick = () => post({ type: 'open_in_browser' });
+$('app-shortcut').onclick = () => post({ type: 'create_app_shortcut' });
+$('app-menu').onclick = () => {
+  const p = anchorPos($('app-menu'));
+  post({ type: 'open_main_menu', x: p.x, y: p.y });
+};
+$('app-pin').onclick = () => post({ type: 'toggle_always_on_top' });
+$('app-min').onclick = () => post({ type: 'window_minimize' });
+$('app-max').onclick = () => post({ type: 'window_toggle_maximize' });
+$('app-close').onclick = () => post({ type: 'window_close' });
 $('btn-pin-top').onclick = () => post({ type: 'toggle_always_on_top' });
 $('btn-min').onclick = () => post({ type: 'window_minimize' });
 $('btn-max').onclick = () => post({ type: 'window_toggle_maximize' });
