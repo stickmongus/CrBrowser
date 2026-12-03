@@ -5,6 +5,7 @@
 <style>
   :root {
     --bg: #1e2028;
+    --bg-sub: #181a21;
     --bg-hover: rgba(255,255,255,0.08);
     --border: rgba(255,255,255,0.10);
     --text: #eef1f6;
@@ -16,10 +17,12 @@
   }
   [data-theme="midnight"] {
     --bg: #11141d;
+    --bg-sub: #0d1018;
     --bg-hover: rgba(255,255,255,0.07);
   }
   [data-theme="light"] {
     --bg: #ffffff;
+    --bg-sub: #f5f7fb;
     --bg-hover: rgba(15,23,42,0.06);
     --border: rgba(15,23,42,0.12);
     --text: #161a24;
@@ -66,7 +69,44 @@
     color: var(--muted); letter-spacing: .2px;
   }
 
-  /* Clean 3-dot Menu Quick Tiles & Submenu Navigation */
+  /* Clean 3-dot Menu Quick Tiles & Hover Side Flyout */
+  body.mm-mode { overflow: hidden; }
+  body.mm-mode #root { padding: 0; width: 100%; height: 100%; position: relative; }
+  .mm-shell { position: relative; width: 100%; height: 100%; }
+  .mm-main {
+    position: absolute; top: 0; right: 0; bottom: 0; width: 292px;
+    padding: 6px; overflow-y: auto; overflow-x: hidden; background: var(--bg);
+  }
+  .mm-flyout {
+    position: absolute; top: 0; right: 292px; bottom: 0; width: 278px;
+    padding: 6px; overflow-y: auto; overflow-x: hidden;
+    background: var(--bg-sub); border-right: 1px solid var(--border);
+    display: none;
+  }
+  .mm-main::-webkit-scrollbar, .mm-flyout::-webkit-scrollbar { width: 5px; }
+  .mm-main::-webkit-scrollbar-thumb, .mm-flyout::-webkit-scrollbar-thumb {
+    background: rgba(255,255,255,0.14); border-radius: 99px;
+  }
+  .mm-shell.has-flyout .mm-flyout { display: block; animation: mmFlyIn .11s ease-out; }
+  @keyframes mmFlyIn {
+    from { opacity: 0.45; transform: translateX(6px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+  .mm-flyout .item { padding: 5.5px 9px; }
+  .mm-flyout .sep { margin: 4px 6px; }
+  .mm-fly-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 8px 8px; margin-bottom: 4px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px; font-weight: 600; color: var(--text);
+  }
+  .mm-fly-head .item-icon { color: var(--accent); }
+  .mm-main .item.sub-open {
+    background: var(--bg-hover);
+    box-shadow: inset 2.5px 0 0 var(--accent);
+  }
+  .mm-main .item.sub-open .item-icon,
+  .mm-main .item.sub-open .mm-chev { color: var(--accent); }
   .mm-tiles {
     display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
     padding: 2px 2px 4px;
@@ -84,24 +124,12 @@
     width: 16px; height: 16px; stroke: currentColor; fill: none;
     stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round;
   }
-  .mm-sub-head {
-    display: flex; align-items: center; gap: 8px;
-    padding: 4px 4px 8px; margin-bottom: 4px;
-    border-bottom: 1px solid var(--border);
-  }
-  .mm-back {
-    border: 0; background: transparent; color: var(--muted);
-    width: 26px; height: 26px; border-radius: 7px; cursor: pointer;
-    display: inline-flex; align-items: center; justify-content: center;
-  }
-  .mm-back:hover { background: var(--bg-hover); color: var(--text); }
-  .mm-back svg, .mm-chev svg {
+  .mm-chev svg {
     width: 14px; height: 14px; stroke: currentColor; fill: none;
     stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; display: block;
   }
-  .mm-sub-title { font-size: 13px; font-weight: 600; color: var(--text); }
   .mm-right { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  .mm-chev { color: var(--muted); display: inline-flex; align-items: center; }
+  .mm-chev { color: var(--muted); display: inline-flex; align-items: center; transition: color .12s; }
   .mm-badge {
     font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 99px;
     background: rgba(79,140,255,0.18); color: var(--accent); letter-spacing: .2px;
@@ -487,16 +515,15 @@ function renderOmnibox(data) {
   });
 }
 
-let mainMenuPage = 'root';
+const MM_FLYOUT_W = 278;
+let mainMenuSub = null;
 let lastMainMenuState = null;
+let mmOpenTimer = null;
+let mmCloseTimer = null;
 
-function submenuRow(iconName, label, hasActiveDot, onOpen) {
-  const b = document.createElement('button');
-  b.className = 'item';
-  b.innerHTML = `<span class="item-left"><span class="item-icon">${svg(iconName)}</span><span class="item-label">${esc(label)}</span></span>
-    <span class="mm-right">${hasActiveDot ? '<span class="mm-dot"></span>' : ''}<span class="mm-chev">${svg('chevRight')}</span></span>`;
-  b.onclick = onOpen;
-  return b;
+function clearMmTimers() {
+  if (mmOpenTimer) { clearTimeout(mmOpenTimer); mmOpenTimer = null; }
+  if (mmCloseTimer) { clearTimeout(mmCloseTimer); mmCloseTimer = null; }
 }
 
 function toggleMenuItem(iconName, label, shortcut, action, isOn, pillText = '') {
@@ -512,75 +539,150 @@ function toggleMenuItem(iconName, label, shortcut, action, isOn, pillText = '') 
   return b;
 }
 
-function renderSubHeader(title) {
+function renderFlyoutHead(iconName, title) {
   const h = document.createElement('div');
-  h.className = 'mm-sub-head';
-  h.innerHTML = `<button class="mm-back" title="뒤로 (Esc)">${svg('chevLeft')}</button><span class="mm-sub-title">${esc(title)}</span>`;
-  h.querySelector('.mm-back').onclick = () => {
-    mainMenuPage = 'root';
-    if (lastMainMenuState) renderMainMenu(lastMainMenuState, false);
-  };
+  h.className = 'mm-fly-head';
+  h.innerHTML = `<span class="item-icon">${svg(iconName)}</span><span>${esc(title)}</span>`;
   return h;
 }
 
+function populateFlyout(flyEl, key, s) {
+  flyEl.innerHTML = '';
+  const act = s.active;
+  if (key === 'layout') {
+    flyEl.appendChild(renderFlyoutHead('split', '탭 · 화면 구성'));
+    flyEl.appendChild(toggleMenuItem('split', '화면 분할 (Split View)', 'Ctrl+Shift+S', 'toggle_split', !!s.split_active));
+    if (s.split_active) {
+      flyEl.appendChild(menuItem('swap', '분할 화면 좌우 바꾸기', '', 'swap_split'));
+    }
+    flyEl.appendChild(toggleMenuItem('sidebar', '세로 탭 모드', '', 'toggle_vertical_tabs', !!s.settings.vertical_tabs));
+    flyEl.appendChild(menuItem('layers', '워크스페이스 · 탭 세트', s.workspace_count ? `${s.workspace_count}개` : '', 'open_workspaces_popup'));
+    flyEl.appendChild(menuItem('sidebar', '사이드 패널 (메모 · 스크랩북)', 'Alt+N', 'open_side_panel'));
+    flyEl.appendChild(sep());
+    flyEl.appendChild(toggleMenuItem('bmbar', '북마크바 표시', 'Ctrl+Shift+B', 'toggle_bookmark_bar', !!s.settings.show_bookmark_bar));
+    flyEl.appendChild(toggleMenuItem('pin', '창 항상 위', 'Alt+T', 'always_on_top', !!s.always_on_top));
+    flyEl.appendChild(menuItem('trash', '중복 탭 한 번에 정리', '', 'dedupe_tabs'));
+  } else if (key === 'page') {
+    flyEl.appendChild(renderFlyoutHead('globe', '페이지 도구'));
+    flyEl.appendChild(menuItem('globe', '현재 페이지 전체 번역 (토글)', '', 'page_translate'));
+    flyEl.appendChild(menuItem('volOn', '페이지 음성으로 듣기 (TTS)', '', 'tts_reader'));
+    flyEl.appendChild(menuItem('book', '읽기 모드 (Reader Mode)', '', 'reader_mode'));
+    flyEl.appendChild(menuItem('filePdf', '현재 페이지 PDF로 저장', '', 'save_page_pdf'));
+    flyEl.appendChild(menuItem('clip', '스크랩북에 저장', '', 'clip_current_page'));
+    flyEl.appendChild(menuItem('qr', 'QR 코드 공유', '', 'open_qr_popup'));
+    flyEl.appendChild(menuItem('camera', '현재 화면 스크린샷', '', 'screenshot_visible'));
+    flyEl.appendChild(menuItem('camera', '전체 페이지 스크린샷', '', 'screenshot_full'));
+    flyEl.appendChild(sep());
+    flyEl.appendChild(menuItem('unlock', '우클릭 · 드래그 방지 해제', '', 'unlock_right_click'));
+    flyEl.appendChild(menuItem('pip', '영상 PiP 모드', '', 'pip'));
+    flyEl.appendChild(toggleMenuItem('mobile', '모바일 뷰', '', 'mobile_view', !!act?.mobile_view));
+    flyEl.appendChild(toggleMenuItem('moon', '웹 강제 다크모드', '', 'toggle_force_dark', !!s.settings.force_dark_web));
+    flyEl.appendChild(toggleMenuItem(s.all_muted ? 'volOn' : 'volOff', '모든 탭 음소거', 'Ctrl+Shift+M', 'mute_all', !!s.all_muted));
+    flyEl.appendChild(menuItem('search', '선택 텍스트 검색', 'Ctrl+Shift+F', 'search_selection'));
+    flyEl.appendChild(toggleMenuItem('swap', '검색 엔진 전환', 'Alt+S', 'cycle_search_engine', false, (s.settings.search_engine || 'google').toUpperCase()));
+  } else if (key === 'more') {
+    flyEl.appendChild(renderFlyoutHead('code', '도구 더보기'));
+    flyEl.appendChild(menuItem('command', '빠른 검색 · 명령 팔레트', 'Ctrl+K', 'open_command_palette'));
+    flyEl.appendChild(menuItem('terminal', '코드 에디터 (IDE)', '', 'open_code'));
+    flyEl.appendChild(menuItem('zap', '작업 관리자 · 메모리', 'Shift+Esc', 'open_tasks'));
+    flyEl.appendChild(menuItem('zap', '수동 메모리 최적화', 'Ctrl+M', 'optimize_memory'));
+    flyEl.appendChild(sep());
+    flyEl.appendChild(menuItem('code', '개발자 도구', 'F12', 'devtools'));
+    flyEl.appendChild(menuItem('command', '키보드 단축키 안내', 'Ctrl+/', 'open_shortcuts'));
+    flyEl.appendChild(menuItem('list', '업데이트 로그', '', 'open_changelog'));
+    flyEl.appendChild(menuItem('update', '업데이트 확인 (GitHub)', '', 'check_update'));
+  }
+}
+
+function setMainMenuSub(subKey, notifyHost = true) {
+  const prev = mainMenuSub;
+  mainMenuSub = subKey || null;
+  const shell = root.querySelector('.mm-shell');
+  const flyEl = root.querySelector('.mm-flyout');
+  if (!shell || !flyEl || !lastMainMenuState) return;
+
+  shell.querySelectorAll('.mm-main [data-sub]').forEach(btn => {
+    btn.classList.toggle('sub-open', btn.dataset.sub === mainMenuSub);
+  });
+
+  if (mainMenuSub) {
+    populateFlyout(flyEl, mainMenuSub, lastMainMenuState);
+    if (!shell.classList.contains('has-flyout')) {
+      shell.classList.add('has-flyout');
+    } else if (prev !== mainMenuSub) {
+      // Subtle re-trigger animation when switching submenu categories
+      flyEl.style.animation = 'none';
+      void flyEl.offsetWidth;
+      flyEl.style.animation = '';
+    }
+    if (notifyHost && !prev) {
+      send('resize_main_menu', { flyout_w: MM_FLYOUT_W });
+    }
+  } else {
+    shell.classList.remove('has-flyout');
+    flyEl.innerHTML = '';
+    if (notifyHost && prev) {
+      send('resize_main_menu', { flyout_w: 0 });
+    }
+  }
+}
+
+function submenuTrigger(key, iconName, label, hasActiveDot) {
+  const b = document.createElement('button');
+  b.className = 'item' + (mainMenuSub === key ? ' sub-open' : '');
+  b.dataset.sub = key;
+  b.innerHTML = `<span class="item-left"><span class="item-icon">${svg(iconName)}</span><span class="item-label">${esc(label)}</span></span>
+    <span class="mm-right">${hasActiveDot ? '<span class="mm-dot"></span>' : ''}<span class="mm-chev">${svg('chevRight')}</span></span>`;
+  b.onmouseenter = () => {
+    clearMmTimers();
+    if (mainMenuSub === key) return;
+    if (mainMenuSub) {
+      setMainMenuSub(key, true);
+    } else {
+      mmOpenTimer = setTimeout(() => {
+        mmOpenTimer = null;
+        setMainMenuSub(key, true);
+      }, 65);
+    }
+  };
+  b.onclick = () => {
+    clearMmTimers();
+    setMainMenuSub(key, true);
+  };
+  return b;
+}
+
 function renderMainMenu(s, resetPage = false) {
+  clearMmTimers();
   lastMainMenuState = s;
-  if (resetPage) mainMenuPage = 'root';
+  if (resetPage) mainMenuSub = null;
+  document.body.classList.add('mm-mode');
   root.innerHTML = '';
   const act = s.active;
 
-  if (mainMenuPage === 'layout') {
-    root.appendChild(renderSubHeader('탭 · 화면 구성'));
-    root.appendChild(toggleMenuItem('split', '화면 분할 (Split View)', 'Ctrl+Shift+S', 'toggle_split', !!s.split_active));
-    if (s.split_active) {
-      root.appendChild(menuItem('swap', '분할 화면 좌우 바꾸기', '', 'swap_split'));
+  const shell = document.createElement('div');
+  shell.className = 'mm-shell';
+  const flyEl = document.createElement('div');
+  flyEl.className = 'mm-flyout';
+  flyEl.onmouseenter = () => clearMmTimers();
+  const mainEl = document.createElement('div');
+  mainEl.className = 'mm-main';
+  shell.appendChild(flyEl);
+  shell.appendChild(mainEl);
+  root.appendChild(shell);
+
+  mainEl.addEventListener('mouseover', (e) => {
+    if (e.target.closest('[data-sub]')) return;
+    if (mmOpenTimer) { clearTimeout(mmOpenTimer); mmOpenTimer = null; }
+    if (mainMenuSub && !mmCloseTimer) {
+      mmCloseTimer = setTimeout(() => {
+        mmCloseTimer = null;
+        setMainMenuSub(null, true);
+      }, 190);
     }
-    root.appendChild(toggleMenuItem('sidebar', '세로 탭 모드', '', 'toggle_vertical_tabs', !!s.settings.vertical_tabs));
-    root.appendChild(menuItem('layers', '워크스페이스 · 탭 세트', s.workspace_count ? `${s.workspace_count}개` : '', 'open_workspaces_popup'));
-    root.appendChild(menuItem('sidebar', '사이드 패널 (메모 · 스크랩북)', 'Alt+N', 'open_side_panel'));
-    root.appendChild(sep());
-    root.appendChild(toggleMenuItem('bmbar', '북마크바 표시', 'Ctrl+Shift+B', 'toggle_bookmark_bar', !!s.settings.show_bookmark_bar));
-    root.appendChild(toggleMenuItem('pin', '창 항상 위', 'Alt+T', 'always_on_top', !!s.always_on_top));
-    root.appendChild(menuItem('trash', '중복 탭 한 번에 정리', '', 'dedupe_tabs'));
-    return;
-  }
+  });
 
-  if (mainMenuPage === 'page') {
-    root.appendChild(renderSubHeader('페이지 도구'));
-    root.appendChild(menuItem('globe', '현재 페이지 전체 번역 (토글)', '', 'page_translate'));
-    root.appendChild(menuItem('volOn', '페이지 음성으로 듣기 (TTS)', '', 'tts_reader'));
-    root.appendChild(menuItem('book', '읽기 모드 (Reader Mode)', '', 'reader_mode'));
-    root.appendChild(menuItem('filePdf', '현재 페이지 PDF로 저장', '', 'save_page_pdf'));
-    root.appendChild(menuItem('clip', '스크랩북에 저장', '', 'clip_current_page'));
-    root.appendChild(menuItem('qr', 'QR 코드 공유', '', 'open_qr_popup'));
-    root.appendChild(menuItem('camera', '현재 화면 스크린샷', '', 'screenshot_visible'));
-    root.appendChild(menuItem('camera', '전체 페이지 스크린샷', '', 'screenshot_full'));
-    root.appendChild(sep());
-    root.appendChild(menuItem('unlock', '우클릭 · 드래그 방지 해제', '', 'unlock_right_click'));
-    root.appendChild(menuItem('pip', '영상 PiP 모드', '', 'pip'));
-    root.appendChild(toggleMenuItem('mobile', '모바일 뷰', '', 'mobile_view', !!act?.mobile_view));
-    root.appendChild(toggleMenuItem('moon', '웹 강제 다크모드', '', 'toggle_force_dark', !!s.settings.force_dark_web));
-    root.appendChild(toggleMenuItem(s.all_muted ? 'volOn' : 'volOff', '모든 탭 음소거', 'Ctrl+Shift+M', 'mute_all', !!s.all_muted));
-    root.appendChild(menuItem('search', '선택 텍스트 검색', 'Ctrl+Shift+F', 'search_selection'));
-    root.appendChild(toggleMenuItem('swap', '검색 엔진 전환', 'Alt+S', 'cycle_search_engine', false, (s.settings.search_engine || 'google').toUpperCase()));
-    return;
-  }
-
-  if (mainMenuPage === 'more') {
-    root.appendChild(renderSubHeader('도구 더보기'));
-    root.appendChild(menuItem('command', '빠른 검색 · 명령 팔레트', 'Ctrl+K', 'open_command_palette'));
-    root.appendChild(menuItem('terminal', '코드 에디터 (IDE)', '', 'open_code'));
-    root.appendChild(menuItem('zap', '작업 관리자 · 메모리', 'Shift+Esc', 'open_tasks'));
-    root.appendChild(menuItem('zap', '수동 메모리 최적화', 'Ctrl+M', 'optimize_memory'));
-    root.appendChild(sep());
-    root.appendChild(menuItem('code', '개발자 도구', 'F12', 'devtools'));
-    root.appendChild(menuItem('command', '키보드 단축키 안내', 'Ctrl+/', 'open_shortcuts'));
-    root.appendChild(menuItem('list', '업데이트 로그', '', 'open_changelog'));
-    root.appendChild(menuItem('update', '업데이트 확인 (GitHub)', '', 'check_update'));
-    return;
-  }
-
-  // Root View — Clean, scannable, zero-scroll Chrome-grade menu
+  // Root View — Clean, scannable, zero-scroll Chrome-grade menu with hover flyouts
   const tiles = document.createElement('div');
   tiles.className = 'mm-tiles';
   tiles.innerHTML = `
@@ -588,16 +690,16 @@ function renderMainMenu(s, resetPage = false) {
     <button class="mm-tile" id="mm-newwin" title="새 창 (Ctrl+N)">${svg('window')}<span>새 창</span></button>
     <button class="mm-tile" id="mm-incog" title="새 시크릿 창 (Ctrl+Shift+N)">${svg('incognito')}<span>시크릿</span></button>
   `;
-  root.appendChild(tiles);
+  mainEl.appendChild(tiles);
   tiles.querySelector('#mm-newtab').onclick = () => send('new_tab');
   tiles.querySelector('#mm-newwin').onclick = () => send('new_window');
   tiles.querySelector('#mm-incog').onclick = () => send('new_incognito');
 
   if (s.can_reopen_closed) {
-    root.appendChild(menuItem('undo', '닫은 탭 다시 열기', 'Ctrl+Shift+T', 'reopen_closed'));
+    mainEl.appendChild(menuItem('undo', '닫은 탭 다시 열기', 'Ctrl+Shift+T', 'reopen_closed'));
   }
 
-  root.appendChild(sep());
+  mainEl.appendChild(sep());
 
   // Inline Zoom + Fullscreen row
   const zr = document.createElement('div');
@@ -610,33 +712,37 @@ function renderMainMenu(s, resetPage = false) {
       <span class="zoom-sep"></span>
       <button class="mini-btn" id="z-fs" title="전체화면 (F11)">${svg('fullscreen')}</button>
     </div>`;
-  root.appendChild(zr);
+  mainEl.appendChild(zr);
   zr.querySelector('#z-out').onclick = () => send('zoom_out');
   zr.querySelector('#z-rst').onclick = () => send('zoom_reset');
   zr.querySelector('#z-in').onclick = () => send('zoom_in');
   zr.querySelector('#z-fs').onclick = () => send('fullscreen');
 
-  root.appendChild(sep());
+  mainEl.appendChild(sep());
 
-  root.appendChild(menuItem('clock', '방문 기록', 'Ctrl+H', 'open_history'));
-  root.appendChild(menuItem('download', '다운로드', 'Ctrl+J', 'open_downloads'));
-  root.appendChild(menuItem('star', '북마크 관리자', 'Ctrl+Shift+O', 'open_bookmarks'));
-  root.appendChild(toggleMenuItem('puzzle', '확장 프로그램', '', 'open_extensions', false, s.extension_count ? `${s.extension_count}` : ''));
+  mainEl.appendChild(menuItem('clock', '방문 기록', 'Ctrl+H', 'open_history'));
+  mainEl.appendChild(menuItem('download', '다운로드', 'Ctrl+J', 'open_downloads'));
+  mainEl.appendChild(menuItem('star', '북마크 관리자', 'Ctrl+Shift+O', 'open_bookmarks'));
+  mainEl.appendChild(toggleMenuItem('puzzle', '확장 프로그램', '', 'open_extensions', false, s.extension_count ? `${s.extension_count}` : ''));
 
-  root.appendChild(sep());
+  mainEl.appendChild(sep());
 
   const layoutActive = !!(s.split_active || s.settings.vertical_tabs || s.always_on_top);
   const pageActive = !!(act?.mobile_view || s.settings.force_dark_web || s.all_muted);
-  root.appendChild(submenuRow('split', '탭 · 화면 구성', layoutActive, () => { mainMenuPage = 'layout'; renderMainMenu(s, false); }));
-  root.appendChild(submenuRow('globe', '페이지 도구', pageActive, () => { mainMenuPage = 'page'; renderMainMenu(s, false); }));
-  root.appendChild(submenuRow('code', '도구 더보기', false, () => { mainMenuPage = 'more'; renderMainMenu(s, false); }));
+  mainEl.appendChild(submenuTrigger('layout', 'split', '탭 · 화면 구성', layoutActive));
+  mainEl.appendChild(submenuTrigger('page', 'globe', '페이지 도구', pageActive));
+  mainEl.appendChild(submenuTrigger('more', 'code', '도구 더보기', false));
 
-  root.appendChild(sep());
+  mainEl.appendChild(sep());
 
-  root.appendChild(menuItem('search', '페이지에서 찾기', 'Ctrl+F', 'find_in_page'));
-  root.appendChild(menuItem('printer', '인쇄...', 'Ctrl+P', 'print'));
-  root.appendChild(menuItem('settings', '설정', 'Ctrl+,', 'open_settings'));
-  root.appendChild(menuItem('x', '종료', '', 'exit', {}, true));
+  mainEl.appendChild(menuItem('search', '페이지에서 찾기', 'Ctrl+F', 'find_in_page'));
+  mainEl.appendChild(menuItem('printer', '인쇄...', 'Ctrl+P', 'print'));
+  mainEl.appendChild(menuItem('settings', '설정', 'Ctrl+,', 'open_settings'));
+  mainEl.appendChild(menuItem('x', '종료', '', 'exit', {}, true));
+
+  if (mainMenuSub) {
+    setMainMenuSub(mainMenuSub, false);
+  }
 }
 
 function renderTabMenu(data) {
@@ -1910,6 +2016,11 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   const accent = data.accent || data.state?.settings?.accent_color || '#4f8cff';
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.setProperty('--accent', accent);
+  if (data.kind !== 'main_menu') {
+    clearMmTimers();
+    mainMenuSub = null;
+    document.body.classList.remove('mm-mode');
+  }
   if (data.kind === 'omnibox') renderOmnibox(data);
   else if (data.kind === 'omnibox_select') {
     const items = root.querySelectorAll('.omni-item');
@@ -1940,13 +2051,14 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
 });
 
 window.addEventListener('blur', () => {
+  clearMmTimers();
   if (spState.flushNote) spState.flushNote();
 });
 window.addEventListener('keydown', (e) => {
-  if ((e.key === 'Escape' || e.key === 'ArrowLeft') && mainMenuPage !== 'root' && lastMainMenuState && root.querySelector('.mm-sub-head')) {
+  if ((e.key === 'Escape' || e.key === 'ArrowRight') && mainMenuSub && document.body.classList.contains('mm-mode')) {
     e.preventDefault();
-    mainMenuPage = 'root';
-    renderMainMenu(lastMainMenuState, false);
+    clearMmTimers();
+    setMainMenuSub(null, true);
     return;
   }
   if (e.key === 'Escape') {

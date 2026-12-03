@@ -1281,13 +1281,18 @@ pub const TTS_READER_JS: &str = r##"
   }
 
   const close = () => {
+    if (closed) return;
     closed = true;
     playing = false;
-    speechSynthesis.cancel();
+    try { speechSynthesis.cancel(); } catch {}
+    window.removeEventListener('pagehide', close);
+    window.removeEventListener('beforeunload', close);
     bar.remove();
     delete window.__crTtsClose;
   };
   window.__crTtsClose = close;
+  window.addEventListener('pagehide', close);
+  window.addEventListener('beforeunload', close);
 
   bar.querySelector('#__cr_tts_x').onclick = close;
   playBtn.onclick = () => {

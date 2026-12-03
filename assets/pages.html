@@ -1965,7 +1965,17 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.5.3 (최신 · 안정성·경합·UI 12가지 버그 일괄 수정)</h2>
+        <h2>v2.5.4 (최신 · 3점 메뉴 호버 사이드 펼침 &amp; 단축키·세션 복원·TTS 6가지 개선)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>3점 메뉴 마우스 호버 사이드 서브메뉴</b>: <b>탭 · 화면 구성</b>, <b>페이지 도구</b>, <b>도구 더보기</b>에 마우스를 올리면 메인 메뉴 위치 변동 없이 왼쪽으로 서브메뉴가 자연스럽게 펼쳐지도록 개선 (카테고리 간 즉시 전환, 대각선 이동 보호, <code>Esc</code>/<code>→</code>로 닫기)<br>
+          • <b><code>Shift+Esc</code> 작업 관리자 단축키 수정</b>: 일반 <code>Esc</code> 처리에 가려 도달하지 못하던 <code>Shift+Esc</code> 분기 순서를 교정해 브라우저 작업 관리자가 정상 실행되도록 수정<br>
+          • <b>세션 복원 0번 탭 불필요 로딩 &amp; 세션 덮어쓰기 방지</b>: 이전 활성 탭이 0번이 아닐 때도 0번 탭 WebView가 강제 생성·로딩되던 문제와 복원 도중 <code>session.json</code>을 반복 덮어쓰던 문제를 제거해 시작 속도·메모리 효율 개선<br>
+          • <b>사이드 패널·업데이트 카드 위치 &amp; TTS 정리 보강</b>: 북마크바·찾기바 표시 높이에 맞춰 사이드 패널(<code>Alt+N</code>)·업데이트 카드 Y좌표를 동적 계산하고, 페이지 이동·새로고침 시 TTS 음성 읽기가 자동 중지되도록 <code>pagehide</code>/<code>beforeunload</code> 정리 추가<br>
+          • <b>라이트 테마 호버 시인성 &amp; 세로 탭 자동 스크롤</b>: 라이트 테마의 북마크바·찾기바·툴바 버튼 호버 대비를 보강하고, 세로 탭 모드에서 단축키로 탭 전환 시 활성 탭이 목록에 자동 스크롤되도록 개선
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.5.3 (안정성·경합·UI 12가지 버그 일괄 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>외부 링크 시크릿/타 프로필 오열림 차단</b>: 외부 앱 링크·단일 인스턴스 전달 시 시크릿 창과 보조 프로필 창을 건너뛰고 일반 기본 프로필 창에서만 열리도록 수정<br>
           • <b>강제 종료 후 다운로드 영구 고착 수정</b>: 비정상 종료 시 <code>downloads.json</code>에 남은 <code>in_progress</code> 항목을 시작 시 자동 정리해 영구 배지·종료 경고 고착 해소 + 취소/초기화 시 다운로드 팝업 실시간 동기화<br>

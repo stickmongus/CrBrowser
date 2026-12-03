@@ -689,39 +689,45 @@ fn init_startup_tabs(app: Rc<BrowserApp>) {
     }
 
     let session = app.state.borrow().storage.load_session();
-    if let Some(sess) = session {
-        app.state.borrow_mut().groups = sess.groups.clone();
-        let mut created_ids = Vec::with_capacity(sess.tabs.len());
-        for (i, saved) in sess.tabs.iter().enumerate() {
-            let is_active = i == sess.active_index;
-            let id = create_tab(&app, &saved.url, &saved.title, saved.pinned, is_active, false);
-            if saved.group_id.is_some() {
-                if let Some(tab) = app.state.borrow_mut().tab_by_id_mut(id) {
-                    tab.group_id = saved.group_id.clone();
+    if let Some(sess) = session.filter(|s| !s.tabs.is_empty()) {
+        // Allocate all restored tabs in memory first without calling create_tab(),
+        // so tab #0 is never eagerly materialized when active_index > 0 and
+        // session.json is never overwritten mid-restore.
+        let visible_ids: Vec<u64> = {
+            let mut st = app.state.borrow_mut();
+            st.groups = sess.groups.clone();
+            let mut created_ids = Vec::with_capacity(sess.tabs.len());
+            for saved in &sess.tabs {
+                let normalized_url = pages::to_display_url(&saved.url);
+                let id = st.alloc_tab(normalized_url, saved.title.clone(), saved.pinned);
+                if saved.group_id.is_some() {
+                    if let Some(tab) = st.tab_by_id_mut(id) {
+                        tab.group_id = saved.group_id.clone();
+                    }
                 }
+                created_ids.push(id);
             }
-            created_ids.push(id);
-        }
-        app.state.borrow_mut().cleanup_empty_groups();
-        if let Some(left_id) = created_ids.get(sess.active_index).copied() {
-            app.state.borrow_mut().left_tab_id = Some(left_id);
-        }
-        if let Some(ridx) = sess.split_right_index {
-            if let Some(right_id) = created_ids.get(ridx).copied() {
-                if Some(right_id) != app.state.borrow().left_tab_id {
-                    let mut st = app.state.borrow_mut();
-                    st.right_tab_id = Some(right_id);
-                    if sess.split_ratio >= 0.2 && sess.split_ratio <= 0.8 {
-                        st.split_ratio = sess.split_ratio;
+            st.cleanup_empty_groups();
+            let active_idx = sess.active_index.min(created_ids.len().saturating_sub(1));
+            st.left_tab_id = created_ids.get(active_idx).copied();
+            st.active_pane = ActivePane::Left;
+            if let Some(ridx) = sess.split_right_index {
+                if let Some(right_id) = created_ids.get(ridx).copied() {
+                    if Some(right_id) != st.left_tab_id {
+                        st.right_tab_id = Some(right_id);
+                        if sess.split_ratio >= 0.2 && sess.split_ratio <= 0.8 {
+                            st.split_ratio = sess.split_ratio;
+                        }
                     }
                 }
             }
-        }
-        // Only materialize WebViews for visible tabs immediately; background restored tabs stay ultra-lightweight until clicked!
-        let visible_ids: Vec<u64> = {
-            let st = app.state.borrow();
-            [st.left_tab_id, st.right_tab_id].into_iter().flatten().collect()
+            st.save_session();
+            [st.left_tab_id, st.right_tab_id]
+                .into_iter()
+                .flatten()
+                .collect()
         };
+        // Only materialize WebViews for visible tabs immediately; background restored tabs stay ultra-lightweight until clicked!
         for vid in visible_ids {
             ensure_tab_webview(&app, vid);
         }
@@ -2429,7 +2435,15 @@ fn handle_shortcut(
     const VK_OEM_COMMA: u32 = 0xBC;
     const VK_OEM_MINUS: u32 = 0xBD;
 
-    if vk == VK_ESCAPE {
+    // Shift+Esc: Chrome-style Browser Task Manager (must precede plain Esc)
+    if shift && !ctrl && !alt && vk == VK_ESCAPE {
+        if !is_repeat {
+            open_or_focus_internal(app, "crbrowser://tasks");
+        }
+        return true;
+    }
+
+    if vk == VK_ESCAPE && !shift && !ctrl && !alt {
         if app.state.borrow().popup_kind != PopupKind::None {
             app.hide_popup();
             return true;
@@ -2495,14 +2509,6 @@ fn handle_shortcut(
             }
             _ => {}
         }
-    }
-
-    // Shift+Esc: Chrome-style Browser Task Manager
-    if shift && !ctrl && !alt && vk == 0x1B {
-        if !is_repeat {
-            open_or_focus_internal(app, "crbrowser://tasks");
-        }
-        return true;
     }
 
     // Ctrl+Shift shortcuts
@@ -4624,6 +4630,11 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         return;
     };
     let action = v["action"].as_str().unwrap_or("");
+    if action == "resize_main_menu" {
+        let flyout_w = v["flyout_w"].as_i64().unwrap_or(0) as i32;
+        app.resize_main_menu_flyout(flyout_w);
+        return;
+    }
     let in_side_panel = app.state.borrow().popup_kind == PopupKind::SidePanel;
     let keep_open = matches!(
         action,
@@ -6176,10 +6187,10 @@ fn open_side_panel(app: &BrowserApp, initial_tab: &str) {
     }
     let payload = build_side_panel_payload(app, initial_tab);
     let (cw, ch) = app.client_logical_size();
+    let y = app.state.borrow().chrome_height_logical() + 2;
     let pw = 360.min((cw - 24).max(280));
-    let ph = (ch - 96).max(320);
+    let ph = (ch - y - 8).max(280);
     let x = (cw - pw - 6).max(8);
-    let y = 86;
     if let Ok(s) = serde_json::to_string(&payload) {
         app.show_popup(PopupKind::SidePanel, x, y, pw, ph, false, &s);
     }
@@ -6513,7 +6524,8 @@ fn open_update_popup(app: &BrowserApp, anchor: Option<(i32, i32)>) {
             }
             let dpi = app.dpi.get().max(96) as i32;
             let client_w_logical = ((rc.right - rc.left) * 96) / dpi;
-            ((client_w_logical - card_w - 14).max(16), 86)
+            let top_y = app.state.borrow().chrome_height_logical() + 4;
+            ((client_w_logical - card_w - 14).max(16), top_y)
         }
     };
     app.show_popup(PopupKind::Update, x, y, card_w, card_h, false, &payload);

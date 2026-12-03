@@ -189,6 +189,7 @@ const CLOSE_SVG = '<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/
 
 let lastState = null;
 let pendingRenderState = null;
+let lastFocusedId = null;
 let filterText = '';
 let dragId = null;
 let dropInside = false;
@@ -212,6 +213,8 @@ function render(s) {
 
   const list = document.getElementById('vt-list');
   const prevScrollTop = list.scrollTop;
+  let activeRowEl = null;
+  let focusedId = null;
   list.innerHTML = '';
   const q = filterText.trim().toLowerCase();
   const groupMap = new Map((s.groups || []).map(g => [g.id, g]));
@@ -344,9 +347,21 @@ function render(s) {
         render(next);
       }
     };
+    if (t.is_focused_active) {
+      activeRowEl = row;
+      focusedId = t.id;
+    }
     list.appendChild(row);
   }
   list.scrollTop = prevScrollTop;
+  if (focusedId !== null && focusedId !== lastFocusedId) {
+    lastFocusedId = focusedId;
+    if (activeRowEl) {
+      activeRowEl.scrollIntoView({ block: 'nearest' });
+    }
+  } else if (focusedId === null) {
+    lastFocusedId = null;
+  }
 }
 
 document.getElementById('vt-list').addEventListener('dragover', (e) => {

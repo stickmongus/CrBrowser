@@ -528,6 +528,7 @@ pub struct BrowserApp {
     pub saved_placement: RefCell<Option<SavedPlacement>>,
     pub popup_no_activate: Cell<bool>,
     pub popup_anchor: Cell<(i32, i32)>,
+    pub popup_base_rect: Cell<(i32, i32, i32, i32)>,
     pub pending_close: RefCell<Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)>>,
     pub ui_push_pending: Cell<bool>,
     pub ui_last_push_ms: Cell<u64>,
@@ -562,6 +563,7 @@ impl BrowserApp {
             saved_placement: RefCell::new(None),
             popup_no_activate: Cell::new(false),
             popup_anchor: Cell::new((0, 0)),
+            popup_base_rect: Cell::new((0, 0, 0, 0)),
             pending_close: RefCell::new(Vec::new()),
             ui_push_pending: Cell::new(false),
             ui_last_push_ms: Cell::new(0),
@@ -1003,6 +1005,8 @@ impl BrowserApp {
         self.state.borrow_mut().popup_kind = kind;
         self.popup_no_activate.set(no_activate);
         self.popup_anchor.set((logical_x, logical_y));
+        self.popup_base_rect
+            .set((logical_x, logical_y, logical_w, logical_h));
 
         let popup_wv_opt = self.popup_wv.borrow().clone();
         if let Some(wv) = popup_wv_opt {
@@ -1039,6 +1043,76 @@ impl BrowserApp {
                 popup_hwnd,
                 if no_activate { SW_SHOWNOACTIVATE } else { SW_SHOW },
             );
+        }
+    }
+
+    /// Expands or collapses the 3-dot Main Menu popup leftward to host a hover flyout submenu,
+    /// keeping the right edge rock-solid so the main menu items never shift under the cursor.
+    pub fn resize_main_menu_flyout(&self, flyout_logical_w: i32) {
+        if self.state.borrow().popup_kind != PopupKind::MainMenu {
+            return;
+        }
+        let popup_hwnd = self.popup_hwnd.get();
+        if popup_hwnd.0.is_null() {
+            return;
+        }
+        let main_hwnd = self.hwnd.get();
+        let (base_x, base_y, base_w, base_h) = self.popup_base_rect.get();
+        if base_w <= 0 || base_h <= 0 {
+            return;
+        }
+        let extra = flyout_logical_w.clamp(0, 360);
+
+        let mut client_origin = POINT { x: 0, y: 0 };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(main_hwnd, &mut client_origin);
+        }
+        let top_inset = self.chrome_top_inset();
+        let side_inset = self.border_inset();
+
+        let mon = unsafe { MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = GetMonitorInfoW(mon, &mut mi);
+        }
+        let work = mi.rcWork;
+        let max_w = (work.right - work.left - 16).max(160);
+        let max_h = (work.bottom - work.top - 16).max(120);
+
+        let base_px = client_origin.x + side_inset + self.scale(base_x);
+        let base_pw = self.scale(base_w).max(120).min(max_w);
+        let base_final_x = base_px.clamp(work.left + 4, (work.right - base_pw - 4).max(work.left + 4));
+        let right_edge = base_final_x + base_pw;
+
+        let pw = self.scale(base_w + extra).max(120).min(max_w);
+        let ph = self.scale(base_h).max(40).min(max_h);
+        let py = client_origin.y + top_inset + self.scale(base_y);
+        let final_x = (right_edge - pw).clamp(work.left + 4, (work.right - pw - 4).max(work.left + 4));
+        let final_y = py.clamp(work.top + 4, (work.bottom - ph - 4).max(work.top + 4));
+
+        unsafe {
+            let _ = SetWindowPos(
+                popup_hwnd,
+                HWND_TOP,
+                final_x,
+                final_y,
+                pw,
+                ph,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        if let Some(ctrl) = self.popup_ctrl.borrow().clone() {
+            unsafe {
+                let _ = ctrl.SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: pw,
+                    bottom: ph,
+                });
+            }
         }
     }
 
