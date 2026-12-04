@@ -654,11 +654,65 @@ function requestNewTabSuggest(fetchRemote) {
   }
 }
 
+function renderNewTabDialsAndFooter() {
+  const s = data.settings;
+  const eng = document.getElementById('nt-engine');
+  if (eng && document.activeElement !== eng) {
+    eng.value = s.search_engine || 'google';
+  }
+  const statEl = document.getElementById('nt-stat-blocked');
+  if (statEl) statEl.textContent = (s.ads_blocked_total || 0).toLocaleString();
+  const bmCntEl = document.getElementById('nt-bm-count');
+  if (bmCntEl) bmCntEl.textContent = String((data.bookmarks || []).length);
+
+  const grid = document.getElementById('dial-grid');
+  if (!grid) return;
+  grid.innerHTML = '';
+  for (const item of (data.speed_dial || [])) {
+    const c = document.createElement('div');
+    c.className = 'dial-card';
+    const fav = favUrl(item.url);
+    c.innerHTML = `
+      <button class="dial-del" title="삭제">${ic('x', 'ic-sm')}</button>
+      <div class="dial-icon" style="background:${esc(item.color||'#4f8cff')}">
+        ${fav ? `<img src="${fav}" onerror="this.remove()">` : esc((item.title||'?')[0].toUpperCase())}
+      </div>
+      <div class="dial-name">${esc(item.title)}</div>
+    `;
+    c.querySelector('.dial-del').onclick = (e) => {
+      e.stopPropagation();
+      post('delete_speed_dial', { id: item.id });
+    };
+    c.onclick = () => post('navigate', { input: item.url });
+    grid.appendChild(c);
+  }
+
+  const add = document.createElement('div');
+  add.className = 'dial-card';
+  add.innerHTML = `<div class="dial-icon" style="background:rgba(255,255,255,0.08);color:var(--muted);">${ic('plus')}</div><div class="dial-name" style="color:var(--muted)">바로가기 추가</div>`;
+  add.onclick = () => openModal(`
+    <h3 style="margin:0">바로가기 추가</h3>
+    <input class="input" id="sd-t" placeholder="이름 (예: 네이버)">
+    <input class="input" id="sd-u" placeholder="주소 (예: naver.com)">
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+      <button class="btn btn-ghost" onclick="closeModal()">취소</button>
+      <button class="btn btn-primary" onclick="
+        const u = document.getElementById('sd-u').value.trim();
+        const t = document.getElementById('sd-t').value.trim();
+        if (u) { post('add_speed_dial',{title:t,url:u,color:'#4f8cff'}); closeModal(); }
+      ">추가</button>
+    </div>
+  `);
+  grid.appendChild(add);
+}
+
 function renderNewTab() {
   document.title = '새 탭';
-  const prevInput = document.getElementById('nt-q');
-  const prevVal = prevInput ? prevInput.value : '';
-  const wasFocused = prevInput && document.activeElement === prevInput;
+  // If New Tab is already mounted, update dials/footer/engine in-place so typing & Korean IME never break!
+  if (document.getElementById('nt-q') && document.getElementById('dial-grid')) {
+    renderNewTabDialsAndFooter();
+    return;
+  }
   const s = data.settings;
   const app = document.getElementById('app');
   app.innerHTML = `
@@ -682,9 +736,9 @@ function renderNewTab() {
       </div>
       <div class="dial-grid" id="dial-grid"></div>
       <div class="nt-footer">
-        <span class="nt-stat">${ic('shield', 'ic-sm')}<span>누적 차단 <strong>${(s.ads_blocked_total||0).toLocaleString()}</strong>개</span></span>
+        <span class="nt-stat">${ic('shield', 'ic-sm')}<span>누적 차단 <strong id="nt-stat-blocked">${(s.ads_blocked_total||0).toLocaleString()}</strong>개</span></span>
         <span>·</span>
-        <button onclick="post('navigate',{input:'crbrowser://bookmarks'})">${ic('star', 'ic-sm')}<span>북마크 (${data.bookmarks.length})</span></button>
+        <button onclick="post('navigate',{input:'crbrowser://bookmarks'})">${ic('star', 'ic-sm')}<span>북마크 (<span id="nt-bm-count">${data.bookmarks.length}</span>)</span></button>
         <button onclick="post('navigate',{input:'crbrowser://history'})">${ic('clock', 'ic-sm')}<span>방문 기록</span></button>
         <button onclick="post('navigate',{input:'crbrowser://downloads'})">${ic('download', 'ic-sm')}<span>다운로드</span></button>
         <button onclick="post('navigate',{input:'crbrowser://extensions'})">${ic('puzzle', 'ic-sm')}<span>확장 기능</span></button>
@@ -709,16 +763,6 @@ function renderNewTab() {
   window.__ntClk = setInterval(updateClock, 1000);
 
   const qEl = document.getElementById('nt-q');
-  if (prevVal) {
-    qEl.value = prevVal;
-    if (wasFocused) {
-      qEl.focus();
-      try { qEl.setSelectionRange(prevVal.length, prevVal.length); } catch {}
-    }
-    if (ntSugState.items.length > 0) {
-      renderNewTabSuggestions({ seq: ntSugState.seq, query: prevVal, items: ntSugState.items });
-    }
-  }
 
   qEl.addEventListener('input', () => {
     ntSugState.selected = -1;
@@ -771,43 +815,7 @@ function renderNewTab() {
     }
   };
 
-  const grid = document.getElementById('dial-grid');
-  for (const item of (data.speed_dial || [])) {
-    const c = document.createElement('div');
-    c.className = 'dial-card';
-    const fav = favUrl(item.url);
-    c.innerHTML = `
-      <button class="dial-del" title="삭제">${ic('x', 'ic-sm')}</button>
-      <div class="dial-icon" style="background:${esc(item.color||'#4f8cff')}">
-        ${fav ? `<img src="${fav}" onerror="this.remove()">` : esc((item.title||'?')[0].toUpperCase())}
-      </div>
-      <div class="dial-name">${esc(item.title)}</div>
-    `;
-    c.querySelector('.dial-del').onclick = (e) => {
-      e.stopPropagation();
-      post('delete_speed_dial', { id: item.id });
-    };
-    c.onclick = () => post('navigate', { input: item.url });
-    grid.appendChild(c);
-  }
-
-  const add = document.createElement('div');
-  add.className = 'dial-card';
-  add.innerHTML = `<div class="dial-icon" style="background:rgba(255,255,255,0.08);color:var(--muted);">${ic('plus')}</div><div class="dial-name" style="color:var(--muted)">바로가기 추가</div>`;
-  add.onclick = () => openModal(`
-    <h3 style="margin:0">바로가기 추가</h3>
-    <input class="input" id="sd-t" placeholder="이름 (예: 네이버)">
-    <input class="input" id="sd-u" placeholder="주소 (예: naver.com)">
-    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
-      <button class="btn btn-ghost" onclick="closeModal()">취소</button>
-      <button class="btn btn-primary" onclick="
-        const u = document.getElementById('sd-u').value.trim();
-        const t = document.getElementById('sd-t').value.trim();
-        if (u) { post('add_speed_dial',{title:t,url:u,color:'#4f8cff'}); closeModal(); }
-      ">추가</button>
-    </div>
-  `);
-  grid.appendChild(add);
+  renderNewTabDialsAndFooter();
 }
 
 let bmFolderFilter = '__all__';

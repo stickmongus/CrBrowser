@@ -1395,15 +1395,15 @@ omni.addEventListener('blur', () => {
 });
 omni.addEventListener('compositionstart', () => { imeComposing = true; });
 omni.addEventListener('compositionend', () => { imeComposing = false; sendOmniQuery(); });
-omni.addEventListener('input', () => { if (!imeComposing) sendOmniQuery(); });
+omni.addEventListener('input', () => { sendOmniQuery(); });
 omni.addEventListener('keydown', (e) => {
-  if (e.key === 'ArrowDown' && !imeComposing) {
+  if (e.key === 'ArrowDown' && !imeComposing && !e.isComposing) {
     e.preventDefault();
     post({ type: 'omnibox_nav', dir: 1 });
-  } else if (e.key === 'ArrowUp' && !imeComposing) {
+  } else if (e.key === 'ArrowUp' && !imeComposing && !e.isComposing) {
     e.preventDefault();
     post({ type: 'omnibox_nav', dir: -1 });
-  } else if (e.key === 'Enter' && !imeComposing) {
+  } else if (e.key === 'Enter' && !imeComposing && !e.isComposing) {
     e.preventDefault();
     const val = omni.value.trim();
     if (val) {
@@ -1428,12 +1428,12 @@ function sendOmniQuery() {
     w: Math.round(r.width),
   });
   clearTimeout(suggestTimer);
-  if (q.trim().length >= 2) {
+  if (q.trim().length >= 1) {
     suggestTimer = setTimeout(() => {
       if (omniboxFocused && omni.value === q) {
         post({ type: 'omnibox_suggest_fetch', query: q });
       }
-    }, 160);
+    }, 150);
   }
 }
 

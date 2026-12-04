@@ -5361,13 +5361,10 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 st.omnibox_suggest_seq = st.omnibox_suggest_seq.wrapping_add(1);
                 let seq = st.omnibox_suggest_seq;
                 let trimmed = q.trim();
-                let looks_url = trimmed.contains("://")
-                    || trimmed.starts_with("crbrowser:")
-                    || trimmed.starts_with("about:")
-                    || (!trimmed.contains(' ') && trimmed.contains('.'));
+                let looks_url = pages::looks_like_url(trimmed);
                 let want = fetch_remote
                     && st.storage.settings.search_suggestions
-                    && trimmed.chars().count() >= 2
+                    && trimmed.len() >= 2
                     && !looks_url
                     && pages::resolve_bang_search(trimmed).is_none()
                     && pages::eval_math_expression(trimmed).is_none();
@@ -5407,10 +5404,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             let q = v["query"].as_str().unwrap_or("").trim();
             let req = {
                 let mut st = app.state.borrow_mut();
-                let looks_url = q.contains("://")
-                    || q.starts_with("crbrowser:")
-                    || q.starts_with("about:")
-                    || (!q.contains(' ') && q.contains('.'));
+                let looks_url = pages::looks_like_url(q);
                 if st.popup_kind == PopupKind::Omnibox
                     && st.storage.settings.search_suggestions
                     && st.omnibox_query.trim() == q
@@ -5476,18 +5470,34 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             }
         }
         "omnibox_submit" => {
-            let picked = {
+            let (picked, query_snapshot) = {
                 let st = app.state.borrow();
-                if st.popup_kind == PopupKind::Omnibox {
+                let p = if st.popup_kind == PopupKind::Omnibox {
                     st.omnibox_selected
                         .and_then(|i| st.omnibox_urls.get(i).cloned())
                 } else {
                     None
-                }
+                };
+                (p, st.omnibox_query.clone())
             };
+            app.hide_popup();
             if let Some(url) = picked {
                 if !url.is_empty() {
                     navigate_active(app, &url);
+                } else if let Some(ans) = pages::eval_math_expression(&query_snapshot) {
+                    // User selected the Calculator row and pressed Enter -> copy result to clipboard!
+                    if let Some(cwv) = app.chrome_wv.borrow().clone() {
+                        let val_json = serde_json::to_string(&ans).unwrap_or_else(|_| "\"\"".into());
+                        let js = format!("try{{navigator.clipboard.writeText({val_json});}}catch{{}}");
+                        let w = to_wide(&js);
+                        unsafe {
+                            let _ = cwv.ExecuteScript(PCWSTR(w.as_ptr()), None);
+                        }
+                    }
+                    app.state
+                        .borrow_mut()
+                        .set_toast(format!("계산 결과 '{ans}' 복사됨"), "success");
+                    push_ui_state(app);
                 } else if let Some(input) = v["input"].as_str() {
                     navigate_active(app, input);
                 }
@@ -6586,10 +6596,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 let seq = st.newtab_suggest_seq;
                 st.newtab_suggest_query = q.to_string();
                 let wv = st.tab_by_id(tab_id).and_then(|t| t.webview.clone());
-                let looks_url = trimmed.contains("://")
-                    || trimmed.starts_with("crbrowser:")
-                    || trimmed.starts_with("about:")
-                    || (!trimmed.contains(' ') && trimmed.contains('.'));
+                let looks_url = pages::looks_like_url(trimmed);
                 let want_remote = fetch_remote
                     && st.storage.settings.search_suggestions
                     && trimmed.len() >= 2

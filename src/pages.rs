@@ -294,6 +294,62 @@ fn format_int_with_commas(n: i64) -> String {
     out
 }
 
+/// Common non-TLD file extensions that users search for (e.g. `package.json`, `index.html`, `setup.exe`)
+/// and should NOT be misclassified as `https://<filename>` domains when typed without a path slash.
+const NON_TLD_FILE_EXTS: &[&str] = &[
+    "html", "htm", "xhtml", "css", "scss", "less", "js", "mjs", "cjs", "jsx", "ts", "tsx", "json",
+    "jsonc", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf", "env", "lock", "log", "txt",
+    "rtf", "csv", "tsv", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "hwp", "hwpx", "png",
+    "jpg", "jpeg", "gif", "bmp", "webp", "svg", "ico", "avif", "mp3", "wav", "flac", "ogg", "m4a",
+    "mp4", "mkv", "avi", "mov", "webm", "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "exe", "msi",
+    "dll", "sys", "bat", "cmd", "ps1", "vbs", "apk", "ipa", "dmg", "iso", "cpp", "hpp", "cxx",
+    "hxx", "java", "class", "jar", "swift", "php", "rb", "lua", "sql", "sqlite", "db", "bak",
+    "tmp", "swp",
+];
+
+/// Returns true if a trimmed omnibox query looks like a URL/domain rather than a search query.
+pub fn looks_like_url(input: &str) -> bool {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("crbrowser:")
+        || lower.starts_with("cbrowser:")
+        || lower.starts_with("about:")
+        || lower.starts_with("data:")
+        || lower == "localhost"
+        || lower.starts_with("localhost:")
+        || lower.starts_with("localhost/")
+        || lower.starts_with("127.")
+        || lower.starts_with("192.168.")
+        || lower.starts_with("10.")
+    {
+        return true;
+    }
+    if trimmed.contains('.') {
+        let candidate = format!("https://{trimmed}");
+        if let Ok(parsed) = url::Url::parse(&candidate) {
+            if let Some(host) = parsed.host_str() {
+                if let Some(tld) = host.rsplit('.').next() {
+                    let tld_l = tld.to_ascii_lowercase();
+                    let is_bare_file = !trimmed.contains('/')
+                        && host.matches('.').count() == 1
+                        && NON_TLD_FILE_EXTS.contains(&tld_l.as_str());
+                    if !is_bare_file
+                        && tld.len() >= 2
+                        && tld.chars().all(|c| c.is_ascii_alphabetic())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Convert omnibox user input into a navigable URL (display format).
 pub fn resolve_omnibox_input(raw: &str, settings: &Settings) -> String {
     let input = raw.trim();
@@ -342,17 +398,8 @@ pub fn resolve_omnibox_input(raw: &str, settings: &Settings) -> String {
         {
             return format!("http://{input}");
         }
-        if input.contains('.') {
-            let candidate = format!("https://{input}");
-            if let Ok(parsed) = url::Url::parse(&candidate) {
-                if let Some(host) = parsed.host_str() {
-                    if let Some(tld) = host.rsplit('.').next() {
-                        if tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
-                            return candidate;
-                        }
-                    }
-                }
-            }
+        if looks_like_url(input) {
+            return format!("https://{input}");
         }
     }
 
