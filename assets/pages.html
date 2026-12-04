@@ -58,14 +58,54 @@
   .ic-lg { width: 20px; height: 20px; stroke-width: 1.9; color: var(--accent); }
   .ic-md { width: 16px; height: 16px; color: var(--accent); }
   .ic-sm { width: 13px; height: 13px; }
+  .nt-search-wrap {
+    position: relative; width: 100%; max-width: 600px; margin: 34px 0 38px;
+  }
   .nt-search {
-    width: 100%; max-width: 600px; margin: 34px 0 38px;
+    width: 100%; margin: 0;
     display: flex; align-items: center; gap: 10px;
     padding: 6px 8px 6px 16px; border-radius: 999px;
     background: var(--card); border: 1.5px solid var(--border);
     box-shadow: 0 12px 32px rgba(0,0,0,0.22);
   }
   .nt-search:focus-within { border-color: var(--accent); }
+  .nt-suggest {
+    position: absolute; top: calc(100% + 8px); left: 0; right: 0; z-index: 30;
+    background: #1a1d26; border: 1px solid var(--border); border-radius: 18px;
+    padding: 6px; box-shadow: 0 18px 44px rgba(0,0,0,0.48);
+    display: none; max-height: 368px; overflow-y: auto;
+  }
+  [data-theme="light"] .nt-suggest {
+    background: #ffffff; box-shadow: 0 14px 36px rgba(15,23,42,0.14);
+  }
+  .nt-suggest.show { display: block; }
+  .nt-sug-item {
+    display: flex; align-items: center; gap: 11px;
+    padding: 9px 12px; border-radius: 11px; cursor: pointer;
+    transition: background .1s;
+  }
+  .nt-sug-item:hover, .nt-sug-item.sel { background: rgba(79,140,255,0.16); }
+  .nt-sug-ic {
+    width: 26px; height: 26px; border-radius: 8px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(255,255,255,0.06); color: var(--muted);
+  }
+  [data-theme="light"] .nt-sug-ic { background: rgba(15,23,42,0.06); }
+  .nt-sug-item.sel .nt-sug-ic, .nt-sug-item:hover .nt-sug-ic { color: var(--accent); }
+  .nt-sug-body { flex: 1; min-width: 0; }
+  .nt-sug-title {
+    font-size: 13.5px; font-weight: 500; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .nt-sug-sub {
+    font-size: 11.5px; color: var(--muted); margin-top: 1px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .nt-sug-kind {
+    font-size: 10.5px; color: var(--muted); padding: 2px 7px; border-radius: 999px;
+    background: rgba(255,255,255,0.06); flex-shrink: 0;
+  }
+  [data-theme="light"] .nt-sug-kind { background: rgba(15,23,42,0.06); }
   .nt-search input {
     flex: 1; height: 38px; border: 0; outline: 0; background: transparent;
     color: var(--text); font-size: 15px; font-family: inherit;
@@ -506,8 +546,119 @@ document.getElementById('modal-bg').addEventListener('click', (e) => {
   if (e.target.id === 'modal-bg') closeModal();
 });
 
+let ntSugState = { items: [], selected: -1, rawQuery: '', seq: 0, timer: null };
+
+function hideNewTabSuggest() {
+  ntSugState.items = [];
+  ntSugState.selected = -1;
+  const box = document.getElementById('nt-suggest');
+  if (box) { box.classList.remove('show'); box.innerHTML = ''; }
+}
+
+function selectNewTabSuggestItem(it) {
+  if (!it) return;
+  if (it.kind === 'calc') {
+    const val = String(it.value || '');
+    if (val) {
+      try { navigator.clipboard.writeText(val); } catch {}
+      post('copy_calc_result', { value: val });
+    }
+    hideNewTabSuggest();
+    return;
+  }
+  const target = (it.url || '').trim();
+  if (target) {
+    hideNewTabSuggest();
+    post('navigate', { input: target });
+  }
+}
+
+function renderNewTabSuggestions(msg) {
+  if (route !== 'newtab') return;
+  const inp = document.getElementById('nt-q');
+  const box = document.getElementById('nt-suggest');
+  if (!inp || !box) return;
+  if (inp.value.trim() !== (msg.query || '').trim()) return;
+  if (msg.seq && msg.seq < ntSugState.seq) return;
+  ntSugState.seq = msg.seq || ntSugState.seq;
+  const items = Array.isArray(msg.items) ? msg.items.slice(0, 8) : [];
+  ntSugState.items = items;
+  if (ntSugState.selected >= items.length) ntSugState.selected = -1;
+  if (!items.length || !inp.value.trim()) {
+    box.classList.remove('show');
+    box.innerHTML = '';
+    return;
+  }
+  const kindIcon = (k) => {
+    if (k === 'bookmark') return ic('star', 'ic-sm');
+    if (k === 'history') return ic('clock', 'ic-sm');
+    if (k === 'calc') return ic('zap', 'ic-sm');
+    if (k === 'bang') return ic('zap', 'ic-sm');
+    return ic('search', 'ic-sm');
+  };
+  const kindLabel = (k) => {
+    if (k === 'bookmark') return '북마크';
+    if (k === 'history') return '기록';
+    if (k === 'calc') return '계산기';
+    if (k === 'bang') return '빠른 검색';
+    if (k === 'suggest') return '추천';
+    return '검색';
+  };
+  box.innerHTML = '';
+  items.forEach((it, idx) => {
+    const row = document.createElement('div');
+    row.className = 'nt-sug-item' + (idx === ntSugState.selected ? ' sel' : '');
+    const sub = it.subtitle || (it.kind === 'bookmark' || it.kind === 'history' ? it.url : '');
+    row.innerHTML = `
+      <div class="nt-sug-ic">${kindIcon(it.kind)}</div>
+      <div class="nt-sug-body">
+        <div class="nt-sug-title">${esc(it.title || it.url || '')}</div>
+        ${sub ? `<div class="nt-sug-sub">${esc(sub)}</div>` : ''}
+      </div>
+      <span class="nt-sug-kind">${kindLabel(it.kind)}</span>
+    `;
+    row.onmouseenter = () => {
+      ntSugState.selected = idx;
+      box.querySelectorAll('.nt-sug-item').forEach((el, i) => el.classList.toggle('sel', i === idx));
+    };
+    row.onmousedown = (e) => {
+      e.preventDefault();
+      selectNewTabSuggestItem(it);
+    };
+    box.appendChild(row);
+  });
+  box.classList.add('show');
+}
+
+function requestNewTabSuggest(fetchRemote) {
+  const inp = document.getElementById('nt-q');
+  const engEl = document.getElementById('nt-engine');
+  if (!inp) return;
+  const q = inp.value;
+  ntSugState.rawQuery = q;
+  if (!q.trim()) {
+    clearTimeout(ntSugState.timer);
+    hideNewTabSuggest();
+    return;
+  }
+  const engine = engEl ? engEl.value : (data?.settings?.search_engine || 'google');
+  post('newtab_suggest', { query: q, engine, fetch_remote: false });
+  if (fetchRemote) {
+    clearTimeout(ntSugState.timer);
+    ntSugState.timer = setTimeout(() => {
+      const cur = document.getElementById('nt-q');
+      if (cur && cur.value.trim() === q.trim() && q.trim().length > 0) {
+        post('newtab_suggest', { query: cur.value, engine, fetch_remote: true });
+      }
+    }, 130);
+  }
+}
+
 function renderNewTab() {
   document.title = '새 탭';
+  const prevInput = document.getElementById('nt-q');
+  const prevVal = prevInput ? prevInput.value : '';
+  const wasFocused = prevInput && document.activeElement === prevInput;
   const s = data.settings;
   const app = document.getElementById('app');
   app.innerHTML = `
@@ -515,17 +666,20 @@ function renderNewTab() {
       <div class="nt-clock" id="nt-clock">--:--</div>
       <div class="nt-date" id="nt-date"></div>
       ${data.incognito ? `<div class="nt-incognito">${ic('incognito', 'ic-sm')}<span>시크릿 모드 — 방문 기록과 쿠키가 종료 시 삭제됩니다</span></div>` : ''}
-      <form class="nt-search" id="nt-form">
-        <select id="nt-engine">
-          <option value="google" ${s.search_engine==='google'?'selected':''}>Google</option>
-          <option value="naver" ${s.search_engine==='naver'?'selected':''}>Naver</option>
-          <option value="bing" ${s.search_engine==='bing'?'selected':''}>Bing</option>
-          <option value="duckduckgo" ${s.search_engine==='duckduckgo'?'selected':''}>DuckDuckGo</option>
-          <option value="custom" ${s.search_engine==='custom'?'selected':''}>Custom</option>
-        </select>
-        <input id="nt-q" type="text" placeholder="검색어 또는 URL을 입력하세요..." autocomplete="off">
-        <button type="submit" class="btn btn-primary" style="border-radius:999px;">이동</button>
-      </form>
+      <div class="nt-search-wrap" id="nt-search-wrap">
+        <form class="nt-search" id="nt-form">
+          <select id="nt-engine">
+            <option value="google" ${s.search_engine==='google'?'selected':''}>Google</option>
+            <option value="naver" ${s.search_engine==='naver'?'selected':''}>Naver</option>
+            <option value="bing" ${s.search_engine==='bing'?'selected':''}>Bing</option>
+            <option value="duckduckgo" ${s.search_engine==='duckduckgo'?'selected':''}>DuckDuckGo</option>
+            <option value="custom" ${s.search_engine==='custom'?'selected':''}>Custom</option>
+          </select>
+          <input id="nt-q" type="text" placeholder="검색어 또는 URL을 입력하세요..." autocomplete="off">
+          <button type="submit" class="btn btn-primary" style="border-radius:999px;">이동</button>
+        </form>
+        <div class="nt-suggest" id="nt-suggest"></div>
+      </div>
       <div class="dial-grid" id="dial-grid"></div>
       <div class="nt-footer">
         <span class="nt-stat">${ic('shield', 'ic-sm')}<span>누적 차단 <strong>${(s.ads_blocked_total||0).toLocaleString()}</strong>개</span></span>
@@ -554,13 +708,67 @@ function renderNewTab() {
   clearInterval(window.__ntClk);
   window.__ntClk = setInterval(updateClock, 1000);
 
+  const qEl = document.getElementById('nt-q');
+  if (prevVal) {
+    qEl.value = prevVal;
+    if (wasFocused) {
+      qEl.focus();
+      try { qEl.setSelectionRange(prevVal.length, prevVal.length); } catch {}
+    }
+    if (ntSugState.items.length > 0) {
+      renderNewTabSuggestions({ seq: ntSugState.seq, query: prevVal, items: ntSugState.items });
+    }
+  }
+
+  qEl.addEventListener('input', () => {
+    ntSugState.selected = -1;
+    requestNewTabSuggest(true);
+  });
+  qEl.addEventListener('focus', () => {
+    if (qEl.value.trim()) requestNewTabSuggest(true);
+  });
+  qEl.addEventListener('blur', () => {
+    setTimeout(() => {
+      const wrap = document.getElementById('nt-search-wrap');
+      if (!wrap || !wrap.contains(document.activeElement)) hideNewTabSuggest();
+    }, 120);
+  });
+  qEl.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    const len = ntSugState.items.length;
+    if (e.key === 'ArrowDown' && len > 0) {
+      e.preventDefault();
+      ntSugState.selected = (ntSugState.selected + 1) % len;
+      const box = document.getElementById('nt-suggest');
+      if (box) box.querySelectorAll('.nt-sug-item').forEach((el, i) => el.classList.toggle('sel', i === ntSugState.selected));
+    } else if (e.key === 'ArrowUp' && len > 0) {
+      e.preventDefault();
+      ntSugState.selected = ntSugState.selected <= 0 ? len - 1 : ntSugState.selected - 1;
+      const box = document.getElementById('nt-suggest');
+      if (box) box.querySelectorAll('.nt-sug-item').forEach((el, i) => el.classList.toggle('sel', i === ntSugState.selected));
+    } else if (e.key === 'Escape') {
+      if (len > 0) { e.preventDefault(); hideNewTabSuggest(); }
+    } else if (e.key === 'Enter' && ntSugState.selected >= 0 && ntSugState.selected < len) {
+      e.preventDefault();
+      selectNewTabSuggestItem(ntSugState.items[ntSugState.selected]);
+    }
+  });
+
   document.getElementById('nt-engine').onchange = (e) => {
     post('update_settings', { search_engine: e.target.value });
+    if (qEl.value.trim()) requestNewTabSuggest(true);
   };
   document.getElementById('nt-form').onsubmit = (e) => {
     e.preventDefault();
-    const val = document.getElementById('nt-q').value.trim();
-    if (val) post('navigate', { input: val });
+    if (ntSugState.selected >= 0 && ntSugState.selected < ntSugState.items.length) {
+      selectNewTabSuggestItem(ntSugState.items[ntSugState.selected]);
+      return;
+    }
+    const val = qEl.value.trim();
+    if (val) {
+      hideNewTabSuggest();
+      post('navigate', { input: val });
+    }
   };
 
   const grid = document.getElementById('dial-grid');
@@ -2463,6 +2671,8 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
     }
     data = msg;
     render();
+  } else if (msg.type === 'newtab_suggestions') {
+    renderNewTabSuggestions(msg);
   } else if (msg.type === 'local_file_opened') {
     const incomingPath = msg.path || '';
     // Reuse key if this exact local path is already open; otherwise avoid colliding with workspace files!

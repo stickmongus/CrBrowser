@@ -38,6 +38,7 @@ pub struct BatchTranslateOutcome {
 #[derive(Debug)]
 pub struct SuggestOutcome {
     pub seq: u64,
+    pub target_tab_id: Option<u64>,
     pub query: String,
     pub suggestions: Vec<String>,
 }
@@ -420,6 +421,7 @@ pub fn spawn_search_suggest(
     hwnd: HWND,
     msg_id: u32,
     seq: u64,
+    target_tab_id: Option<u64>,
     engine: String,
     query: String,
 ) {
@@ -428,6 +430,7 @@ pub fn spawn_search_suggest(
         let suggestions = fetch_search_suggestions(&engine, &query);
         let boxed = Box::new(SuggestOutcome {
             seq,
+            target_tab_id,
             query,
             suggestions,
         });

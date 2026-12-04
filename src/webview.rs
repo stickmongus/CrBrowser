@@ -5397,6 +5397,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                     app.hwnd.get(),
                     crate::window::WM_APP_SUGGEST_RESULT,
                     seq,
+                    None,
                     engine_name,
                     q.trim().to_string(),
                 );
@@ -5413,7 +5414,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 if st.popup_kind == PopupKind::Omnibox
                     && st.storage.settings.search_suggestions
                     && st.omnibox_query.trim() == q
-                    && q.chars().count() >= 2
+                    && q.len() >= 2
                     && !looks_url
                     && pages::resolve_bang_search(q).is_none()
                     && pages::eval_math_expression(q).is_none()
@@ -5429,6 +5430,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                     app.hwnd.get(),
                     crate::window::WM_APP_SUGGEST_RESULT,
                     seq,
+                    None,
                     engine_name,
                     q.to_string(),
                 );
@@ -6574,6 +6576,67 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
     };
     let action = v["action"].as_str().unwrap_or("");
     match action {
+        "newtab_suggest" => {
+            let q = v["query"].as_str().unwrap_or("");
+            let trimmed = q.trim();
+            let fetch_remote = v["fetch_remote"].as_bool().unwrap_or(true);
+            let (seq, wv_opt, suggest_req, engine_name) = {
+                let mut st = app.state.borrow_mut();
+                st.newtab_suggest_seq = st.newtab_suggest_seq.wrapping_add(1);
+                let seq = st.newtab_suggest_seq;
+                st.newtab_suggest_query = q.to_string();
+                let wv = st.tab_by_id(tab_id).and_then(|t| t.webview.clone());
+                let looks_url = trimmed.contains("://")
+                    || trimmed.starts_with("crbrowser:")
+                    || trimmed.starts_with("about:")
+                    || (!trimmed.contains(' ') && trimmed.contains('.'));
+                let want_remote = fetch_remote
+                    && st.storage.settings.search_suggestions
+                    && trimmed.len() >= 2
+                    && !looks_url
+                    && pages::resolve_bang_search(trimmed).is_none()
+                    && pages::eval_math_expression(trimmed).is_none();
+                let eng = v["engine"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| st.storage.settings.search_engine.clone());
+                (seq, wv, if want_remote { Some(seq) } else { None }, eng)
+            };
+            if let Some(wv) = wv_opt {
+                let payload = build_omnibox_suggestions(app, q, &[]);
+                let msg = json!({
+                    "type": "newtab_suggestions",
+                    "seq": seq,
+                    "query": q,
+                    "items": payload["items"],
+                });
+                if let Ok(s) = serde_json::to_string(&msg) {
+                    let w = to_wide(&s);
+                    unsafe {
+                        let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+                    }
+                }
+            }
+            if let Some(req_seq) = suggest_req {
+                extensions::spawn_search_suggest(
+                    app.hwnd.get(),
+                    crate::window::WM_APP_SUGGEST_RESULT,
+                    req_seq,
+                    Some(tab_id),
+                    engine_name,
+                    trimmed.to_string(),
+                );
+            }
+        }
+        "copy_calc_result" => {
+            if let Some(val) = v["value"].as_str() {
+                app.state
+                    .borrow_mut()
+                    .set_toast(format!("계산 결과 복사됨: {val}"), "success");
+                push_ui_state(app);
+            }
+        }
         "request_data" => {
             let req_route = v["route"].as_str().map(|r| format!("crbrowser://{r}"));
             let target = app.state.borrow().tab_by_id(tab_id).and_then(|t| {
@@ -9509,6 +9572,35 @@ pub fn clear_cache_cookies_on_exit(app: &Rc<BrowserApp>) -> bool {
 
 pub fn handle_suggest_outcome(app: &Rc<BrowserApp>, outcome: extensions::SuggestOutcome) {
     if outcome.suggestions.is_empty() {
+        return;
+    }
+    if let Some(tab_id) = outcome.target_tab_id {
+        let target_opt = {
+            let st = app.state.borrow();
+            if st.newtab_suggest_seq == outcome.seq
+                && st.newtab_suggest_query.trim() == outcome.query
+            {
+                let wv = st.tab_by_id(tab_id).and_then(|t| t.webview.clone());
+                wv.map(|w| (w, st.newtab_suggest_query.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((wv, query)) = target_opt {
+            let payload = build_omnibox_suggestions(app, &query, &outcome.suggestions);
+            let msg = json!({
+                "type": "newtab_suggestions",
+                "seq": outcome.seq,
+                "query": query,
+                "items": payload["items"],
+            });
+            if let Ok(s) = serde_json::to_string(&msg) {
+                let w = to_wide(&s);
+                unsafe {
+                    let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+                }
+            }
+        }
         return;
     }
     let anchor_opt = {
