@@ -278,6 +278,24 @@ fn extract_cdp_json_str<'a>(payload: &'a str, key_pattern: &str) -> Option<&'a s
     Some(&rest[..end])
 }
 
+/// Extracts `request.url` from a CDP `Network.requestWillBeSent` JSON payload without full DOM parsing.
+/// Anchors strictly inside `"request":{` so it never mistakenly captures `initiator.url` (which appears
+/// alphabetically before `"request"` in Chromium CDP payloads).
+fn extract_cdp_request_url(payload: &str) -> Option<&str> {
+    let req_pos = payload.find("\"request\":{")?;
+    let mut slice = &payload[req_pos..];
+    while let Some(idx) = slice.find("\"url\":\"") {
+        let rest = &slice[idx + 7..];
+        let end = rest.find('"')?;
+        let candidate = &rest[..end];
+        if candidate.starts_with("http://") || candidate.starts_with("https://") {
+            return Some(candidate);
+        }
+        slice = &rest[end + 1..];
+    }
+    None
+}
+
 /// Synchronizes `AddScriptToExecuteOnDocumentCreated` / `RemoveScriptToExecuteOnDocumentCreated`
 /// for early cosmetic adblock CSS and YouTube JSON pre-roll stripping on a tab so toggling
 /// Adblock, site whitelist, or YouTube Enhancer takes effect on already-open tabs too.
@@ -435,7 +453,10 @@ fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cdp: bool) {
     let global_ad = app.state.borrow().storage.settings.adblock_enabled;
     for (id, wv, en, host, custom_css) in items {
         sync_tab_adblock_if_changed(app, id, &wv, en);
-        sync_tab_early_scripts(app, id, &wv, global_ad && en, yt_global_on);
+        // Keep early document_start scripts armed on internal pages (e.g. crbrowser://newtab) so
+        // navigating to YouTube/web sites from New Tab never races; only remove on whitelisted external sites.
+        let want_early_ad = global_ad && (host.is_empty() || en);
+        sync_tab_early_scripts(app, id, &wv, want_early_ad, yt_global_on);
         if force_cdp && !host.is_empty() {
             unsafe {
                 if en {
@@ -1497,10 +1518,10 @@ fn configure_content_webview(
             let st = app.state.borrow();
             let s = &st.storage.settings;
             let url = st.tab_by_id(tab_id).map(|t| t.url.clone()).unwrap_or_default();
+            let is_int = pages::is_internal_url(&url) || url.is_empty();
             let host = adblock::extract_host(&url).unwrap_or_default();
             let site_ad = s.adblock_enabled
-                && !pages::is_internal_url(&url)
-                && !adblock::is_host_whitelisted(&host, &s.adblock_whitelist);
+                && (is_int || !adblock::is_host_whitelisted(&host, &s.adblock_whitelist));
             let yt_allowed = !adblock::is_host_whitelisted("youtube.com", &s.adblock_whitelist);
             (site_ad, s.adblock_enabled && s.ext_youtube_enhancer && yt_allowed)
         };
@@ -1538,7 +1559,7 @@ fn configure_content_webview(
                     let payload = take_pwstr(json_raw);
                     if let (Some(req_id), Some(req_url)) = (
                         extract_cdp_json_str(&payload, "\"requestId\":\""),
-                        extract_cdp_json_str(&payload, "\"url\":\""),
+                        extract_cdp_request_url(&payload),
                     ) {
                         if let Some(host) = adblock::extract_host(req_url) {
                             let mut st = app_c.state.borrow_mut();
@@ -1748,15 +1769,16 @@ fn configure_content_webview(
                 apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, is_int);
                 let ad_en = !is_int && should_enable_adblock_for_url(&app_c, &effective_url);
                 sync_tab_adblock_if_changed(&app_c, tab_id, &wv_c, ad_en);
-                let yt_en = {
+                let (early_ad_en, yt_en) = {
                     let st = app_c.state.borrow();
                     let s = &st.storage.settings;
-                    !is_int
-                        && s.adblock_enabled
+                    let early_ad = s.adblock_enabled && (is_int || ad_en);
+                    let yt = s.adblock_enabled
                         && s.ext_youtube_enhancer
-                        && !adblock::is_host_whitelisted("youtube.com", &s.adblock_whitelist)
+                        && !adblock::is_host_whitelisted("youtube.com", &s.adblock_whitelist);
+                    (early_ad, yt)
                 };
-                sync_tab_early_scripts(&app_c, tab_id, &wv_c, ad_en, yt_en);
+                sync_tab_early_scripts(&app_c, tab_id, &wv_c, early_ad_en, yt_en);
                 apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &effective_url);
             }
             push_ui_state(&app_c);
@@ -2301,9 +2323,6 @@ fn configure_content_webview(
                 let _ = args.SetHandled(true);
             }
             let uri = take_pwstr(uri_raw);
-            if uri.is_empty() {
-                return Ok(());
-            }
 
             let allow = {
                 let st = app_c.state.borrow();
@@ -2319,9 +2338,16 @@ fn configure_content_webview(
             };
 
             if allow {
+                // Support empty-URI / about:blank popups (e.g. `window.open('', '_blank')` +
+                // `document.write()` or `<form target="_blank" method="POST">` in Korean payment/auth flows!)
+                let effective_uri = if uri.is_empty() {
+                    "about:blank".to_string()
+                } else {
+                    uri.clone()
+                };
                 let app_redir = {
                     let st = app_c.state.borrow();
-                    if st.app_mode {
+                    if st.app_mode && !uri.is_empty() && !uri.eq_ignore_ascii_case("about:blank") {
                         let cur_host = st
                             .tab_by_id(tab_id)
                             .and_then(|t| adblock::extract_host(&t.url))
@@ -2333,14 +2359,17 @@ fn configure_content_webview(
                     }
                 };
                 match app_redir {
-                    Some(true) => navigate_tab(&app_c, tab_id, &uri),
-                    Some(false) => open_url_in_normal_browser(&app_c, &uri),
+                    Some(true) => navigate_tab(&app_c, tab_id, &effective_uri),
+                    Some(false) => open_url_in_normal_browser(&app_c, &effective_uri),
                     None => {
                         if let Ok(deferral) = unsafe { args.GetDeferral() } {
-                            let normalized_url = pages::to_display_url(&uri);
+                            let normalized_url = pages::to_display_url(&effective_uri);
                             let new_id = {
                                 let mut st = app_c.state.borrow_mut();
                                 let id = st.alloc_tab(normalized_url, String::new(), false);
+                                if let Some(t) = st.tab_by_id_mut(id) {
+                                    t.opener_tab_id = Some(tab_id);
+                                }
                                 if st.right_tab_id.is_some() && st.active_pane == ActivePane::Right {
                                     st.right_tab_id = Some(id);
                                 } else {
@@ -2358,12 +2387,12 @@ fn configure_content_webview(
                             app_c.layout_webviews();
                             app_c.update_window_title();
                             push_ui_state(&app_c);
-                        } else {
+                        } else if !uri.is_empty() {
                             create_tab(&app_c, &uri, "", false, true, false);
                         }
                     }
                 }
-            } else {
+            } else if !uri.is_empty() {
                 {
                     let mut st = app_c.state.borrow_mut();
                     if let Some(tab) = st.tab_by_id_mut(tab_id) {
@@ -3672,7 +3701,11 @@ pub fn close_tab(app: &Rc<BrowserApp>, tab_id: u64) {
             return;
         };
         let tab = st.tabs.remove(idx);
-        if tab.url != "crbrowser://newtab" && !tab.url.is_empty() {
+        let opener_id = tab.opener_tab_id;
+        if tab.url != "crbrowser://newtab"
+            && !tab.url.is_empty()
+            && !tab.url.eq_ignore_ascii_case("about:blank")
+        {
             st.closed_tabs.push(ClosedTab {
                 url: tab.url.clone(),
                 title: tab.title.clone(),
@@ -3684,18 +3717,32 @@ pub fn close_tab(app: &Rc<BrowserApp>, tab_id: u64) {
         }
 
         if st.right_tab_id == Some(tab_id) {
-            st.right_tab_id = None;
-            st.active_pane = ActivePane::Left;
+            // If this was a popup opened from the right split tab, return to its parent tab instead of collapsing split view!
+            let restored_right = opener_id.filter(|&oid| {
+                Some(oid) != st.left_tab_id && st.tabs.iter().any(|t| t.id == oid)
+            });
+            if let Some(oid) = restored_right {
+                st.right_tab_id = Some(oid);
+                st.active_pane = ActivePane::Right;
+            } else {
+                st.right_tab_id = None;
+                st.active_pane = ActivePane::Left;
+            }
         }
         if st.left_tab_id == Some(tab_id) {
-            // Pick nearest tab that isn't currently the right split tab
-            let fallback = st
-                .tabs
-                .get(idx.min(st.tabs.len() - 1))
-                .filter(|t| Some(t.id) != st.right_tab_id)
-                .or_else(|| st.tabs.iter().find(|t| Some(t.id) != st.right_tab_id))
-                .or_else(|| st.tabs.first())
-                .map(|t| t.id);
+            // Prefer returning to the opener parent tab (e.g. after OAuth/payment popup closes),
+            // otherwise pick the nearest tab that isn't currently the right split tab.
+            let opener_fallback = opener_id.filter(|&oid| {
+                Some(oid) != st.right_tab_id && st.tabs.iter().any(|t| t.id == oid)
+            });
+            let fallback = opener_fallback.or_else(|| {
+                st.tabs
+                    .get(idx.min(st.tabs.len() - 1))
+                    .filter(|t| Some(t.id) != st.right_tab_id)
+                    .or_else(|| st.tabs.iter().find(|t| Some(t.id) != st.right_tab_id))
+                    .or_else(|| st.tabs.first())
+                    .map(|t| t.id)
+            });
             st.left_tab_id = fallback;
             if st.left_tab_id == st.right_tab_id {
                 st.right_tab_id = None;
@@ -6754,7 +6801,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             broadcast_internal_pages(app);
         }
         "update_settings" => {
-            let (need_layout, need_vtabs, theme_changed, autofill_changed) = {
+            let (need_layout, need_vtabs, theme_changed, autofill_changed, adblock_changed) = {
                 let mut st = app.state.borrow_mut();
                 let prev_bm = st.storage.settings.show_bookmark_bar;
                 let prev_vtabs = st.storage.settings.vertical_tabs;
@@ -6763,6 +6810,8 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 let prev_force_dark = st.storage.settings.force_dark_web;
                 let prev_autofill = st.storage.settings.autofill_enabled;
                 let prev_pw = st.storage.settings.password_autosave;
+                let prev_ad = st.storage.settings.adblock_enabled;
+                let prev_yt = st.storage.settings.ext_youtube_enhancer;
                 let s = &mut st.storage.settings;
                 if let Some(e) = v["search_engine"].as_str() {
                     s.search_engine = e.to_string();
@@ -6855,9 +6904,11 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     || prev_force_dark != s.force_dark_web;
                 let af_changed =
                     prev_autofill != s.autofill_enabled || prev_pw != s.password_autosave;
+                let ad_changed =
+                    prev_ad != s.adblock_enabled || prev_yt != s.ext_youtube_enhancer;
                 st.storage.save_settings();
                 st.set_toast("설정이 저장되었습니다", "success");
-                (bm_changed, want_vtabs, th_changed, af_changed)
+                (bm_changed, want_vtabs, th_changed, af_changed, ad_changed)
             };
             if need_vtabs {
                 ensure_vtabs_webview(app);
@@ -6871,7 +6922,11 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             if autofill_changed {
                 apply_autofill_settings_to_all_tabs(app);
             }
-            sync_adblock_to_all_tabs(app);
+            if adblock_changed {
+                force_sync_adblock_to_all_tabs(app);
+            } else {
+                sync_adblock_to_all_tabs(app);
+            }
             push_ui_state(app);
             broadcast_internal_pages(app);
         }
@@ -6884,7 +6939,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     .retain(|h| !h.eq_ignore_ascii_case(host));
                 st.storage.save_settings();
             }
-            sync_adblock_to_all_tabs(app);
+            force_sync_adblock_to_all_tabs(app);
             push_ui_state(app);
             broadcast_internal_pages(app);
         }
