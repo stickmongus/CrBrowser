@@ -2312,7 +2312,64 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.6.1 (최신 · 빈 화면·WebView2 엔진 자동 복구 &amp; 안정성 4가지 수정)</h2>
+        <h2>v2.8.4 (최신 · 업데이트 로그 v2.6.2~v2.8.4 전체 동기화)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>업데이트 로그 보강</b>: <code>crbrowser://changelog</code>에 누락되어 있던 <code>v2.6.2</code> ~ <code>v2.8.3</code>까지의 모든 기능·수정 내역을 정리해 반영했습니다.
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.8.3 (주소창·새 탭 한글 자동 추천 · 계산기 복사 · 파일명 검색 버그 4건 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>주소창 한글 입력 중 실시간 자동 추천</b>: 한글 조합 중에도 즉시 추천 검색어(한글 1글자부터)가 표시되며, 방향키·엔터 조합 보호는 그대로 유지<br>
+          • <b>새 탭 검색창 부분 갱신</b>: 백그라운드 데이터 갱신 시 새 탭 전체를 다시 그리지 않고 바로가기·통계·엔진 선택만 갱신해 한글 조합과 커서 유지<br>
+          • <b>주소창 엔터 즉시 닫힘 &amp; 계산기 엔터 복사</b>: 엔터 시 드롭다운을 즉시 닫고, 계산기 항목(<code>= ...</code>) 선택 후 엔터를 누르면 검색 대신 클립보드에 복사<br>
+          • <b>파일명 검색 오인 방지</b>: <code>index.html</code>, <code>package.json</code>, <code>setup.exe</code>, <code>문서.hwp</code> 같은 일반 파일 확장자를 단독 입력해도 접속 오류 대신 기본 검색 엔진으로 정상 검색
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.8.2 (새 탭 중앙 검색창 실시간 자동 추천 지원)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>새 탭 중앙 검색창 자동 추천 드롭다운</b>: 주소창과 동일하게 Google / Naver 실시간 자동완성 추천어, 북마크·방문 기록, Bang 빠른 검색(<code>y</code>/<code>n</code>/<code>g</code>/<code>gh</code>/<code>w</code>/<code>d</code>/<code>m</code>), 즉석 계산기를 새 탭 검색창 아래에도 표시<br>
+          • <b>키보드 탐색 &amp; 엔진 연동</b>: <code>↑</code>/<code>↓</code>, <code>Enter</code>, <code>ESC</code>, 마우스 클릭 및 검색 엔진 드롭다운 변경 시 자동 재추천 지원
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.8.1 (결제/POST 팝업 · 차단 로그 · 유튜브 초기 경합 등 버그 5건 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>빈 팝업(<code>window.open('', '_blank')</code>) &amp; <code>POST</code> 폼 새 창 지원</b>: 국내 결제창(KCP·이니시스·토스), 본인인증, 영수증 인쇄 팝업이 무시되지 않고 <code>about:blank</code> + <code>SetNewWindow()</code>로 정상 동작<br>
+          • <b>방패 팝업 차단 도메인 로그 정확도 수정</b>: CDP <code>Network.requestWillBeSent</code>에서 <code>initiator.url</code> 대신 <code>"request":{</code> 내부의 실제 <code>request.url</code>만 추출<br>
+          • <b>새 탭 → 유튜브 이동 시 초기 광고 차단 경합 제거</b>: 새 탭에서도 전역 <code>document_start</code> 스크립트 등록을 유지해 첫 유튜브 진입부터 놓침 없이 적용<br>
+          • <b>설정 페이지 광고 차단 즉시 동기화 &amp; 팝업 부모 탭 복귀</b>: 설정에서 광고 차단 변경 시 열려 있는 탭의 숨김 CSS를 즉시 반영하고, OAuth/결제 팝업 닫힘 시 <code>opener_tab_id</code>를 따라 원래 부모 탭 및 분할 화면 유지
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.8.0 (소셜 로그인·결제 팝업 연동 · 다운로드 경로 설정 · 파일 드래그 앤 드롭 · 성능 최적화)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>소셜 로그인·본인인증·결제 팝업 <code>window.opener</code> 연동</b>: WebView2 <code>GetDeferral()</code> + <code>SetNewWindow()</code>로 구글·카카오·네이버 로그인 및 결제 팝업이 부모 탭과 정상 통신<br>
+          • <b>다운로드 저장 폴더 변경 &amp; 저장 전 위치 묻기</b>: <code>crbrowser://settings</code> → <b>다운로드</b>에서 기본 저장 폴더 지정(중복 파일명 자동 번호) 및 저장 전 Windows 대화상자 묻기 옵션 추가<br>
+          • <b>로컬 파일 드래그 앤 드롭 열기</b>: 탐색기에서 PDF·이미지·HTML 파일을 브라우저 탭바/툴바/사이드바로 끌어다 놓으면 새 탭에서 즉시 열기<br>
+          • <b>진짜 캐시 무시 강력 새로고침 &amp; 마우스 측면 버튼</b>: <code>Ctrl+Shift+R</code> / <code>Ctrl+F5</code>에 CDP <code>Page.reload(ignoreCache)</code> 연결, <code>WM_XBUTTONUP</code>·<code>WM_APPCOMMAND</code> 뒤로/앞으로 보강<br>
+          • <b>광고 차단기 마감 최적화</b>: 방패 팝업 실시간 상태 반영(<code>허용됨</code> 배지), <code>document_start</code> 스크립트 동적 추가/제거, 0-할당 CDP 문자열 추출로 UI 스레드 경량화
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.7.0 (내장 광고 차단기 대규모 업그레이드 — List-KR · YouTube 사전 차단 · 요소 선택기)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>필터 리스트 자동 구독 &amp; 한국어 광고 강화</b>: <code>List-KR</code>(한국 웹사이트·언론사·커뮤니티 특화, <code>YousList</code> 폴백) + <code>Peter Lowe</code> 필터 자동 다운로드·캐시 및 24시간 자동 갱신, 국내 주요 사이트 맞춤 코스메틱 CSS 주입<br>
+          • <b>YouTube 광고 차단 근본 강화</b>: <code>document_start</code>에서 <code>ytInitialPlayerResponse</code> 및 <code>/youtubei/v1/player</code>·<code>/next</code>·Shorts JSON의 광고 데이터를 재생 전에 제거 + 경고 팝업 자동 해제 + Shorts 스폰서 스킵<br>
+          • <b>요소 선택 차단기 (Element Picker)</b>: 방패 팝업 또는 우클릭 → <b>CrBrowser 도구</b>에서 페이지 요소를 하이라이트·휠/<code>↑↓</code> 범위 조절 후 클릭 한 번으로 영구 숨김 규칙 저장<br>
+          • <b>방패 팝업 차단 도메인 로그 &amp; 사용자 커스텀 규칙</b>: 현재 탭에서 차단된 도메인 목록 확인·1클릭 개별 허용 및 설정 페이지 사용자 도메인/CSS 규칙 관리 추가
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.6.2 (구글 검색 로봇 확인창 HTTP 429 오류 덮어쓰기 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>HTTP 4xx/5xx 페이지 보존</b>: <code>NavigationCompleted</code>에서 <code>HttpStatusCode</code>를 확인해 구글 로봇 확인창(HTTP 429), Cloudflare 확인창(403/503), 사이트 자체 404 페이지를 CrBrowser 오류 화면으로 덮어씌우지 않도록 수정 (실제 연결 오류 <code>HttpStatusCode == 0</code>에만 자체 오류 페이지 표시)<br>
+          • <b>구글 검색 호환성 보강</b>: ClearURLs의 <code>si</code> 파라미터 제거를 YouTube/Spotify로 한정하고 검색 자동완성 User-Agent를 표준 Chromium UA로 정리
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.6.1 (빈 화면·WebView2 엔진 자동 복구 &amp; 안정성 4가지 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>빈 회색/검은 화면 원천 차단 &amp; 자동 복구</b>: WebView2 환경 초기화 실패(업데이트 직후·세션 충돌 등) 시 자동 재시도(최대 3회) 및 안전 복구 모드 폴백을 추가해 빈 화면 고착을 원천 제거<br>
           • <b>WebView2 프로세스 종료 실시간 복구</b>: 브라우저 프로세스(<code>BROWSER_PROCESS_EXITED</code>) 예기치 않은 종료 시 열려 있던 모든 탭을 유지한 채 상단 셸과 탭을 자동 복구하고, 일시적 GPU·서브프레임 재시작은 페이지를 덮어쓰지 않도록 구분 처리 + <code>webview_creating</code> 고착 버그 수정<br>
