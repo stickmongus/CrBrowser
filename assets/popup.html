@@ -952,18 +952,28 @@ function renderShield(s) {
     root.appendChild(sec);
     const list = document.createElement('div');
     list.className = 'blocked-list';
+    const allowedSet = new Set((s.settings.adblock_allowed_domains || []).map(d => d.toLowerCase()));
     for (const [dom, cnt] of act.blocked_domains) {
       const row = document.createElement('div');
       row.className = 'blocked-row';
       row.innerHTML = `<span class="blocked-dom" title="${esc(dom)}">${esc(dom)}</span><span class="blocked-cnt">×${cnt}</span>`;
-      const btn = document.createElement('button');
-      btn.className = 'allow-btn';
-      btn.textContent = '허용';
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        send('allow_blocked_domain', { domain: dom });
-      };
-      row.appendChild(btn);
+      const isAllowed = allowedSet.has(dom.toLowerCase());
+      if (isAllowed) {
+        const tag = document.createElement('span');
+        tag.className = 'pill-status on';
+        tag.style.fontSize = '10px';
+        tag.textContent = '허용됨';
+        row.appendChild(tag);
+      } else {
+        const btn = document.createElement('button');
+        btn.className = 'allow-btn';
+        btn.textContent = '허용';
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          send('allow_blocked_domain', { domain: dom });
+        };
+        row.appendChild(btn);
+      }
       list.appendChild(row);
     }
     root.appendChild(list);

@@ -69,6 +69,8 @@ pub struct Settings {
     pub password_autosave: bool,
     pub clear_on_exit: bool,
     pub confirm_close_multiple_tabs: bool,
+    pub download_dir: String,
+    pub ask_download_location: bool,
 }
 
 impl Default for Settings {
@@ -111,6 +113,8 @@ impl Default for Settings {
             password_autosave: true,
             clear_on_exit: false,
             confirm_close_multiple_tabs: false,
+            download_dir: String::new(),
+            ask_download_location: false,
         }
     }
 }

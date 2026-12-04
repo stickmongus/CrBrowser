@@ -1010,6 +1010,27 @@ function renderSettings() {
       </div>
 
       <div class="panel">
+        <h2>${ic('download', 'ic-md')}<span>다운로드</span></h2>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">기본 다운로드 저장 폴더</div>
+            <div class="row-sub" style="word-break:break-all;">${s.download_dir ? esc(s.download_dir) : '시스템 기본 다운로드 폴더 (Downloads)'}</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button class="btn" id="btn-dl-dir">폴더 변경</button>
+            ${s.download_dir ? `<button class="btn" id="btn-dl-dir-reset">기본값</button>` : ''}
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">다운로드 전 매번 저장 위치 묻기</div>
+            <div class="row-sub">파일을 내려받기 전에 Windows 저장 대화상자를 열어 경로와 파일 이름을 직접 선택합니다</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="s-ask-dl" ${s.ask_download_location?'checked':''}><span class="slider"></span></label>
+        </div>
+      </div>
+
+      <div class="panel">
         <h2>${ic('search', 'ic-md')}<span>주소창 빠른 검색 (Bang) &amp; 즉석 계산기</span></h2>
         <div style="font-size:12.5px;color:var(--muted);line-height:1.8;">
           • <span class="kbd">y 검색어</span> YouTube &nbsp;·&nbsp; <span class="kbd">n 검색어</span> Naver &nbsp;·&nbsp; <span class="kbd">g 검색어</span> Google &nbsp;·&nbsp; <span class="kbd">gh 검색어</span> GitHub &nbsp;·&nbsp; <span class="kbd">w 검색어</span> 위키백과 &nbsp;·&nbsp; <span class="kbd">d 검색어</span> Daum &nbsp;·&nbsp; <span class="kbd">m 장소</span> 네이버 지도<br>
@@ -1130,6 +1151,10 @@ function renderSettings() {
   document.getElementById('s-popup').onchange = (e) => post('update_settings', { popup_blocker_enabled: e.target.checked });
   document.getElementById('s-block-notif').onchange = (e) => post('update_settings', { block_notifications_by_default: e.target.checked });
   document.getElementById('s-https-first').onchange = (e) => post('update_settings', { https_first: e.target.checked });
+  document.getElementById('btn-dl-dir').onclick = () => post('pick_download_folder');
+  const dlResetBtn = document.getElementById('btn-dl-dir-reset');
+  if (dlResetBtn) dlResetBtn.onclick = () => post('update_settings', { download_dir: '' });
+  document.getElementById('s-ask-dl').onchange = (e) => post('update_settings', { ask_download_location: e.target.checked });
   document.getElementById('s-autofill').onchange = (e) => post('update_settings', { autofill_enabled: e.target.checked });
   document.getElementById('s-pw-save').onchange = (e) => post('update_settings', { password_autosave: e.target.checked });
   document.getElementById('s-sleep').onchange = (e) => post('update_settings', { auto_sleep_minutes: Number(e.target.value) });

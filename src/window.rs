@@ -4,7 +4,8 @@ use crate::webview;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Deferral,
+    ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -32,8 +33,8 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    SIGDN_FILESYSPATH,
+    DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, ShellExecuteW,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
@@ -47,9 +48,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEWE, IDYES, MB_ICONWARNING, MB_YESNO, NCCALCSIZE_PARAMS, SMTO_ABORTIFHUNG,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
     SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
-    WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WM_APPCOMMAND, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER,
+    WM_XBUTTONUP, WNDCLASSEXW,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
@@ -326,6 +328,81 @@ pub fn pick_save_pdf_dialog(owner: HWND, default_name: &str) -> Option<std::path
     }
 }
 
+/// Native Windows Save-As dialog for file downloads (supports initial directory & any extension).
+pub fn pick_save_download_dialog(
+    owner: HWND,
+    initial_dir: Option<&std::path::Path>,
+    default_name: &str,
+) -> Option<std::path::PathBuf> {
+    let mut filter: Vec<u16> = Vec::new();
+    filter.extend("모든 파일 (*.*)".encode_utf16());
+    filter.push(0);
+    filter.extend("*.*".encode_utf16());
+    filter.push(0);
+    filter.push(0);
+    let title_w: Vec<u16> = "다른 이름으로 저장"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let init_dir_w: Option<Vec<u16>> = initial_dir.and_then(|d| {
+        if d.is_dir() {
+            Some(
+                d.to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    });
+    let mut file_buf = vec![0u16; 1024];
+    for (i, ch) in default_name.encode_utf16().enumerate() {
+        if i + 1 < file_buf.len() {
+            file_buf[i] = ch;
+        }
+    }
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner.0,
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: init_dir_w
+            .as_ref()
+            .map(|v| v.as_ptr())
+            .unwrap_or(std::ptr::null()),
+        lpstr_title: title_w.as_ptr(),
+        flags: 0x0008_0000 | 0x0000_0002 | 0x0000_0008 | 0x0000_0800,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..len]);
+    if path.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(path))
+    }
+}
+
 /// Modern Windows Explorer Folder Picker (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
 pub fn pick_folder_dialog(owner: HWND, title: &str) -> Option<std::path::PathBuf> {
     unsafe {
@@ -504,6 +581,13 @@ pub enum DeferredAction {
     },
     InstallExtensionFolder,
     InstallExtensionCrxFile,
+    PickDownloadFolder,
+    PromptDownloadSaveAs {
+        args: ICoreWebView2DownloadStartingEventArgs,
+        deferral: ICoreWebView2Deferral,
+        initial_dir: String,
+        default_name: String,
+    },
 }
 
 #[derive(Clone)]
@@ -1830,6 +1914,7 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
         )?;
 
         app.hwnd.set(hwnd);
+        DragAcceptFiles(hwnd, true);
         let dpi = GetDpiForWindow(hwnd);
         app.dpi.set(if dpi > 0 { dpi } else { 96 });
 
@@ -2077,6 +2162,64 @@ unsafe extern "system" fn main_wnd_proc(
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_XBUTTONUP => {
+            let xbtn = (wparam.0 >> 16) & 0xFFFF;
+            if xbtn == 1 {
+                webview::go_back(&app);
+                return LRESULT(1);
+            } else if xbtn == 2 {
+                webview::go_forward(&app);
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_APPCOMMAND => {
+            let cmd = ((lparam.0 as usize) >> 16) & 0x0FFF;
+            match cmd {
+                1 => {
+                    // APPCOMMAND_BROWSER_BACKWARD
+                    webview::go_back(&app);
+                    LRESULT(1)
+                }
+                2 => {
+                    // APPCOMMAND_BROWSER_FORWARD
+                    webview::go_forward(&app);
+                    LRESULT(1)
+                }
+                3 => {
+                    // APPCOMMAND_BROWSER_REFRESH
+                    webview::reload_active(&app);
+                    LRESULT(1)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut paths = Vec::new();
+            for i in 0..count.min(16) {
+                let needed = DragQueryFileW(hdrop, i, None);
+                if needed > 0 {
+                    let mut buf = vec![0u16; needed as usize + 1];
+                    let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if got > 0 {
+                        let s = String::from_utf16_lossy(&buf[..got as usize]);
+                        if !s.is_empty() {
+                            paths.push(std::path::PathBuf::from(s));
+                        }
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !paths.is_empty() && !app.closing.get() {
+                webview::open_dropped_files(&app, paths);
+            }
+            LRESULT(0)
         }
 
         WM_GETMINMAXINFO => {
