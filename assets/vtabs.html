@@ -401,7 +401,18 @@ document.getElementById('vt-list').addEventListener('drop', (e) => {
   }
 });
 
-document.getElementById('vt-q').oninput = (e) => { filterText = e.target.value; render(lastState); };
+const vtq = document.getElementById('vt-q');
+vtq.oninput = (e) => { filterText = e.target.value; render(lastState); };
+vtq.onkeydown = (e) => {
+  if (e.key === 'Escape') {
+    if (vtq.value) {
+      vtq.value = '';
+      filterText = '';
+      render(lastState);
+    }
+    vtq.blur();
+  }
+};
 document.getElementById('btn-new').onclick = () => post({ type: 'new_tab', url: 'crbrowser://newtab' });
 document.getElementById('btn-collapse').onclick = () => post({ type: 'toggle_vertical_tabs_collapse' });
 document.getElementById('btn-horiz').onclick = () => post({ type: 'toggle_vertical_tabs' });

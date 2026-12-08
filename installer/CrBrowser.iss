@@ -1,7 +1,7 @@
 ; CrBrowser 2.0 Installer Script (Inno Setup 6)
 
 #define MyAppName "CrBrowser"
-#define MyAppVersion "2.8.4"
+#define MyAppVersion "2.8.5"
 #define MyAppPublisher "CrBrowser"
 #define MyAppExeName "CrBrowser.exe"
 

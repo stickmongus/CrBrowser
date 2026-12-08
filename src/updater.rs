@@ -8,7 +8,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
     WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -113,6 +114,13 @@ where
             let _ = WinHttpCloseHandle(h_session);
             return Err("WinHttpOpenRequest 실패".to_string());
         }
+
+        let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS.to_le_bytes();
+        let _ = WinHttpSetOption(
+            Some(h_request),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&policy_bytes),
+        );
 
         let headers = if accept_json {
             w!("Accept: application/vnd.github+json\r\n")
@@ -308,18 +316,35 @@ pub fn spawn_download_installer(
                 );
             }
         }) {
-            Ok(bytes) if bytes.len() > 100_000 => {
+            Ok(bytes) if bytes.len() > 100_000 && bytes.starts_with(b"MZ") => {
                 let path = std::env::temp_dir().join(format!("CrBrowser_setup{version}.exe"));
-                match File::create(&path).and_then(|mut f| f.write_all(&bytes)) {
+                let part = std::env::temp_dir().join(format!(
+                    "CrBrowser_setup{version}.{}.part",
+                    std::process::id()
+                ));
+                let write_res = File::create(&part)
+                    .and_then(|mut f| f.write_all(&bytes))
+                    .and_then(|()| {
+                        let _ = std::fs::remove_file(&path);
+                        std::fs::rename(&part, &path)
+                    });
+                match write_res {
                     Ok(()) => UpdateCheckOutcome::DownloadReady {
                         installer_path: path,
                     },
-                    Err(e) => UpdateCheckOutcome::DownloadFailed {
-                        reason: e.to_string(),
-                        fallback_url,
-                    },
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&part);
+                        UpdateCheckOutcome::DownloadFailed {
+                            reason: e.to_string(),
+                            fallback_url,
+                        }
+                    }
                 }
             }
+            Ok(bytes) if bytes.len() > 100_000 => UpdateCheckOutcome::DownloadFailed {
+                reason: "다운로드된 파일이 올바른 Windows 설치 파일이 아닙니다".to_string(),
+                fallback_url,
+            },
             Ok(_) => UpdateCheckOutcome::DownloadFailed {
                 reason: "다운로드된 파일 크기가 비정상입니다".to_string(),
                 fallback_url,

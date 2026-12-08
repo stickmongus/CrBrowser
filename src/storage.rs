@@ -676,18 +676,19 @@ impl Storage {
 
                     if let Some(hpos) = tag_lower.find("href=") {
                         let after = &tag_str[hpos + 5..];
-                        let url_val = if let Some(rest) = after.strip_prefix('"') {
+                        let url_raw = if let Some(rest) = after.strip_prefix('"') {
                             rest.split('"').next().unwrap_or("")
                         } else if let Some(rest) = after.strip_prefix('\'') {
                             rest.split('\'').next().unwrap_or("")
                         } else {
                             after.split_whitespace().next().unwrap_or("")
                         };
+                        let url_val = unescape(url_raw);
                         if (url_val.starts_with("http://") || url_val.starts_with("https://"))
                             && !self.bookmarks.iter().any(|b| b.url == url_val)
                         {
                             let title = if title_raw.is_empty() {
-                                url_val.to_string()
+                                url_val.clone()
                             } else {
                                 unescape(title_raw)
                             };
@@ -700,7 +701,7 @@ impl Storage {
                             self.bookmarks.push(Bookmark {
                                 id: new_id(),
                                 title,
-                                url: url_val.to_string(),
+                                url: url_val,
                                 folder: cur_folder,
                                 created_at: now,
                             });
@@ -719,9 +720,21 @@ impl Storage {
     }
 
     pub fn export_bookmarks_html(&self) -> Result<PathBuf, String> {
-        let dl_dir = std::env::var("USERPROFILE")
-            .map(|p| PathBuf::from(p).join("Downloads"))
-            .unwrap_or_else(|_| std::env::temp_dir());
+        let dl_dir = if !self.settings.download_dir.trim().is_empty() {
+            let custom = PathBuf::from(self.settings.download_dir.trim());
+            let _ = fs::create_dir_all(&custom);
+            if custom.is_dir() {
+                custom
+            } else {
+                std::env::var("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("Downloads"))
+                    .unwrap_or_else(|_| std::env::temp_dir())
+            }
+        } else {
+            std::env::var("USERPROFILE")
+                .map(|p| PathBuf::from(p).join("Downloads"))
+                .unwrap_or_else(|_| std::env::temp_dir())
+        };
         let _ = fs::create_dir_all(&dl_dir);
         let path = dl_dir.join(format!("CrBrowser_bookmarks_{}.html", now_millis()));
         let mut out = String::from(
@@ -1153,9 +1166,24 @@ fn disk_writer() -> &'static std::sync::mpsc::Sender<DiskJob> {
                     }
                 }
                 for (path, json) in pending {
-                    let tmp = path.with_extension("json.tmp");
+                    let pid = std::process::id();
+                    let tmp_ext = format!("json.{pid}.tmp");
+                    let tmp = path.with_extension(&tmp_ext);
                     if fs::write(&tmp, &json).is_ok() {
-                        let _ = fs::rename(&tmp, &path);
+                        let mut renamed = false;
+                        for attempt in 0..3 {
+                            if fs::rename(&tmp, &path).is_ok() {
+                                renamed = true;
+                                break;
+                            }
+                            if attempt < 2 {
+                                std::thread::sleep(std::time::Duration::from_millis(15));
+                            }
+                        }
+                        if !renamed {
+                            let _ = fs::write(&path, &json);
+                            let _ = fs::remove_file(&tmp);
+                        }
                     } else {
                         let _ = fs::write(&path, &json);
                     }

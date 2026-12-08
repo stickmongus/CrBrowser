@@ -135,6 +135,14 @@ fn run_with_timeout(
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
+                    let pid = child.id();
+                    let _ = Command::new("taskkill.exe")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                     let _ = child.kill();
                     let _ = child.wait();
                     break -1;
@@ -346,6 +354,7 @@ fn execute_source(
                 run.arg("-u")
                     .arg(&src_path)
                     .env("PYTHONIOENCODING", "utf-8")
+                    .env("PYTHONUTF8", "1")
                     .current_dir(&run_cwd);
                 match run_with_timeout(run, Duration::from_secs(12), stdin_opt) {
                     Ok((ec, out, err, to)) => {

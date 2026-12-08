@@ -1437,22 +1437,31 @@ function sendOmniQuery() {
   }
 }
 
-// Find Bar (IME-safe)
+// Find Bar (IME-safe + live Hangul highlighting)
 const findInput = $('find-input');
 let findComposing = false;
+let lastFindSent = '';
 findInput.addEventListener('compositionstart', () => { findComposing = true; });
 findInput.addEventListener('compositionend', () => {
   findComposing = false;
-  post({ type: 'find_query', query: findInput.value, backward: false });
+  if (findInput.value !== lastFindSent) {
+    lastFindSent = findInput.value;
+    post({ type: 'find_query', query: findInput.value, backward: false });
+  }
 });
 findInput.addEventListener('input', () => {
-  if (!findComposing) post({ type: 'find_query', query: findInput.value, backward: false });
+  if (findInput.value !== lastFindSent) {
+    lastFindSent = findInput.value;
+    post({ type: 'find_query', query: findInput.value, backward: false });
+  }
 });
 findInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !findComposing) {
     e.preventDefault();
+    lastFindSent = findInput.value;
     post({ type: 'find_query', query: findInput.value, backward: e.shiftKey });
   } else if (e.key === 'Escape') {
+    lastFindSent = '';
     post({ type: 'find_close' });
   }
 });

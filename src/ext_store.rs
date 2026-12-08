@@ -198,10 +198,14 @@ pub fn extract_crx_or_zip_to_dir(bytes: &[u8], dest_dir: &Path) -> Result<PathBu
     match status {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
+            let _ = fs::remove_dir_all(dest_dir);
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(format!("압축 해제 실패: {err}"));
         }
-        Err(e) => return Err(format!("tar.exe 실행 실패: {e}")),
+        Err(e) => {
+            let _ = fs::remove_dir_all(dest_dir);
+            return Err(format!("tar.exe 실행 실패: {e}"));
+        }
     }
 
     // Locate manifest.json (either at root or one nested folder deep)
@@ -216,6 +220,7 @@ pub fn extract_crx_or_zip_to_dir(bytes: &[u8], dest_dir: &Path) -> Result<PathBu
             }
         }
     }
+    let _ = fs::remove_dir_all(dest_dir);
     Err("압축 해제된 패키지에 manifest.json이 없습니다".to_string())
 }
 
@@ -378,7 +383,7 @@ pub fn spawn_install_from_store(
     let hwnd_raw = hwnd.0 as isize;
     std::thread::spawn(move || {
         let crx_url = format!(
-            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.6778.205&acceptformat=crx2,crx3&x=id%3D{ext_id}%26uc"
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=136.0.7103.93&acceptformat=crx2,crx3&x=id%3D{ext_id}%26uc"
         );
         let result = winhttp_get_follow(&crx_url, 6).and_then(|bytes| {
             if bytes.is_empty() {

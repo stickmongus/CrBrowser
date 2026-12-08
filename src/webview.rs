@@ -2450,6 +2450,9 @@ fn configure_content_webview(
                 }
             } else if !custom_dir.is_empty() {
                 let dir_path = std::path::Path::new(&custom_dir);
+                if !dir_path.is_dir() {
+                    let _ = std::fs::create_dir_all(dir_path);
+                }
                 if dir_path.is_dir() {
                     let target = unique_download_path(dir_path, &default_name);
                     let target_w = to_wide(&target.to_string_lossy());
@@ -3603,6 +3606,7 @@ pub fn focus_active_content_or_chrome(app: &BrowserApp) {
 
 pub fn activate_tab(app: &Rc<BrowserApp>, tab_id: u64) {
     app.hide_popup();
+    let prev_focused = app.state.borrow().focused_tab_id();
     {
         let mut st = app.state.borrow_mut();
         if st.tab_by_id(tab_id).is_none() {
@@ -3621,7 +3625,7 @@ pub fn activate_tab(app: &Rc<BrowserApp>, tab_id: u64) {
         if let Some(t) = st.tab_by_id_mut(tab_id) {
             t.last_active_ms = now_millis();
         }
-        if st.find_open {
+        if st.find_open && prev_focused != Some(tab_id) {
             st.find_current = 0;
             st.find_total = 0;
         }
@@ -3645,6 +3649,19 @@ pub fn activate_tab(app: &Rc<BrowserApp>, tab_id: u64) {
     app.layout_webviews();
     app.update_window_title();
     push_ui_state(app);
+    if prev_focused != Some(tab_id) {
+        let rerun_find = {
+            let st = app.state.borrow();
+            if st.find_open && !st.find_query.is_empty() {
+                Some(st.find_query.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(q) = rerun_find {
+            run_find_in_page(app, &q, false);
+        }
+    }
 }
 
 pub fn close_tab(app: &Rc<BrowserApp>, tab_id: u64) {
@@ -4792,13 +4809,34 @@ fn run_find_in_page(app: &Rc<BrowserApp>, query: &str, backward: bool) {
   const stale = !state || state.q !== ql || !state.ranges.every(r => r.startContainer && r.startContainer.isConnected);
   if (stale) {{
     const ranges = [];
+    const visCache = new WeakMap();
+    const isVisibleEl = (el) => {{
+      if (!el) return false;
+      if (visCache.has(el)) return visCache.get(el);
+      let ok = true;
+      try {{
+        if (el.closest('[hidden],template,script,style,noscript,textarea')) {{
+          ok = false;
+        }} else if (el.getClientRects().length === 0) {{
+          ok = false;
+        }} else {{
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') {{
+            ok = false;
+          }}
+        }}
+      }} catch {{}}
+      visCache.set(el, ok);
+      return ok;
+    }};
     const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, {{
       acceptNode(node) {{
         const p = node.parentElement;
         if (!p) return NodeFilter.FILTER_REJECT;
         const tag = p.tagName;
-        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEXTAREA') return NodeFilter.FILTER_REJECT;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE' || tag === 'TEXTAREA') return NodeFilter.FILTER_REJECT;
         if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        if (!isVisibleEl(p)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }}
     }});
@@ -4811,8 +4849,11 @@ fn run_find_in_page(app: &Rc<BrowserApp>, query: &str, backward: bool) {
           const r = document.createRange();
           r.setStart(n, idx);
           r.setEnd(n, idx + ql.length);
-          ranges.push(r);
-          if (ranges.length >= 1500) break;
+          const rects = r.getClientRects();
+          if (rects.length > 0 && (rects[0].width > 0 || rects[0].height > 0)) {{
+            ranges.push(r);
+            if (ranges.length >= 1500) break;
+          }}
         }} catch {{}}
         idx += ql.length;
       }}
@@ -4837,8 +4878,29 @@ fn run_find_in_page(app: &Rc<BrowserApp>, query: &str, backward: bool) {
   const act = state.ranges[state.idx];
   CSS.highlights.set('cr-find-active', new Highlight(act));
   try {{
-    const el = act.startContainer.parentElement;
-    if (el && el.scrollIntoView) el.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'smooth' }});
+    const rect = act.getBoundingClientRect();
+    if (rect && (rect.width > 0 || rect.height > 0)) {{
+      let handled = false;
+      let sc = act.startContainer.parentElement;
+      while (sc && sc !== document.body && sc !== document.documentElement) {{
+        const cs = getComputedStyle(sc);
+        if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && sc.scrollHeight > sc.clientHeight + 2) {{
+          const sr = sc.getBoundingClientRect();
+          if (rect.top < sr.top + 24 || rect.bottom > sr.bottom - 24) {{
+            sc.scrollTop += rect.top - sr.top - sr.height / 2 + rect.height / 2;
+          }}
+          handled = true;
+          break;
+        }}
+        sc = sc.parentElement;
+      }}
+      if (!handled && (rect.top < 48 || rect.bottom > window.innerHeight - 48)) {{
+        window.scrollBy({{ top: rect.top - window.innerHeight / 2 + rect.height / 2, left: 0, behavior: 'smooth' }});
+      }}
+    }} else {{
+      const el = act.startContainer.parentElement;
+      if (el && el.scrollIntoView) el.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'smooth' }});
+    }}
   }} catch {{}}
   report(state.idx + 1, tot);
 }})();"##
