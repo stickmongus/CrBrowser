@@ -91,13 +91,48 @@ pub const BLOCKED_DOMAINS: &[&str] = &[
     "liftoff.io",
     "moloco.com",
     "pangle-global.com",
+    "pangleglobal.com",
+    "ironsource.mobi",
     "branch.io",
+    "bnc.lt",
     "appsflyer.com",
     "adjust.com",
     "kochava.com",
     "onesignal.com",
     "singular.net",
     "tenjin.io",
+    "rudderstack.com",
+    "tagmanager.google.com",
+    "dai.google.com",
+    "prd.jwpltx.com",
+    "mineralt.io",
+    "ads.snapchat.com",
+    "ads.x.com",
+    "ads.huawei.com",
+    "xp.apple.com",
+    "us.ibs.lgappstv.com",
+    "ngfts.lge.com",
+    "settings-win.data.microsoft.com",
+    "vortex-win.data.microsoft.com",
+    "amoeba.web.roku.com",
+    "tvinteractive.tv",
+    "cdn.dynamicyield.com",
+    "click.mailchimp.com",
+    "static.klaviyo.com",
+    "a.klaviyo.com",
+    // Consent Management Platform (CMP) cookie banner & tracking endpoints
+    "cdn.cookielaw.org",
+    "geolocation.onetrust.com",
+    "privacyportal.onetrust.com",
+    "consent.cookiebot.com",
+    "consentcdn.cookiebot.com",
+    "cookiebot.com",
+    "consent.trustarc.com",
+    "sdk.privacy-center.org",
+    "cdn.privacy-mgmt.com",
+    "app.usercentrics.eu",
+    "cmp.usercentrics.eu",
+    "cmp.osano.com",
     // Social Trackers (Meta, X/Twitter, TikTok, LinkedIn, Pinterest, Reddit, Snapchat)
     "an.facebook.com",
     "pixel.facebook.com",
@@ -535,6 +570,21 @@ pub const BLOCKED_URL_FRAGMENTS: &[&str] = &[
     "youtube.com/pagead/",
     "youtube.com/ptracking",
     "doubleclick.net/pagead",
+    "vk.com/rtrg",
+];
+
+/// Third-party-only built-in tracker rules: blocked when embedded on OTHER websites (`$3p`),
+/// while keeping first-party usage (and listed parent sites) 100% functional!
+const BUILTIN_THIRD_PARTY_DOMAINS: &[(&str, &[&str])] = &[
+    ("s.youtube.com", &["youtube.com", "youtu.be"]),
+    ("redirector.googlevideo.com", &["youtube.com", "youtu.be"]),
+    ("graph.facebook.com", &["facebook.com", "instagram.com", "messenger.com", "meta.com"]),
+    ("graph.instagram.com", &["instagram.com", "facebook.com", "meta.com"]),
+    ("i.instagram.com", &["instagram.com", "facebook.com", "meta.com"]),
+    ("widgets.pinterest.com", &["pinterest.com"]),
+    ("list-manage.com", &["mailchimp.com", "list-manage.com"]),
+    ("widget.intercom.io", &["intercom.com", "intercom.io"]),
+    ("clientstream.launchdarkly.com", &["launchdarkly.com"]),
 ];
 
 /// Exact root domains that external filter lists are never allowed to block wholesale.
@@ -881,6 +931,7 @@ pub struct AdblockStats {
     pub list_kr_rules: usize,
     pub peter_lowe_rules: usize,
     pub hagezi_rules: usize,
+    pub cookie_rules: usize,
 }
 
 #[derive(Debug)]
@@ -1336,6 +1387,21 @@ impl AdblockEngine {
         }
 
         let mut domain_block_rules: HashMap<String, Vec<NetRule>> = HashMap::new();
+        for &(dom, excludes) in BUILTIN_THIRD_PARTY_DOMAINS {
+            let norm = normalize_domain(dom);
+            if !norm.is_empty() {
+                domain_block_rules.entry(norm).or_default().push(NetRule {
+                    pattern: String::new(),
+                    anchor_start: true,
+                    anchor_end: false,
+                    types: TYPE_ALL,
+                    third_party: Some(true),
+                    include_domains: Vec::new(),
+                    exclude_domains: excludes.iter().map(|s| (*s).to_string()).collect(),
+                    important: false,
+                });
+            }
+        }
         let mut domain_allow_rules: HashMap<String, Vec<NetRule>> = HashMap::new();
         let mut pattern_block_pool: Vec<NetRule> = Vec::new();
         let mut pattern_block_index: HashMap<String, Vec<u32>> = HashMap::new();
@@ -1389,6 +1455,7 @@ impl AdblockEngine {
         let mut list_kr_rules = 0usize;
         let mut peter_lowe_rules = 0usize;
         let mut hagezi_rules = 0usize;
+        let mut cookie_rules = 0usize;
 
         let mut merge_parsed = |parsed: ParsedFilterList, target_generic: Option<&mut Vec<String>>| {
             for d in parsed.pure_block_domains {
@@ -1461,10 +1528,16 @@ impl AdblockEngine {
                 peter_lowe_rules = parsed.total_accepted();
                 merge_parsed(parsed, None);
             }
-            // 5. HaGeZi Multi Light / AdGuard DNS (comprehensive ad, tracker & telemetry host list)
+            // 5. HaGeZi Multi Normal / AdGuard DNS (comprehensive ad, tracker & telemetry host list)
             if let Ok(text) = fs::read_to_string(dir.join("hagezi_light.txt")) {
                 let parsed = parse_abp_filter_list(&text);
                 hagezi_rules = parsed.total_accepted();
+                merge_parsed(parsed, None);
+            }
+            // 6. Fanboy's Cookie Monster / AdGuard Cookie Notices (CMP & cookie banner network + cosmetic)
+            if let Ok(text) = fs::read_to_string(dir.join("cookie_list.txt")) {
+                let parsed = parse_abp_filter_list(&text);
+                cookie_rules = parsed.total_accepted();
                 merge_parsed(parsed, None);
             }
         }
@@ -1569,6 +1642,7 @@ impl AdblockEngine {
             list_kr_rules,
             peter_lowe_rules,
             hagezi_rules,
+            cookie_rules,
         };
 
         Self {
@@ -1785,6 +1859,7 @@ pub fn needs_initial_download(cache_dir: &Path) -> bool {
         || !cache_dir.join("easyprivacy.txt").is_file()
         || !cache_dir.join("list_kr.txt").is_file()
         || !cache_dir.join("hagezi_light.txt").is_file()
+        || !cache_dir.join("cookie_list.txt").is_file()
 }
 
 fn is_protected_root(domain: &str) -> bool {
@@ -2501,7 +2576,7 @@ pub fn spawn_filter_list_update(
     std::thread::spawn(move || {
         let _ = fs::create_dir_all(&cache_dir);
 
-        let (el_text, ep_text, kr_text, pl_text, hz_text) = std::thread::scope(|s| {
+        let (el_text, ep_text, kr_text, pl_text, hz_text, ck_text) = std::thread::scope(|s| {
             let t_el = s.spawn(|| {
                 winhttp_fetch_text("easylist.to", "/easylist/easylist.txt")
                     .filter(|t| t.len() > 200_000)
@@ -2566,12 +2641,24 @@ pub fn spawn_filter_list_update(
                     .filter(|t| t.len() > 100_000)
                 })
             });
+            let t_ck = s.spawn(|| {
+                winhttp_fetch_text("secure.fanboy.co.nz", "/fanboy-cookiemonster.txt")
+                    .filter(|t| t.len() > 50_000)
+                    .or_else(|| {
+                        winhttp_fetch_text(
+                            "filters.adtidy.org",
+                            "/extension/chromium/filters/18.txt",
+                        )
+                        .filter(|t| t.len() > 50_000)
+                    })
+            });
             (
                 t_el.join().ok().flatten(),
                 t_ep.join().ok().flatten(),
                 t_kr.join().ok().flatten(),
                 t_pl.join().ok().flatten(),
                 t_hz.join().ok().flatten(),
+                t_ck.join().ok().flatten(),
             )
         });
 
@@ -2599,6 +2686,11 @@ pub fn spawn_filter_list_update(
         if let Some(txt) = hz_text {
             if fs::write(cache_dir.join("hagezi_light.txt"), txt.as_bytes()).is_ok() {
                 updated_lists.push("HaGeZi");
+            }
+        }
+        if let Some(txt) = ck_text {
+            if fs::write(cache_dir.join("cookie_list.txt"), txt.as_bytes()).is_ok() {
+                updated_lists.push("CookieList");
             }
         }
 
