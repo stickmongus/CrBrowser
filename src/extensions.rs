@@ -615,21 +615,65 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
   if (window.__crYtEarlyInstalled) return;
   window.__crYtEarlyInstalled = true;
 
+  function isAdItem(it) {
+    if (!it || typeof it !== 'object') return false;
+    if (it.adSlotRenderer || it.promotedSparklesWebRenderer || it.inFeedAdLayoutRenderer
+      || it.statementBannerRenderer || it.primetimePromoRenderer || it.bannerPromoRenderer) {
+      return true;
+    }
+    if (it.richItemRenderer && it.richItemRenderer.content) {
+      const c = it.richItemRenderer.content;
+      if (c.adSlotRenderer || c.promotedSparklesWebRenderer || c.displayAdRenderer) return true;
+    }
+    return false;
+  }
+
   function cleanAds(obj) {
     if (!obj || typeof obj !== 'object') return obj;
     try {
       if ('adPlacements' in obj) obj.adPlacements = [];
       if ('playerAds' in obj) obj.playerAds = [];
       if ('adSlots' in obj) obj.adSlots = [];
+      if ('adBreakHeartbeatParams' in obj) delete obj.adBreakHeartbeatParams;
+      if (obj.auxiliaryUi && obj.auxiliaryUi.messageRenderers) {
+        delete obj.auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel;
+        delete obj.auxiliaryUi.messageRenderers.enforcementMessageViewModel;
+      }
       if (obj.playerResponse && typeof obj.playerResponse === 'object') {
         cleanAds(obj.playerResponse);
       }
       if (Array.isArray(obj.onResponseReceivedEndpoints)) {
         for (const ep of obj.onResponseReceivedEndpoints) {
           if (ep && ep.appendContinuationItemsAction && Array.isArray(ep.appendContinuationItemsAction.continuationItems)) {
-            ep.appendContinuationItemsAction.continuationItems = ep.appendContinuationItemsAction.continuationItems.filter(
-              (it) => !(it && (it.adSlotRenderer || (it.richItemRenderer && it.richItemRenderer.content && it.richItemRenderer.content.adSlotRenderer)))
-            );
+            ep.appendContinuationItemsAction.continuationItems = ep.appendContinuationItemsAction.continuationItems.filter((it) => !isAdItem(it));
+          }
+        }
+      }
+      if (Array.isArray(obj.onResponseReceivedActions)) {
+        for (const act of obj.onResponseReceivedActions) {
+          if (act && act.appendContinuationItemsAction && Array.isArray(act.appendContinuationItemsAction.continuationItems)) {
+            act.appendContinuationItemsAction.continuationItems = act.appendContinuationItemsAction.continuationItems.filter((it) => !isAdItem(it));
+          }
+        }
+      }
+      // Strip feed/search/home ad slots from ytInitialData / browse / search
+      const tabs = obj.contents && obj.contents.twoColumnBrowseResultsRenderer && obj.contents.twoColumnBrowseResultsRenderer.tabs;
+      if (Array.isArray(tabs)) {
+        for (const tb of tabs) {
+          const grid = tb && tb.tabRenderer && tb.tabRenderer.content && tb.tabRenderer.content.richGridRenderer;
+          if (grid && Array.isArray(grid.contents)) {
+            grid.contents = grid.contents.filter((it) => !isAdItem(it));
+          }
+        }
+      }
+      const secList = obj.contents && obj.contents.twoColumnSearchResultsRenderer
+        && obj.contents.twoColumnSearchResultsRenderer.primaryContents
+        && obj.contents.twoColumnSearchResultsRenderer.primaryContents.sectionListRenderer;
+      if (secList && Array.isArray(secList.contents)) {
+        for (const sec of secList.contents) {
+          const items = sec && sec.itemSectionRenderer && sec.itemSectionRenderer.contents;
+          if (Array.isArray(items)) {
+            sec.itemSectionRenderer.contents = items.filter((it) => !isAdItem(it));
           }
         }
       }
@@ -637,7 +681,7 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
     return obj;
   }
 
-  // 1. Intercept window.ytInitialPlayerResponse assignment at document_start
+  // 1. Intercept window.ytInitialPlayerResponse & window.ytInitialData at document_start
   try {
     let currentPr = cleanAds(window.ytInitialPlayerResponse);
     Object.defineProperty(window, 'ytInitialPlayerResponse', {
@@ -646,12 +690,22 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
       set(val) { currentPr = cleanAds(val); },
     });
   } catch {}
+  try {
+    let currentData = cleanAds(window.ytInitialData);
+    Object.defineProperty(window, 'ytInitialData', {
+      configurable: true,
+      get() { return currentData; },
+      set(val) { currentData = cleanAds(val); },
+    });
+  } catch {}
 
   const isTargetYtApi = (url) => {
     if (!url) return false;
     const s = String(url);
     return s.includes('/youtubei/v1/player')
       || s.includes('/youtubei/v1/next')
+      || s.includes('/youtubei/v1/browse')
+      || s.includes('/youtubei/v1/search')
       || s.includes('/youtubei/v1/reel/reel_item_watch');
   };
 

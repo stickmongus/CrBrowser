@@ -883,9 +883,15 @@ function renderShield(s) {
   const act = s.active;
   const host = act?.host || '내부 페이지';
   const stats = s.adblock_stats || {};
-  const ruleSummary = stats.network_domains
-    ? `네트워크 ${stats.network_domains.toLocaleString()} · 코스메틱 ${(stats.cosmetic_rules || 0).toLocaleString()}`
+  const netCnt = stats.network_rules || stats.network_domains || 0;
+  const ruleSummary = netCnt
+    ? `네트워크 ${netCnt.toLocaleString()} · 코스메틱 ${(stats.cosmetic_rules || 0).toLocaleString()}`
     : '내장 필터 활성';
+  const listBadge = s.adblock_updating
+    ? '필터 갱신 중...'
+    : ((stats.easylist_rules || 0) > 0 && (stats.list_kr_rules || 0) > 0)
+      ? 'EasyList + List-KR'
+      : (stats.list_kr_rules > 0 ? 'List-KR 활성' : '기본 필터');
 
   root.innerHTML = `
     <div class="card-head">
@@ -893,7 +899,7 @@ function renderShield(s) {
         <div class="card-title">${svg('shield')}<span>CrBrowser 사이트 보호</span></div>
         <div class="card-sub">${esc(host)}</div>
       </div>
-      <span style="font-size:10.5px;color:var(--muted);">${s.adblock_updating ? '필터 갱신 중...' : (stats.list_kr_rules > 0 ? 'List-KR 활성' : '기본 필터')}</span>
+      <span style="font-size:10.5px;color:var(--muted);">${listBadge}</span>
     </div>
     <div class="stat-box">
       <div>

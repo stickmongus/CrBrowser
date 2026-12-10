@@ -51,6 +51,13 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
     COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE, COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler,
@@ -60,7 +67,7 @@ use webview2_com::{
     ContainsFullScreenElementChangedEventHandler, ContextMenuRequestedEventHandler,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
-    DOMContentLoadedEventHandler, DevToolsProtocolEventReceivedEventHandler,
+    DOMContentLoadedEventHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
     FaviconChangedEventHandler, FocusChangedEventHandler, GetCookiesCompletedHandler,
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
@@ -69,7 +76,8 @@ use webview2_com::{
     ProcessFailedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
     ProfileGetBrowserExtensionsCompletedHandler, SourceChangedEventHandler,
     StateChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
-    WindowCloseRequestedEventHandler, ZoomFactorChangedEventHandler,
+    WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
+    ZoomFactorChangedEventHandler,
 };
 use windows::core::{s, w, Interface, PCWSTR, PWSTR};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -213,26 +221,6 @@ fn apply_content_color_scheme(
     }
 }
 
-fn sync_tab_adblock_cdp(wv: &ICoreWebView2, enabled: bool) {
-    unsafe {
-        if enabled {
-            let _ = wv.CallDevToolsProtocolMethod(w!("Network.enable"), w!("{}"), None);
-            let blocked_w = adblock::cdp_blocked_urls_json_wide();
-            let _ = wv.CallDevToolsProtocolMethod(
-                w!("Network.setBlockedURLs"),
-                PCWSTR(blocked_w.as_ptr()),
-                None,
-            );
-        } else {
-            let _ = wv.CallDevToolsProtocolMethod(
-                w!("Network.setBlockedURLs"),
-                w!(r#"{"urls":[]}"#),
-                None,
-            );
-        }
-    }
-}
-
 fn should_enable_adblock_for_url(app: &BrowserApp, url: &str) -> bool {
     let st = app.state.borrow();
     if !st.storage.settings.adblock_enabled {
@@ -247,53 +235,6 @@ fn should_enable_adblock_for_url(app: &BrowserApp, url: &str) -> bool {
         }
     }
     true
-}
-
-fn sync_tab_adblock_if_changed(app: &BrowserApp, tab_id: u64, wv: &ICoreWebView2, desired: bool) {
-    let changed = {
-        let mut st = app.state.borrow_mut();
-        if let Some(tab) = st.tab_by_id_mut(tab_id) {
-            if tab.cdp_adblock_active == Some(desired) {
-                false
-            } else {
-                tab.cdp_adblock_active = Some(desired);
-                true
-            }
-        } else {
-            false
-        }
-    };
-    if changed {
-        sync_tab_adblock_cdp(wv, desired);
-    }
-}
-
-/// Fast zero-allocation extractor for a simple JSON string field (e.g. `"requestId"` or `"url"`)
-/// inside high-frequency CDP `Network.*` payloads, avoiding full `serde_json::Value` DOM parsing
-/// on the UI thread for every subresource.
-fn extract_cdp_json_str<'a>(payload: &'a str, key_pattern: &str) -> Option<&'a str> {
-    let idx = payload.find(key_pattern)?;
-    let rest = &payload[idx + key_pattern.len()..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
-}
-
-/// Extracts `request.url` from a CDP `Network.requestWillBeSent` JSON payload without full DOM parsing.
-/// Anchors strictly inside `"request":{` so it never mistakenly captures `initiator.url` (which appears
-/// alphabetically before `"request"` in Chromium CDP payloads).
-fn extract_cdp_request_url(payload: &str) -> Option<&str> {
-    let req_pos = payload.find("\"request\":{")?;
-    let mut slice = &payload[req_pos..];
-    while let Some(idx) = slice.find("\"url\":\"") {
-        let rest = &slice[idx + 7..];
-        let end = rest.find('"')?;
-        let candidate = &rest[..end];
-        if candidate.starts_with("http://") || candidate.starts_with("https://") {
-            return Some(candidate);
-        }
-        slice = &rest[end + 1..];
-    }
-    None
 }
 
 /// Synchronizes `AddScriptToExecuteOnDocumentCreated` / `RemoveScriptToExecuteOnDocumentCreated`
@@ -423,9 +364,9 @@ fn force_sync_adblock_to_all_tabs(app: &Rc<BrowserApp>) {
     sync_adblock_to_all_tabs_inner(app, true);
 }
 
-fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cdp: bool) {
+fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cosmetic: bool) {
     let (items, yt_global_on) = {
-        let mut st = app.state.borrow_mut();
+        let st = app.state.borrow();
         let enabled_global = st.storage.settings.adblock_enabled;
         let wl = st.storage.settings.adblock_whitelist.clone();
         let custom_css = st.storage.settings.adblock_custom_cosmetic.clone();
@@ -434,7 +375,7 @@ fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cdp: bool) {
             && !adblock::is_host_whitelisted("youtube.com", &wl);
         let items: Vec<(u64, ICoreWebView2, bool, String, Vec<String>)> = st
             .tabs
-            .iter_mut()
+            .iter()
             .filter_map(|t| {
                 let wv = t.webview.clone()?;
                 let host = adblock::extract_host(&t.url).unwrap_or_default();
@@ -442,9 +383,6 @@ fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cdp: bool) {
                     && !t.url.is_empty()
                     && !pages::is_internal_url(&t.url)
                     && !adblock::is_host_whitelisted(&host, &wl);
-                if force_cdp {
-                    t.cdp_adblock_active = None;
-                }
                 Some((t.id, wv, en, host, custom_css.clone()))
             })
             .collect();
@@ -452,19 +390,18 @@ fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cdp: bool) {
     };
     let global_ad = app.state.borrow().storage.settings.adblock_enabled;
     for (id, wv, en, host, custom_css) in items {
-        sync_tab_adblock_if_changed(app, id, &wv, en);
         // Keep early document_start scripts armed on internal pages (e.g. crbrowser://newtab) so
         // navigating to YouTube/web sites from New Tab never races; only remove on whitelisted external sites.
         let want_early_ad = global_ad && (host.is_empty() || en);
         sync_tab_early_scripts(app, id, &wv, want_early_ad, yt_global_on);
-        if force_cdp && !host.is_empty() {
+        if force_cosmetic && !host.is_empty() {
             unsafe {
                 if en {
                     let js = adblock::cosmetic_script_for_host(&host, &custom_css);
                     let js_w = to_wide(&js);
                     let _ = wv.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
                 } else {
-                    let rm = w!("document.getElementById('__cbrowser_adblock_css')?.remove();");
+                    let rm = w!("document.getElementById('__cbrowser_adblock_css')?.remove();if(window.__crAdObserver){window.__crAdObserver.disconnect();delete window.__crAdObserver;}");
                     let _ = wv.ExecuteScript(rm, None);
                 }
             }
@@ -483,7 +420,10 @@ fn trigger_adblock_list_update(app: &BrowserApp, show_start_toast: bool) {
         }
         st.adblock_updating = true;
         if show_start_toast {
-            st.set_toast("List-KR · Peter Lowe 광고 필터를 업데이트하는 중...", "info");
+            st.set_toast(
+                "EasyList · EasyPrivacy · List-KR · Peter Lowe 광고 필터를 업데이트하는 중...",
+                "info",
+            );
         }
         (
             st.storage.adblock_cache_dir(),
@@ -514,7 +454,9 @@ fn maybe_auto_update_adblock_lists(app: &BrowserApp) {
             let now = now_millis();
             let last = st.storage.settings.adblock_last_updated_ms;
             let day_ms: u64 = 24 * 60 * 60 * 1000;
-            last == 0 || now.saturating_sub(last) >= day_ms
+            last == 0
+                || now.saturating_sub(last) >= day_ms
+                || adblock::needs_initial_download(&st.storage.adblock_cache_dir())
         }
     };
     if should_update {
@@ -883,7 +825,6 @@ fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
             t.controller = None;
             t.webview = None;
             t.webview_creating = false;
-            t.cdp_adblock_active = None;
             t.early_adblock_script_id = None;
             t.early_adblock_desired = false;
             t.early_yt_script_id = None;
@@ -1532,100 +1473,187 @@ fn configure_content_webview(
         sync_browser_extensions_from_profile(app);
     }
 
-    // 1. Native Chromium CDP Network Blocker (`net::ERR_BLOCKED_BY_CLIENT`)
-    //    Runs 100% inside Chromium's network process with ZERO per-request UI-thread IPC stalls!
+    // 1. Native Rust Full ABP Network Blocker via WebView2 WebResourceRequested
+    //    Runs the full EasyList + EasyPrivacy + List-KR + Peter Lowe engine (~100K+ rules)
+    //    with $third-party, $script/$image/$xhr/$subdocument, $domain=, @@ exceptions, and JS/HTML surrogates.
     {
-        let initial_url = app
-            .state
-            .borrow()
-            .tab_by_id(tab_id)
-            .map(|t| t.url.clone())
-            .unwrap_or_default();
-        let init_en = should_enable_adblock_for_url(app, &initial_url);
-        sync_tab_adblock_if_changed(app, tab_id, wv, init_en);
-
-        if let Ok(req_recv) = unsafe { wv.GetDevToolsProtocolEventReceiver(w!("Network.requestWillBeSent")) } {
-            let app_c = Rc::clone(app);
-            let mut token = EventRegistrationToken::default();
-            let handler =
-                DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    let mut json_raw = PWSTR::null();
-                    unsafe {
-                        if args.ParameterObjectAsJson(&mut json_raw).is_err() {
-                            return Ok(());
-                        }
-                    }
-                    let payload = take_pwstr(json_raw);
-                    if let (Some(req_id), Some(req_url)) = (
-                        extract_cdp_json_str(&payload, "\"requestId\":\""),
-                        extract_cdp_request_url(&payload),
-                    ) {
-                        if let Some(host) = adblock::extract_host(req_url) {
-                            let mut st = app_c.state.borrow_mut();
-                            if let Some(tab) = st.tab_by_id_mut(tab_id) {
-                                if tab.recent_requests.len() >= 180 {
-                                    tab.recent_requests.remove(0);
-                                }
-                                tab.recent_requests.push((req_id.to_string(), host));
-                            }
-                        }
-                    }
-                    Ok(())
-                }));
-            unsafe {
-                let _ = req_recv.add_DevToolsProtocolEventReceived(&handler, &mut token);
-            }
+        unsafe {
+            let _ = wv.AddWebResourceRequestedFilter(
+                w!("*"),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            );
         }
-
-        if let Ok(receiver) = unsafe { wv.GetDevToolsProtocolEventReceiver(w!("Network.loadingFailed")) } {
-            let app_c = Rc::clone(app);
-            let mut token = EventRegistrationToken::default();
-            let handler =
-                DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    let mut json_raw = PWSTR::null();
-                    unsafe {
-                        if args.ParameterObjectAsJson(&mut json_raw).is_err() {
-                            return Ok(());
-                        }
-                    }
-                    let payload = take_pwstr(json_raw);
-                    if payload.contains("\"blockedReason\":\"inspector\"")
-                        || payload.contains("ERR_BLOCKED_BY_CLIENT")
-                    {
-                        let req_id_opt = extract_cdp_json_str(&payload, "\"requestId\":\"")
-                            .map(|s| s.to_string());
-                        let updated = {
-                            let mut st = app_c.state.borrow_mut();
-                            st.storage.settings.ads_blocked_total =
-                                st.storage.settings.ads_blocked_total.saturating_add(1);
-                            if let Some(tab) = st.tab_by_id_mut(tab_id) {
-                                tab.ads_blocked = tab.ads_blocked.saturating_add(1);
-                                if let Some(ref rid) = req_id_opt {
-                                    if let Some(pos) =
-                                        tab.recent_requests.iter().rposition(|(id, _)| id == rid)
-                                    {
-                                        let (_, blocked_host) = tab.recent_requests.remove(pos);
-                                        if !blocked_host.is_empty() && tab.blocked_domains.len() < 80 {
-                                            *tab.blocked_domains.entry(blocked_host).or_insert(0) += 1;
-                                        }
-                                    }
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if updated {
-                            push_ui_state(&app_c);
-                        }
-                    }
-                    Ok(())
-                }));
+        let app_c = Rc::clone(app);
+        let mut token = EventRegistrationToken::default();
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT(0);
             unsafe {
-                let _ = receiver.add_DevToolsProtocolEventReceived(&handler, &mut token);
+                let _ = args.ResourceContext(&mut ctx);
             }
+            let Ok(req) = (unsafe { args.Request() }) else {
+                return Ok(());
+            };
+            let mut uri_raw = PWSTR::null();
+            unsafe {
+                if req.Uri(&mut uri_raw).is_err() {
+                    return Ok(());
+                }
+            }
+            let req_url = take_pwstr(uri_raw);
+            if !(req_url.starts_with("http://") || req_url.starts_with("https://"))
+                || req_url.starts_with("https://cbrowser.example")
+            {
+                return Ok(());
+            }
+
+            // Never block top-level document navigation; only treat DOCUMENT as subdocument for iframes.
+            let res_type: u16 = if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                let is_subdoc = unsafe { req.Headers() }.ok().is_some_and(|hdrs| {
+                    let mut dest_raw = PWSTR::null();
+                    if unsafe { hdrs.GetHeader(w!("Sec-Fetch-Dest"), &mut dest_raw) }.is_ok() {
+                        let dest = take_pwstr(dest_raw);
+                        matches!(
+                            dest.as_str(),
+                            "iframe" | "frame" | "embed" | "object" | "fencedframe"
+                        )
+                    } else {
+                        false
+                    }
+                });
+                if !is_subdoc {
+                    return Ok(());
+                }
+                adblock::TYPE_SUBDOCUMENT
+            } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT {
+                adblock::TYPE_SCRIPT
+            } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE {
+                adblock::TYPE_IMAGE
+            } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET {
+                adblock::TYPE_STYLESHEET
+            } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+                || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH
+            {
+                adblock::TYPE_XHR
+            } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA {
+                adblock::TYPE_MEDIA
+            } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT {
+                adblock::TYPE_FONT
+            } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING
+                || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT
+            {
+                adblock::TYPE_PING
+            } else {
+                adblock::TYPE_OTHER
+            };
+
+            let (enabled, page_host) = {
+                let st = app_c.state.borrow();
+                if !st.storage.settings.adblock_enabled {
+                    (false, String::new())
+                } else {
+                    let tab_url = st
+                        .tab_by_id(tab_id)
+                        .map(|t| t.url.as_str())
+                        .unwrap_or("");
+                    if tab_url.is_empty() || pages::is_internal_url(tab_url) {
+                        (false, String::new())
+                    } else {
+                        let host = adblock::extract_host(tab_url).unwrap_or_default();
+                        let wl = adblock::is_host_whitelisted(
+                            &host,
+                            &st.storage.settings.adblock_whitelist,
+                        );
+                        (!wl, host)
+                    }
+                }
+            };
+            if !enabled {
+                return Ok(());
+            }
+
+            let action = adblock::should_block_request(&req_url, &page_host, res_type);
+            if action == adblock::BlockAction::Allow {
+                return Ok(());
+            }
+
+            if let Some(env) = app_c.env.borrow().as_ref() {
+                let resp_res = match action {
+                    adblock::BlockAction::Allow => return Ok(()),
+                    adblock::BlockAction::EmptyHtml => {
+                        let bytes = adblock::empty_html_bytes();
+                        let stream =
+                            unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(bytes)) };
+                        unsafe {
+                            env.CreateWebResourceResponse(
+                                stream.as_ref(),
+                                200,
+                                w!("OK"),
+                                w!("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store"),
+                            )
+                        }
+                    }
+                    adblock::BlockAction::NoopScript(bytes) => {
+                        let stream =
+                            unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(bytes)) };
+                        unsafe {
+                            env.CreateWebResourceResponse(
+                                stream.as_ref(),
+                                200,
+                                w!("OK"),
+                                w!("Content-Type: application/javascript; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store"),
+                            )
+                        }
+                    }
+                    adblock::BlockAction::Block => unsafe {
+                        env.CreateWebResourceResponse(
+                            None,
+                            403,
+                            w!("Blocked"),
+                            w!("Content-Type: text/plain\r\nCache-Control: no-store"),
+                        )
+                    },
+                };
+                if let Ok(resp) = resp_res {
+                    unsafe {
+                        let _ = args.SetResponse(&resp);
+                    }
+                }
+            }
+
+            let should_push = {
+                let now = now_millis();
+                let mut st = app_c.state.borrow_mut();
+                st.storage.settings.ads_blocked_total =
+                    st.storage.settings.ads_blocked_total.saturating_add(1);
+                let is_shield = matches!(st.popup_kind, PopupKind::Shield);
+                if let Some(tab) = st.tab_by_id_mut(tab_id) {
+                    tab.ads_blocked = tab.ads_blocked.saturating_add(1);
+                    if let Some(blocked_host) = adblock::extract_host(&req_url) {
+                        if !blocked_host.is_empty() && tab.blocked_domains.len() < 80 {
+                            *tab.blocked_domains.entry(blocked_host).or_insert(0) += 1;
+                        }
+                    }
+                    if is_shield
+                        || tab.ads_blocked <= 5
+                        || now.saturating_sub(tab.last_adblock_ui_ms) >= 150
+                    {
+                        tab.last_adblock_ui_ms = now;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if should_push {
+                push_ui_state(&app_c);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv.add_WebResourceRequested(&handler, &mut token);
         }
     }
 
@@ -1742,7 +1770,7 @@ fn configure_content_webview(
                         }
                         tab.ads_blocked = 0;
                         tab.blocked_domains.clear();
-                        tab.recent_requests.clear();
+                        tab.last_adblock_ui_ms = 0;
                         tab.blocked_popups.clear();
                         tab.right_click_unlocked = false;
                         (Some(is_int), disp)
@@ -1758,7 +1786,6 @@ fn configure_content_webview(
                     let _ = args.SetCancel(true);
                 }
                 apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, true);
-                sync_tab_adblock_if_changed(&app_c, tab_id, &wv_c, false);
                 apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &prev_internal);
                 load_internal_page(&app_c, &wv_c, &prev_internal);
                 app_c.update_window_title();
@@ -1768,7 +1795,6 @@ fn configure_content_webview(
             if let Some(is_int) = next_internal {
                 apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, is_int);
                 let ad_en = !is_int && should_enable_adblock_for_url(&app_c, &effective_url);
-                sync_tab_adblock_if_changed(&app_c, tab_id, &wv_c, ad_en);
                 let (early_ad_en, yt_en) = {
                     let st = app_c.state.borrow();
                     let s = &st.storage.settings;
@@ -3946,7 +3972,6 @@ pub fn navigate_tab(app: &Rc<BrowserApp>, tab_id: u64, display_url: &str) {
                 apply_content_color_scheme(app, &ctrl, &wv, true);
                 apply_saved_site_zoom(app, tab_id, &ctrl, &norm);
             }
-            sync_tab_adblock_if_changed(app, tab_id, &wv, false);
             if was_internal {
                 push_internal_page_data(app, &wv, &norm);
             } else {
