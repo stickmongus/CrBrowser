@@ -1179,12 +1179,12 @@ function renderSettings() {
       <div class="panel">
         <h2>${ic('shield', 'ic-md')}<span>광고 · 트래커 · 팝업 차단</span></h2>
         <div class="row">
-          <div class="row-info"><div class="row-title">내장 광고 및 트래커 차단기 (Full ABP 엔진)</div><div class="row-sub">EasyList · EasyPrivacy · List-KR · Peter Lowe 풀 규칙 매칭 + 사이트별/범용 코스메틱 + YouTube 사전 필터링 (누적 ${(s.ads_blocked_total||0).toLocaleString()}개 차단)</div></div>
+          <div class="row-info"><div class="row-title">내장 광고 및 트래커 차단기 (Full ABP + HaGeZi 엔진)</div><div class="row-sub">EasyList · EasyPrivacy · List-KR · HaGeZi · Peter Lowe 풀 규칙 매칭 + 네트워크 레벨 차단(ERR_BLOCKED_BY_CLIENT) + YouTube 사전 필터링 (누적 ${(s.ads_blocked_total||0).toLocaleString()}개 차단)</div></div>
           <label class="switch"><input type="checkbox" id="s-adblock" ${s.adblock_enabled?'checked':''}><span class="slider"></span></label>
         </div>
         <div class="row">
           <div class="row-info">
-            <div class="row-title">필터 리스트 자동 구독 (EasyList · EasyPrivacy · List-KR · Peter Lowe)</div>
+            <div class="row-title">필터 리스트 자동 구독 (EasyList · EasyPrivacy · List-KR · HaGeZi · Peter Lowe)</div>
             <div class="row-sub">
               네트워크 규칙 <strong>${((data.adblock_stats && (data.adblock_stats.network_rules || data.adblock_stats.network_domains)) || 0).toLocaleString()}</strong>개 · 코스메틱 <strong>${((data.adblock_stats && data.adblock_stats.cosmetic_rules) || 0).toLocaleString()}</strong>개
               ${s.adblock_last_updated_ms ? ` · 최근 갱신: ${new Date(s.adblock_last_updated_ms).toLocaleString('ko-KR')}` : ' · 아직 다운로드 전'}
@@ -2312,7 +2312,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.9.0 (최신 · 차세대 풀 ABP 광고 차단 엔진 — EasyList · EasyPrivacy · List-KR 전면 업그레이드)</h2>
+        <h2>v2.9.1 (최신 · 진짜 네트워크 레벨 차단 ERR_BLOCKED_BY_CLIENT 전환 &amp; HaGeZi 필터 추가)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>진짜 네트워크 레벨 차단(<code>net::ERR_BLOCKED_BY_CLIENT</code>) 전환</b>: HTTP <code>403</code> 응답 시 <code>fetch(..., { mode: 'no-cors' })</code>가 성공으로 처리되던 WebView2 한계를 해결하기 위해 CDP <code>Fetch.enable</code> + <code>Fetch.failRequest(BlockedByClient)</code>로 전환해 모든 <code>fetch</code>·XHR·스크립트·이미지·트래커 요청이 크롬 uBlock/AdBlock과 동일하게 네트워크 단계에서 완전 차단됨<br>
+          • <b>HaGeZi Multi Light / AdGuard DNS 필터 추가</b>: 기존 EasyList · EasyPrivacy · List-KR · Peter Lowe에 더해 5번째 병렬 구독 리스트(HaGeZi Light, 폴백 AdGuard DNS)를 추가해 텔레메트리·분석·모바일/소셜 트래커 차단률 대폭 향상
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.9.0 (차세대 풀 ABP 광고 차단 엔진 — EasyList · EasyPrivacy · List-KR 전면 업그레이드)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>글로벌 핵심 필터 리스트 병렬 자동 구독</b>: 기존 <code>List-KR</code> + <code>Peter Lowe</code>에 글로벌 표준 <b>EasyList</b>(광고)와 <b>EasyPrivacy</b>(트래커)를 추가해 4개 리스트를 병렬 자동 다운로드·갱신 (크롬 MV3 3만 개 규칙 제한·허용 광고 예외 없이 10만+ 규칙 구동)<br>
           • <b>Rust 네이티브 풀 ABP 네트워크 엔진 &amp; WebView2 인터셉트</b>: 2,800개 CDP 도메인 제한을 폐지하고 WebView2 <code>WebResourceRequested</code> + Rust 도메인 접미사·토큰 역색인 엔진으로 전환해 경로 규칙(<code>||domain/path*</code>), <code>$third-party</code>/<code>$1p</code>, 리소스 타입(<code>$script</code>·<code>$image</code>·<code>$xhr</code>·<code>$subdocument</code>), 사이트 범위(<code>$domain=</code>), 조건부 예외(<code>@@</code>), <code>$important</code> 우선순위를 마이크로초 단위로 정확히 판정<br>

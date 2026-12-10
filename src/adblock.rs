@@ -863,44 +863,6 @@ pub const TYPE_ALL: u16 = 0xFFFF;
 pub enum BlockAction {
     Allow,
     Block,
-    EmptyHtml,
-    NoopScript(&'static [u8]),
-}
-
-/// Harmless uBlock-style surrogate stubs for major ad/analytics SDKs so blocked scripts
-/// don't break host site JS or trigger anti-adblock overlays.
-const STUB_ADSBYGOOGLE: &[u8] =
-    b"window.adsbygoogle=window.adsbygoogle||{loaded:true,push:function(){}};";
-const STUB_GPT: &[u8] = br#"window.googletag=window.googletag||{cmd:[],apiReady:true,pubadsReady:true,pubads:function(){return{addEventListener:function(){},enableSingleRequest:function(){},collapseEmptyDivs:function(){},setTargeting:function(){return this},refresh:function(){},disableInitialLoad:function(){},setPrivacySettings:function(){}};},defineSlot:function(){return{addService:function(){return this},setTargeting:function(){return this},defineSizeMapping:function(){return this}};},defineOutOfPageSlot:function(){return{addService:function(){return this}};},enableServices:function(){},display:function(){},sizeMapping:function(){return{addSize:function(){return this},build:function(){return[]}};}};if(Array.isArray(window.googletag.cmd)){var _c=window.googletag.cmd.slice();window.googletag.cmd={push:function(f){try{typeof f==='function'&&f();}catch(e){}}};_c.forEach(function(f){try{typeof f==='function'&&f();}catch(e){}});}"#;
-const STUB_GA_GTAG: &[u8] = br#"window.ga=window.ga||function(){var a=arguments[arguments.length-1];if(a&&typeof a.hitCallback==='function')try{a.hitCallback()}catch(e){}};window.ga.l=Date.now();window.dataLayer=window.dataLayer||[];window.gtag=window.gtag||function(){};"#;
-const STUB_FBQ: &[u8] =
-    b"window.fbq=window.fbq||function(){};window._fbq=window._fbq||window.fbq;";
-const STUB_ADFIT: &[u8] =
-    b"window.adfit=window.adfit||{display:function(){},destroy:function(){}};";
-const STUB_EMPTY_HTML: &[u8] =
-    b"<!doctype html><html><body style=\"margin:0;background:transparent\"></body></html>";
-
-pub fn empty_html_bytes() -> &'static [u8] {
-    STUB_EMPTY_HTML
-}
-
-fn surrogate_for_blocked_script(url_lower: &str) -> Option<&'static [u8]> {
-    if url_lower.contains("adsbygoogle") {
-        Some(STUB_ADSBYGOOGLE)
-    } else if url_lower.contains("/tag/js/gpt.js") || url_lower.contains("googletagservices.com") {
-        Some(STUB_GPT)
-    } else if url_lower.contains("google-analytics.com/analytics.js")
-        || url_lower.contains("googletagmanager.com/gtag/js")
-        || url_lower.contains("googletagmanager.com/gtm.js")
-    {
-        Some(STUB_GA_GTAG)
-    } else if url_lower.contains("fbevents.js") {
-        Some(STUB_FBQ)
-    } else if url_lower.contains("adfit") || url_lower.contains("t1.daumcdn.net/kas") {
-        Some(STUB_ADFIT)
-    } else {
-        None
-    }
 }
 
 const MAX_GENERIC_COSMETIC: usize = 2_500;
@@ -918,6 +880,7 @@ pub struct AdblockStats {
     pub easyprivacy_rules: usize,
     pub list_kr_rules: usize,
     pub peter_lowe_rules: usize,
+    pub hagezi_rules: usize,
 }
 
 #[derive(Debug)]
@@ -1425,6 +1388,7 @@ impl AdblockEngine {
         let mut easyprivacy_rules = 0usize;
         let mut list_kr_rules = 0usize;
         let mut peter_lowe_rules = 0usize;
+        let mut hagezi_rules = 0usize;
 
         let mut merge_parsed = |parsed: ParsedFilterList, target_generic: Option<&mut Vec<String>>| {
             for d in parsed.pure_block_domains {
@@ -1495,6 +1459,12 @@ impl AdblockEngine {
             if let Ok(text) = fs::read_to_string(dir.join("peter_lowe.txt")) {
                 let parsed = parse_abp_filter_list(&text);
                 peter_lowe_rules = parsed.total_accepted();
+                merge_parsed(parsed, None);
+            }
+            // 5. HaGeZi Multi Light / AdGuard DNS (comprehensive ad, tracker & telemetry host list)
+            if let Ok(text) = fs::read_to_string(dir.join("hagezi_light.txt")) {
+                let parsed = parse_abp_filter_list(&text);
+                hagezi_rules = parsed.total_accepted();
                 merge_parsed(parsed, None);
             }
         }
@@ -1598,6 +1568,7 @@ impl AdblockEngine {
             easyprivacy_rules,
             list_kr_rules,
             peter_lowe_rules,
+            hagezi_rules,
         };
 
         Self {
@@ -1769,18 +1740,7 @@ impl AdblockEngine {
             }
         }
 
-        // 6. Choose cleanest block action (transparent HTML for ad iframes, no-op stub for major ad SDKs, else 403)
-        if res_type == TYPE_SUBDOCUMENT {
-            BlockAction::EmptyHtml
-        } else if res_type == TYPE_SCRIPT {
-            if let Some(stub) = surrogate_for_blocked_script(&url_lower) {
-                BlockAction::NoopScript(stub)
-            } else {
-                BlockAction::Block
-            }
-        } else {
-            BlockAction::Block
-        }
+        BlockAction::Block
     }
 }
 
@@ -1824,6 +1784,7 @@ pub fn needs_initial_download(cache_dir: &Path) -> bool {
     !cache_dir.join("easylist.txt").is_file()
         || !cache_dir.join("easyprivacy.txt").is_file()
         || !cache_dir.join("list_kr.txt").is_file()
+        || !cache_dir.join("hagezi_light.txt").is_file()
 }
 
 fn is_protected_root(domain: &str) -> bool {
@@ -2540,7 +2501,7 @@ pub fn spawn_filter_list_update(
     std::thread::spawn(move || {
         let _ = fs::create_dir_all(&cache_dir);
 
-        let (el_text, ep_text, kr_text, pl_text) = std::thread::scope(|s| {
+        let (el_text, ep_text, kr_text, pl_text, hz_text) = std::thread::scope(|s| {
             let t_el = s.spawn(|| {
                 winhttp_fetch_text("easylist.to", "/easylist/easylist.txt")
                     .filter(|t| t.len() > 200_000)
@@ -2584,11 +2545,33 @@ pub fn spawn_filter_list_update(
                 )
                 .filter(|t| t.len() > 2_000)
             });
+            let t_hz = s.spawn(|| {
+                winhttp_fetch_text(
+                    "cdn.jsdelivr.net",
+                    "/gh/hagezi/dns-blocklists@latest/adblock/multi.txt",
+                )
+                .filter(|t| t.len() > 200_000)
+                .or_else(|| {
+                    winhttp_fetch_text(
+                        "cdn.jsdelivr.net",
+                        "/gh/hagezi/dns-blocklists@latest/adblock/light.txt",
+                    )
+                    .filter(|t| t.len() > 100_000)
+                })
+                .or_else(|| {
+                    winhttp_fetch_text(
+                        "adguardteam.github.io",
+                        "/AdGuardSDNSFilter/Filters/filter.txt",
+                    )
+                    .filter(|t| t.len() > 100_000)
+                })
+            });
             (
                 t_el.join().ok().flatten(),
                 t_ep.join().ok().flatten(),
                 t_kr.join().ok().flatten(),
                 t_pl.join().ok().flatten(),
+                t_hz.join().ok().flatten(),
             )
         });
 
@@ -2611,6 +2594,11 @@ pub fn spawn_filter_list_update(
         if let Some(txt) = pl_text {
             if fs::write(cache_dir.join("peter_lowe.txt"), txt.as_bytes()).is_ok() {
                 updated_lists.push("Peter Lowe");
+            }
+        }
+        if let Some(txt) = hz_text {
+            if fs::write(cache_dir.join("hagezi_light.txt"), txt.as_bytes()).is_ok() {
+                updated_lists.push("HaGeZi");
             }
         }
 
@@ -3158,23 +3146,23 @@ news.kr##.sponsored-card:has-text(광고):upward(2)
             eng.evaluate_request("https://sub.ads.example.com/a.js", "naver.com", TYPE_SCRIPT),
             BlockAction::Block
         );
-        // 2. Surrogate stub for adsbygoogle.js
-        assert!(matches!(
+        // 2. Google Ads script & iframe blocked cleanly
+        assert_eq!(
             eng.evaluate_request(
                 "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
                 "namu.wiki",
                 TYPE_SCRIPT
             ),
-            BlockAction::NoopScript(_)
-        ));
-        // 3. EmptyHtml for ad iframes
+            BlockAction::Block
+        );
+        // 3. Ad iframe blocked cleanly
         assert_eq!(
             eng.evaluate_request(
                 "https://tpc.googlesyndication.com/safeframe/1-0-40/html/container.html",
                 "namu.wiki",
                 TYPE_SUBDOCUMENT
             ),
-            BlockAction::EmptyHtml
+            BlockAction::Block
         );
         // 4. Third-party + XHR modifier
         assert_eq!(
