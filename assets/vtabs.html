@@ -229,11 +229,19 @@ function render(s) {
   document.getElementById('vt-count').textContent = `열린 탭 (${s.tabs.length})`;
 
   const list = document.getElementById('vt-list');
+  const q = filterText.trim().toLowerCase();
+  const sig = JSON.stringify([
+    q,
+    !!s.split_active,
+    (s.groups || []).map(g => [g.id, g.name, g.color, !!g.collapsed]),
+    (s.tabs || []).map(t => [t.id, t.title, t.url, t.favicon, !!t.loading, !!t.pinned, !!t.audible, !!t.muted, !!t.suspended, !!t.is_focused_active, !!t.is_left_active, !!t.is_right_active, t.group_id || ''])
+  ]);
+  if (list.dataset.vtSig === sig) return;
+  list.dataset.vtSig = sig;
   const prevScrollTop = list.scrollTop;
   let activeRowEl = null;
   let focusedId = null;
   list.innerHTML = '';
-  const q = filterText.trim().toLowerCase();
   const groupMap = new Map((s.groups || []).map(g => [g.id, g]));
   let prevGid = null;
 
@@ -300,6 +308,7 @@ function render(s) {
     if (t.audible || t.muted) {
       const a = document.createElement('button');
       a.className = 'vtab-audio' + (t.muted ? ' muted' : '');
+      a.draggable = false;
       a.innerHTML = t.muted ? VOL_OFF_SVG : VOL_ON_SVG;
       a.title = t.muted ? '음소거 해제' : '음소거';
       a.onmousedown = (e) => { e.stopPropagation(); e.preventDefault(); };
@@ -310,6 +319,7 @@ function render(s) {
     if (!t.pinned) {
       const x = document.createElement('button');
       x.className = 'vtab-x';
+      x.draggable = false;
       x.innerHTML = CLOSE_SVG;
       x.title = '탭 닫기';
       x.onmousedown = (e) => { e.stopPropagation(); e.preventDefault(); };
@@ -330,6 +340,10 @@ function render(s) {
       post({ type: 'open_tab_menu', id: t.id, x: Math.round(e.clientX + 6), y: Math.round(e.clientY), from_vtabs: true });
     };
     row.ondragstart = (e) => {
+      if (e.target && e.target.closest && e.target.closest('button')) {
+        e.preventDefault();
+        return;
+      }
       dragId = t.id;
       dropInside = false;
       lastPingMs = 0;

@@ -506,9 +506,13 @@
     height: 36px;
     align-items: center;
     padding: 0 0 0 8px;
-    background: var(--bg-tabstrip);
+    background: var(--bg-strip);
     border-bottom: 1px solid var(--border);
     gap: 4px;
+  }
+  button:focus-visible, input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
   body.app-mode #tabstrip,
   body.app-mode #toolbar,

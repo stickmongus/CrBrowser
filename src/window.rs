@@ -1,27 +1,33 @@
 use crate::state::{ActivePane, BrowserState, PopupKind};
-use crate::storage::WindowBounds;
+use crate::storage::{is_http_or_https_url, is_windows_reserved_name, WindowBounds};
 use crate::webview;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Deferral,
     ICoreWebView2DownloadStartingEventArgs, ICoreWebView2Environment,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GlobalFree, BOOL, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
-    InvalidateRect, MonitorFromRect, MonitorFromWindow, ScreenToClient, MONITORINFO,
+    InvalidateRect, MonitorFromRect, MonitorFromWindow, ScreenToClient, HBRUSH, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32EnumProcesses, K32GetProcessImageFileNameW, K32GetProcessMemoryInfo,
     PROCESS_MEMORY_COUNTERS,
@@ -33,31 +39,104 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, ShellExecuteW,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, SIGDN_FILESYSPATH,
+    DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, FOLDERID_Desktop, IFileOpenDialog,
+    ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteW,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
     GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageTimeoutW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongW,
-    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
-    IDC_SIZEWE, IDYES, MB_ICONWARNING, MB_YESNO, NCCALCSIZE_PARAMS, SMTO_ABORTIFHUNG,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
-    WM_APPCOMMAND, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER,
-    WM_XBUTTONUP, WNDCLASSEXW,
+    GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageTimeoutW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, IDC_ARROW, IDC_SIZEWE, IDYES, MB_ICONWARNING, MB_YESNO, NCCALCSIZE_PARAMS,
+    SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_APP, WM_APPCOMMAND, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const COPYDATA_OPEN_URL_MAGIC: usize = 0x4352_4252;
 const COPYDATA_MERGE_TAB_MAGIC: usize = 0x4352_4D52;
 const COPYDATA_MERGE_PREVIEW_MAGIC: usize = 0x4352_4D50;
+const MAX_COPYDATA_BYTES: usize = 64 * 1024;
+
+/// Copies UTF-8 text into the native Windows clipboard (works even when popups are unfocused).
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Verifies whether `sender_hwnd` belongs to another CrBrowser process running the same executable.
+fn is_sender_same_crbrowser_exe(sender_hwnd: HWND) -> bool {
+    if sender_hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(sender_hwnd).as_bool() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let clen = GetClassNameW(sender_hwnd, &mut cls);
+        if clen <= 0 || String::from_utf16_lossy(&cls[..clen as usize]) != "CBrowserMainWindow" {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(sender_hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        if pid == std::process::id() {
+            return true;
+        }
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let n = K32GetProcessImageFileNameW(h, &mut buf);
+        let _ = CloseHandle(h);
+        if n == 0 {
+            return false;
+        }
+        let sender_img = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
+        let my_exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .unwrap_or_else(|| "crbrowser.exe".to_string());
+        sender_img.ends_with(&format!("\\{my_exe_name}"))
+    }
+}
 
 #[repr(C)]
 struct CopyDataStruct {
@@ -161,18 +240,48 @@ extern "system" {
     fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
 }
 
+fn sanitize_dialog_default_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(160)
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == ' ' || c == '.');
+    if trimmed.is_empty() || is_windows_reserved_name(trimmed) {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Native Windows Open File dialog (zero extra dependencies!).
 pub fn pick_open_file_dialog(owner: HWND, title: &str, filter_pairs: &[(&str, &str)]) -> Option<std::path::PathBuf> {
     let mut filter: Vec<u16> = Vec::new();
-    for (desc, pat) in filter_pairs {
-        filter.extend(desc.encode_utf16());
+    if filter_pairs.is_empty() {
+        filter.extend("모든 파일 (*.*)".encode_utf16());
         filter.push(0);
-        filter.extend(pat.encode_utf16());
+        filter.extend("*.*".encode_utf16());
         filter.push(0);
+    } else {
+        for (desc, pat) in filter_pairs {
+            filter.extend(desc.encode_utf16());
+            filter.push(0);
+            filter.extend(pat.encode_utf16());
+            filter.push(0);
+        }
     }
     filter.push(0);
     let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut file_buf = vec![0u16; 1024];
+    let mut file_buf = vec![0u16; 4096];
     let mut ofn = OpenFileNameW {
         l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
         hwnd_owner: owner.0,
@@ -225,8 +334,9 @@ pub fn pick_save_file_dialog(owner: HWND, title: &str, default_name: &str) -> Op
     }
     filter.push(0);
     let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut file_buf = vec![0u16; 1024];
-    for (i, ch) in default_name.encode_utf16().enumerate() {
+    let safe_default = sanitize_dialog_default_name(default_name, "untitled.txt");
+    let mut file_buf = vec![0u16; 4096];
+    for (i, ch) in safe_default.encode_utf16().enumerate() {
         if i + 1 < file_buf.len() {
             file_buf[i] = ch;
         }
@@ -284,8 +394,9 @@ pub fn pick_save_pdf_dialog(owner: HWND, default_name: &str) -> Option<std::path
         .chain(std::iter::once(0))
         .collect();
     let def_ext_w: Vec<u16> = "pdf".encode_utf16().chain(std::iter::once(0)).collect();
-    let mut file_buf = vec![0u16; 1024];
-    for (i, ch) in default_name.encode_utf16().enumerate() {
+    let safe_default = sanitize_dialog_default_name(default_name, "page.pdf");
+    let mut file_buf = vec![0u16; 4096];
+    for (i, ch) in safe_default.encode_utf16().enumerate() {
         if i + 1 < file_buf.len() {
             file_buf[i] = ch;
         }
@@ -356,8 +467,9 @@ pub fn pick_save_download_dialog(
             None
         }
     });
-    let mut file_buf = vec![0u16; 1024];
-    for (i, ch) in default_name.encode_utf16().enumerate() {
+    let safe_default = sanitize_dialog_default_name(default_name, "download");
+    let mut file_buf = vec![0u16; 4096];
+    for (i, ch) in safe_default.encode_utf16().enumerate() {
         if i + 1 < file_buf.len() {
             file_buf[i] = ch;
         }
@@ -439,6 +551,19 @@ pub fn find_other_crbrowser_windows(self_hwnd: HWND) -> Vec<(HWND, RECT)> {
         {
             return BOOL(1);
         }
+        // Skip windows cloaked on other Windows Virtual Desktops
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
         let mut cls = [0u16; 64];
         let len = GetClassNameW(hwnd, &mut cls);
         if len > 0 && String::from_utf16_lossy(&cls[..len as usize]) == "CBrowserMainWindow" {
@@ -477,7 +602,7 @@ pub fn cursor_screen_pos() -> Option<POINT> {
     }
 }
 
-pub fn send_merge_preview(target: HWND, active: bool) {
+pub fn send_merge_preview(sender: HWND, target: HWND, active: bool) {
     if target.0.is_null() {
         return;
     }
@@ -495,7 +620,7 @@ pub fn send_merge_preview(target: HWND, active: bool) {
         let _ = SendMessageTimeoutW(
             target,
             WM_COPYDATA,
-            WPARAM(0),
+            WPARAM(sender.0 as usize),
             LPARAM(&cds as *const CopyDataStruct as isize),
             SMTO_ABORTIFHUNG,
             120,
@@ -504,7 +629,7 @@ pub fn send_merge_preview(target: HWND, active: bool) {
     }
 }
 
-pub fn send_merge_tab(target: HWND, payload_json: &str) -> bool {
+pub fn send_merge_tab(sender: HWND, target: HWND, payload_json: &str) -> bool {
     if target.0.is_null() {
         return false;
     }
@@ -527,7 +652,7 @@ pub fn send_merge_tab(target: HWND, payload_json: &str) -> bool {
         let sent = SendMessageTimeoutW(
             target,
             WM_COPYDATA,
-            WPARAM(0),
+            WPARAM(sender.0 as usize),
             LPARAM(&cds as *const CopyDataStruct as isize),
             SMTO_ABORTIFHUNG,
             1500,
@@ -544,16 +669,77 @@ pub const TIMER_DL_BANNER: usize = 1004;
 pub const TIMER_ENV_RETRY: usize = 1005;
 pub const TIMER_DL_POLL: usize = 1006;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
-pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 2;
-pub const WM_APP_TRANSLATE_RESULT: u32 = WM_APP + 3;
+pub const WM_APP_ASYNC_EVENT: u32 = WM_APP + 2;
 pub const WM_APP_DEFERRED_ACTION: u32 = WM_APP + 4;
-pub const WM_APP_TRANSLATE_BATCH_RESULT: u32 = WM_APP + 5;
-pub const WM_APP_CODE_RUN_RESULT: u32 = WM_APP + 6;
-pub const WM_APP_SUGGEST_RESULT: u32 = WM_APP + 7;
-pub const WM_APP_CRX_INSTALL_RESULT: u32 = WM_APP + 8;
-pub const WM_APP_ADBLOCK_UPDATED: u32 = WM_APP + 9;
+// Retained as constants for existing caller signatures (all routed safely via WM_APP_ASYNC_EVENT)
+pub const WM_APP_UPDATE_EVENT: u32 = WM_APP_ASYNC_EVENT;
+pub const WM_APP_TRANSLATE_RESULT: u32 = WM_APP_ASYNC_EVENT;
+pub const WM_APP_TRANSLATE_BATCH_RESULT: u32 = WM_APP_ASYNC_EVENT;
+pub const WM_APP_CODE_RUN_RESULT: u32 = WM_APP_ASYNC_EVENT;
+pub const WM_APP_SUGGEST_RESULT: u32 = WM_APP_ASYNC_EVENT;
+pub const WM_APP_CRX_INSTALL_RESULT: u32 = WM_APP_ASYNC_EVENT;
+pub const WM_APP_ADBLOCK_UPDATED: u32 = WM_APP_ASYNC_EVENT;
 const SPLIT_DIVIDER_LOGICAL: i32 = 6;
 const RESIZE_BORDER_LOGICAL: i32 = 5;
+
+/// Safe in-process async event channel — replaces raw heap pointers in `LPARAM` so external
+/// processes cannot trigger arbitrary pointer frees via `PostMessageW`.
+pub enum AppAsyncEvent {
+    Update(crate::updater::UpdateCheckOutcome),
+    Translate(crate::extensions::TranslateOutcome),
+    TranslateBatch(crate::extensions::BatchTranslateOutcome),
+    CodeRun(crate::code_runner::CodeRunOutcome),
+    Suggest(crate::extensions::SuggestOutcome),
+    CrxInstall(crate::ext_store::CrxInstallOutcome),
+    AdblockUpdated(crate::adblock::AdblockUpdateOutcome),
+}
+
+fn async_event_queue() -> &'static Mutex<VecDeque<(isize, AppAsyncEvent)>> {
+    static Q: OnceLock<Mutex<VecDeque<(isize, AppAsyncEvent)>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+pub fn post_async_event(hwnd: HWND, event: AppAsyncEvent) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let key = hwnd.0 as isize;
+    if let Ok(mut q) = async_event_queue().lock() {
+        if q.len() < 4096 {
+            q.push_back((key, event));
+        } else {
+            return;
+        }
+    }
+    unsafe {
+        if PostMessageW(hwnd, WM_APP_ASYNC_EVENT, WPARAM(0), LPARAM(0)).is_err() {
+            if let Ok(mut q) = async_event_queue().lock() {
+                q.retain(|(k, _)| *k != key);
+            }
+        }
+    }
+}
+
+fn drain_async_events_for_hwnd(hwnd: HWND) -> Vec<AppAsyncEvent> {
+    let key = hwnd.0 as isize;
+    let mut out = Vec::new();
+    if let Ok(mut q) = async_event_queue().lock() {
+        let mut keep = VecDeque::with_capacity(q.len());
+        while let Some((k, ev)) = q.pop_front() {
+            if k == key {
+                out.push(ev);
+            } else {
+                keep.push_back((k, ev));
+            }
+        }
+        *q = keep;
+    }
+    out
+}
+
+fn clear_async_events_for_hwnd(hwnd: HWND) {
+    let _ = drain_async_events_for_hwnd(hwnd);
+}
 
 /// Actions that enter a Win32 modal loop (file dialogs, MessageBox, HTCAPTION drag) or destroy
 /// the main window MUST be deferred out of WebView2 COM callbacks (`WebMessageReceived`,
@@ -621,13 +807,18 @@ pub struct BrowserApp {
     pub popup_anchor: Cell<(i32, i32)>,
     pub popup_screen_rect: Cell<(i32, i32, i32, i32)>,
     pub pending_close: RefCell<Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)>>,
+    pub pending_deferred: RefCell<VecDeque<DeferredAction>>,
     pub ui_push_pending: Cell<bool>,
     pub ui_last_push_ms: Cell<u64>,
+    pub confirming_close: Cell<bool>,
     pub closing: Cell<bool>,
     pub close_finished: Cell<bool>,
     pub extensions_synced: Cell<bool>,
     pub env_retry_count: Cell<u8>,
     pub env_recovering: Cell<bool>,
+    pub picker_active_tabs: RefCell<std::collections::HashSet<u64>>,
+    pub code_allowed_paths: RefCell<std::collections::HashSet<std::path::PathBuf>>,
+    pub code_allowed_folders: RefCell<Vec<std::path::PathBuf>>,
 }
 
 impl BrowserApp {
@@ -662,34 +853,41 @@ impl BrowserApp {
             popup_anchor: Cell::new((0, 0)),
             popup_screen_rect: Cell::new((0, 0, 0, 0)),
             pending_close: RefCell::new(Vec::new()),
+            pending_deferred: RefCell::new(VecDeque::new()),
             ui_push_pending: Cell::new(false),
             ui_last_push_ms: Cell::new(0),
+            confirming_close: Cell::new(false),
             closing: Cell::new(false),
             close_finished: Cell::new(false),
             extensions_synced: Cell::new(false),
             env_retry_count: Cell::new(0),
             env_recovering: Cell::new(false),
+            picker_active_tabs: RefCell::new(std::collections::HashSet::new()),
+            code_allowed_paths: RefCell::new(std::collections::HashSet::new()),
+            code_allowed_folders: RefCell::new(Vec::new()),
         })
     }
 
     pub fn post_deferred(&self, action: DeferredAction) {
         let hwnd = self.hwnd.get();
         if hwnd.0.is_null() {
+            // Ensure download deferrals are completed cleanly if window is already gone
+            if let DeferredAction::PromptDownloadSaveAs { deferral, .. } = action {
+                unsafe {
+                    let _ = deferral.Complete();
+                }
+            }
             return;
         }
-        let ptr = Box::into_raw(Box::new(action));
-        let ok = unsafe {
-            PostMessageW(
-                hwnd,
-                WM_APP_DEFERRED_ACTION,
-                WPARAM(0),
-                LPARAM(ptr as isize),
-            )
-            .is_ok()
-        };
+        self.pending_deferred.borrow_mut().push_back(action);
+        let ok = unsafe { PostMessageW(hwnd, WM_APP_DEFERRED_ACTION, WPARAM(0), LPARAM(0)).is_ok() };
         if !ok {
-            unsafe {
-                drop(Box::from_raw(ptr));
+            if let Some(DeferredAction::PromptDownloadSaveAs { deferral, .. }) =
+                self.pending_deferred.borrow_mut().pop_back()
+            {
+                unsafe {
+                    let _ = deferral.Complete();
+                }
             }
         }
     }
@@ -779,7 +977,14 @@ impl BrowserApp {
         let w = (cr.right - cr.left).max(1);
         let div_w = self.scale(SPLIT_DIVIDER_LOGICAL).max(4);
         let center_x = cr.left + ((w as f32) * ratio).round() as i32;
-        let left = (center_x - div_w / 2).clamp(cr.left + 80, (cr.right - 80 - div_w).max(cr.left));
+        let max_left = (cr.right - div_w).max(cr.left);
+        let left = if w >= 160 + div_w {
+            let min_x = cr.left + 80;
+            let max_x = (cr.right - 80 - div_w).max(min_x);
+            (center_x - div_w / 2).clamp(min_x, max_x)
+        } else {
+            (center_x - div_w / 2).clamp(cr.left, max_left)
+        };
         Some(RECT {
             left,
             top: cr.top,
@@ -1071,10 +1276,6 @@ impl BrowserApp {
             return;
         }
         let main_hwnd = self.hwnd.get();
-        let mut main_rect = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(main_hwnd, &mut main_rect);
-        }
 
         // Convert client-relative logical coords to screen physical coords
         let mut client_origin = POINT { x: 0, y: 0 };
@@ -1207,7 +1408,8 @@ impl BrowserApp {
         let max_y = (pop_b - sh).min(work_max_y).max(min_y);
         let final_y = desired_y.clamp(min_y, max_y);
 
-        if let Some(wv) = self.submenu_wv.borrow().clone() {
+        let sub_wv_opt = self.submenu_wv.borrow().clone();
+        if let Some(wv) = sub_wv_opt {
             let wide: Vec<u16> = payload_json
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -1256,7 +1458,8 @@ impl BrowserApp {
                 let _ = ShowWindow(submenu_hwnd, SW_HIDE);
             }
         }
-        if let Some(ctrl) = self.submenu_ctrl.borrow().clone() {
+        let sub_ctrl_opt = self.submenu_ctrl.borrow().clone();
+        if let Some(ctrl) = sub_ctrl_opt {
             unsafe {
                 let _ = ctrl.SetIsVisible(false);
             }
@@ -1359,12 +1562,41 @@ impl BrowserApp {
             return;
         }
         unsafe {
-            let mut wp = WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
+            let maximized = IsZoomed(hwnd).as_bool();
+            let rect_opt = if !maximized && !IsIconic(hwnd).as_bool() {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok() {
+                    Some(r)
+                } else {
+                    None
+                }
+            } else {
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                    // Convert workspace coordinates from rcNormalPosition back to screen coordinates
+                    let mut r = wp.rcNormalPosition;
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        let dx = mi.rcWork.left - mi.rcMonitor.left;
+                        let dy = mi.rcWork.top - mi.rcMonitor.top;
+                        r.left += dx;
+                        r.right += dx;
+                        r.top += dy;
+                        r.bottom += dy;
+                    }
+                    Some(r)
+                } else {
+                    None
+                }
             };
-            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
-                let r = wp.rcNormalPosition;
+            if let Some(r) = rect_opt {
                 let w = (r.right - r.left).max(520);
                 let h = (r.bottom - r.top).max(380);
                 let bounds = WindowBounds {
@@ -1372,7 +1604,7 @@ impl BrowserApp {
                     y: r.top,
                     width: w,
                     height: h,
-                    maximized: IsZoomed(hwnd).as_bool(),
+                    maximized,
                 };
                 let mut st = self.state.borrow_mut();
                 st.storage.settings.window_bounds = Some(bounds);
@@ -1432,7 +1664,7 @@ impl BrowserApp {
             }
             if let Some(u) = url {
                 if !u.is_empty() {
-                    cmd.arg(u);
+                    cmd.arg("--").arg(u);
                 }
             }
             let _ = cmd.spawn();
@@ -1459,35 +1691,60 @@ impl BrowserApp {
         use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
         use windows_core::Interface;
 
+        let trimmed_url = url.trim();
+        if !is_http_or_https_url(trimmed_url) {
+            return Err("HTTP 또는 HTTPS 웹 페이지만 앱 바로가기로 만들 수 있습니다".to_string());
+        }
+
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe_str = exe.to_string_lossy().to_string();
-        let desktop = std::env::var("USERPROFILE")
-            .map(|p| std::path::PathBuf::from(p).join("Desktop"))
-            .map_err(|_| "바탕화면 경로를 찾을 수 없습니다".to_string())?;
+
+        // Use SHGetKnownFolderPath so OneDrive/redirected Desktop folders work properly
+        let desktop: std::path::PathBuf = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), None)
+                .ok()
+                .and_then(|pwstr| {
+                    let s = pwstr.to_string().ok();
+                    CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+                    s.filter(|p| !p.is_empty()).map(std::path::PathBuf::from)
+                })
+        }
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|p| std::path::PathBuf::from(p).join("Desktop"))
+        })
+        .ok_or_else(|| "바탕화면 경로를 찾을 수 없습니다".to_string())?;
         let _ = std::fs::create_dir_all(&desktop);
 
         let raw_name = if title.trim().is_empty() {
-            crate::adblock::extract_host(url).unwrap_or_else(|| "CrBrowser App".to_string())
+            crate::adblock::extract_host(trimmed_url).unwrap_or_else(|| "CrBrowser App".to_string())
         } else {
             title.trim().to_string()
         };
         let sanitized: String = raw_name
             .chars()
-            .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control())
+            .filter(|c| {
+                !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control()
+            })
             .take(56)
             .collect::<String>()
-            .trim()
-            .trim_end_matches('.')
+            .trim_matches(|c| c == ' ' || c == '.')
             .to_string();
-        let safe_name = if sanitized.is_empty() {
+        let safe_name = if sanitized.is_empty() || is_windows_reserved_name(&sanitized) {
             "CrBrowser App".to_string()
         } else {
             sanitized
         };
         let lnk_path = desktop.join(format!("{safe_name}.lnk"));
 
-        let prof = self.state.borrow().storage.profile_id.clone();
-        let escaped_url = url.replace('"', "");
+        let prof = crate::storage::sanitize_profile_id(&self.state.borrow().storage.profile_id);
+        let escaped_url: String = trimmed_url
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\0'))
+            .collect::<String>()
+            .trim_end_matches('\\')
+            .to_string();
         let args = if !prof.is_empty() && prof != "default" {
             format!("--profile \"{prof}\" --app=\"{escaped_url}\"")
         } else {
@@ -1524,23 +1781,48 @@ impl BrowserApp {
         Ok(format!("{safe_name}.lnk"))
     }
 
-    pub fn open_path_in_shell(&self, path: &str, reveal_folder: bool) {
+    pub fn open_path_in_shell(&self, path: &str, reveal_folder: bool) -> bool {
+        if path.is_empty() || path.contains('\0') {
+            return false;
+        }
         if reveal_folder {
-            let arg = format!("/select,\"{path}\"");
-            let arg_w: Vec<u16> = arg.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                ShellExecuteW(
-                    self.hwnd.get(),
-                    w!("open"),
-                    w!("explorer.exe"),
-                    PCWSTR(arg_w.as_ptr()),
-                    PCWSTR::null(),
-                    SW_SHOW,
-                );
-            }
-        } else {
+            // PIDL-based SHOpenFolderAndSelectItems avoids explorer.exe command-line injection
             let p_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
+                let pidl = ILCreateFromPathW(PCWSTR(p_w.as_ptr()));
+                if !pidl.is_null() {
+                    let ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+                    ILFree(Some(pidl));
+                    if ok {
+                        return true;
+                    }
+                }
+            }
+            // Fallback: open parent directory safely without interpolating quotes into explorer.exe
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                if parent.is_dir() {
+                    let par_w: Vec<u16> = parent
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let h = unsafe {
+                        ShellExecuteW(
+                            self.hwnd.get(),
+                            w!("open"),
+                            PCWSTR(par_w.as_ptr()),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            SW_SHOW,
+                        )
+                    };
+                    return (h.0 as isize) > 32;
+                }
+            }
+            false
+        } else {
+            let p_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let h = unsafe {
                 ShellExecuteW(
                     self.hwnd.get(),
                     w!("open"),
@@ -1548,8 +1830,9 @@ impl BrowserApp {
                     PCWSTR::null(),
                     PCWSTR::null(),
                     SW_SHOW,
-                );
-            }
+                )
+            };
+            (h.0 as isize) > 32
         }
     }
 
@@ -1560,7 +1843,7 @@ impl BrowserApp {
     }
 
     pub fn request_close(self: &Rc<Self>) {
-        if self.closing.get() {
+        if self.closing.get() || self.confirming_close.get() {
             return;
         }
         let (in_progress, tab_count, confirm_multi, clear_on_exit) = {
@@ -1573,6 +1856,7 @@ impl BrowserApp {
             )
         };
         if in_progress > 0 {
+            self.confirming_close.set(true);
             let res = unsafe {
                 MessageBoxW(
                     self.hwnd.get(),
@@ -1581,10 +1865,12 @@ impl BrowserApp {
                     MB_YESNO | MB_ICONWARNING,
                 )
             };
+            self.confirming_close.set(false);
             if res != IDYES {
                 return;
             }
         } else if confirm_multi && tab_count >= 2 {
+            self.confirming_close.set(true);
             let msg = format!(
                 "현재 {tab_count}개의 탭이 열려 있습니다.\n모든 탭을 닫고 CrBrowser를 종료하시겠습니까?"
             );
@@ -1597,6 +1883,7 @@ impl BrowserApp {
                     MB_YESNO | MB_ICONWARNING,
                 )
             };
+            self.confirming_close.set(false);
             if res != IDYES {
                 return;
             }
@@ -1655,8 +1942,20 @@ impl BrowserApp {
             }
         }
 
-        // Explicitly close and release all WebView2 controllers BEFORE DestroyWindow so COM/RPC
-        // teardown completes cleanly without leaving 0-window zombie processes behind!
+        // Drain any queued deferred actions (completing COM download deferrals cleanly)
+        let pending_actions: Vec<DeferredAction> =
+            self.pending_deferred.borrow_mut().drain(..).collect();
+        for act in pending_actions {
+            if let DeferredAction::PromptDownloadSaveAs { deferral, .. } = act {
+                unsafe {
+                    let _ = deferral.Complete();
+                }
+            }
+        }
+        clear_async_events_for_hwnd(main_hwnd);
+
+        // Explicitly close and release all WebView2 controllers BEFORE DestroyWindow.
+        // Bind taken controllers in separate `let` statements so RefMut drops BEFORE COM Close()!
         self.flush_closed_webviews();
         let tab_ctrls: Vec<(ICoreWebView2Controller, Option<ICoreWebView2>)> = {
             let mut st = self.state.borrow_mut();
@@ -1672,35 +1971,44 @@ impl BrowserApp {
             drop(wv);
             drop(ctrl);
         }
-        if let Some(ctrl) = self.submenu_ctrl.borrow_mut().take() {
+        let sub_ctrl = self.submenu_ctrl.borrow_mut().take();
+        let sub_wv = self.submenu_wv.borrow_mut().take();
+        if let Some(ctrl) = sub_ctrl {
             unsafe {
                 let _ = ctrl.Close();
             }
+            drop(sub_wv);
             drop(ctrl);
         }
-        self.submenu_wv.borrow_mut().take();
-        if let Some(ctrl) = self.popup_ctrl.borrow_mut().take() {
+        let pop_ctrl = self.popup_ctrl.borrow_mut().take();
+        let pop_wv = self.popup_wv.borrow_mut().take();
+        if let Some(ctrl) = pop_ctrl {
             unsafe {
                 let _ = ctrl.Close();
             }
+            drop(pop_wv);
             drop(ctrl);
         }
-        self.popup_wv.borrow_mut().take();
-        if let Some(ctrl) = self.vtabs_ctrl.borrow_mut().take() {
+        let vt_ctrl = self.vtabs_ctrl.borrow_mut().take();
+        let vt_wv = self.vtabs_wv.borrow_mut().take();
+        if let Some(ctrl) = vt_ctrl {
             unsafe {
                 let _ = ctrl.Close();
             }
+            drop(vt_wv);
             drop(ctrl);
         }
-        self.vtabs_wv.borrow_mut().take();
-        if let Some(ctrl) = self.chrome_ctrl.borrow_mut().take() {
+        let ch_ctrl = self.chrome_ctrl.borrow_mut().take();
+        let ch_wv = self.chrome_wv.borrow_mut().take();
+        if let Some(ctrl) = ch_ctrl {
             unsafe {
                 let _ = ctrl.Close();
             }
+            drop(ch_wv);
             drop(ctrl);
         }
-        self.chrome_wv.borrow_mut().take();
-        self.env.borrow_mut().take();
+        let env = self.env.borrow_mut().take();
+        drop(env);
 
         unsafe {
             if !submenu_hwnd.0.is_null() {
@@ -1732,7 +2040,7 @@ pub fn measure_browser_memory_mb() -> (f64, f64, usize) {
         if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).as_bool() {
             host_bytes = pmc.WorkingSetSize;
         }
-        let mut pids = vec![0u32; 1024];
+        let mut pids = vec![0u32; 4096];
         let mut needed: u32 = 0;
         if K32EnumProcesses(
             pids.as_mut_ptr(),
@@ -1742,7 +2050,7 @@ pub fn measure_browser_memory_mb() -> (f64, f64, usize) {
         .as_bool()
         {
             let count = (needed as usize) / std::mem::size_of::<u32>();
-            let mut img = [0u16; 260];
+            let mut img = [0u16; 512];
             for &pid in &pids[..count.min(pids.len())] {
                 if pid == 0 {
                     continue;
@@ -1776,7 +2084,7 @@ pub fn measure_browser_memory_mb() -> (f64, f64, usize) {
 
 fn parse_hex_colorref(hex: &str) -> Option<COLORREF> {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() != 6 {
+    if s.len() != 6 || !s.is_ascii() {
         return None;
     }
     let r = u32::from_str_radix(&s[0..2], 16).ok()?;
@@ -1791,8 +2099,8 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
         // Win32 MAKEINTRESOURCEW(1): integer resource ID for ICON 1 in assets/app.rc
         #[allow(clippy::manual_dangling_ptr)]
         let hicon = LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default();
-        let bg_brush = CreateSolidBrush(COLORREF(0x001E1918)); // #18191e (BGR)
 
+        // Use null hbrBackground (WM_ERASEBKGND returns 1 & WM_PAINT fills) to avoid leaking/sharing GDI brushes
         let main_class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
@@ -1801,24 +2109,23 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
             hIcon: hicon,
             hIconSm: hicon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: bg_brush,
+            hbrBackground: HBRUSH::default(),
             lpszClassName: w!("CBrowserMainWindow"),
             ..Default::default()
         };
-        RegisterClassExW(&main_class);
+        let _ = RegisterClassExW(&main_class);
 
-        let popup_brush = CreateSolidBrush(COLORREF(0x0028211F)); // #1f2128 (BGR)
         let popup_class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(popup_wnd_proc),
             hInstance: hinstance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: popup_brush,
+            hbrBackground: HBRUSH::default(),
             lpszClassName: w!("CBrowserPopupWindow"),
             ..Default::default()
         };
-        RegisterClassExW(&popup_class);
+        let _ = RegisterClassExW(&popup_class);
 
         let submenu_class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1826,11 +2133,11 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
             lpfnWndProc: Some(submenu_wnd_proc),
             hInstance: hinstance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: popup_brush,
+            hbrBackground: HBRUSH::default(),
             lpszClassName: w!("CBrowserSubmenuWindow"),
             ..Default::default()
         };
-        RegisterClassExW(&submenu_class);
+        let _ = RegisterClassExW(&submenu_class);
 
         let title = if app.state.borrow().storage.incognito {
             w!("CrBrowser (시크릿)")
@@ -1870,8 +2177,8 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
             } else {
                 let saved = app.state.borrow().storage.settings.window_bounds.clone();
                 if let Some(b) = saved {
-                    let w = b.width.clamp(520, 3840);
-                    let h = b.height.clamp(380, 2160);
+                    let w = b.width.clamp(520, 7680);
+                    let h = b.height.clamp(380, 4320);
                     let rect = RECT {
                         left: b.x,
                         top: b.y,
@@ -1900,11 +2207,11 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
         };
 
         let raw_ptr = Rc::into_raw(Rc::clone(app)) as *const std::ffi::c_void;
-        let hwnd = CreateWindowExW(
+        let hwnd = match CreateWindowExW(
             WS_EX_APPWINDOW,
             w!("CBrowserMainWindow"),
             title,
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             init_x,
             init_y,
             init_w,
@@ -1913,7 +2220,13 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
             None,
             hinstance,
             Some(raw_ptr),
-        )?;
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(Rc::from_raw(raw_ptr as *const BrowserApp));
+                return Err(e);
+            }
+        };
 
         app.hwnd.set(hwnd);
         DragAcceptFiles(hwnd, true);
@@ -1930,11 +2243,11 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
 
         // Owned floating popup window (for Omnibox suggestions, menus, popovers)
         let popup_ptr = Rc::into_raw(Rc::clone(app)) as *const std::ffi::c_void;
-        let popup_hwnd = CreateWindowExW(
+        let popup_hwnd = match CreateWindowExW(
             WS_EX_TOOLWINDOW,
             w!("CBrowserPopupWindow"),
             w!(""),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
             320,
@@ -1943,16 +2256,23 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
             None,
             hinstance,
             Some(popup_ptr),
-        )?;
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(Rc::from_raw(popup_ptr as *const BrowserApp));
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
+        };
         app.popup_hwnd.set(popup_hwnd);
 
-        // Dedicated floating submenu window for 3-dot hover flyouts (never steals focus or resizes main menu)
+        // Dedicated floating submenu window for 3-dot hover flyouts
         let submenu_ptr = Rc::into_raw(Rc::clone(app)) as *const std::ffi::c_void;
-        let submenu_hwnd = CreateWindowExW(
+        let submenu_hwnd = match CreateWindowExW(
             WS_EX_TOOLWINDOW | windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE,
             w!("CBrowserSubmenuWindow"),
             w!(""),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
             278,
@@ -1961,7 +2281,15 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
             None,
             hinstance,
             Some(submenu_ptr),
-        )?;
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(Rc::from_raw(submenu_ptr as *const BrowserApp));
+                let _ = DestroyWindow(popup_hwnd);
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
+        };
         app.submenu_hwnd.set(submenu_hwnd);
 
         app.apply_window_theme();
@@ -2016,13 +2344,19 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
-        let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
-        if !cs.lpCreateParams.is_null() {
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+        if lparam.0 != 0 {
+            let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            let existing = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                cs.lpCreateParams as isize,
             );
+            if existing == 0 && !cs.lpCreateParams.is_null() {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                    cs.lpCreateParams as isize,
+                );
+            }
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -2033,12 +2367,12 @@ unsafe extern "system" fn main_wnd_proc(
 
     match msg {
         WM_NCCALCSIZE => {
-            if wparam.0 != 0 {
+            if wparam.0 != 0 && lparam.0 != 0 {
                 let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
                 let is_fs = app.state.borrow().fullscreen;
                 if !is_fs && IsZoomed(hwnd).as_bool() {
-                    // Prevent maximized borderless window from overflowing past monitor work area
-                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    // Use MonitorFromRect(&params.rgrc[0]) so cross-monitor maximize picks the target monitor
+                    let mon = MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST);
                     let mut mi = MONITORINFO {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
@@ -2110,19 +2444,22 @@ unsafe extern "system" fn main_wnd_proc(
         }
 
         WM_SETCURSOR => {
-            if let Some(div) = app.split_divider_rect() {
-                let mut pt = POINT::default();
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
-                let _ = ScreenToClient(hwnd, &mut pt);
-                if app.dragging_split.get()
-                    || (pt.x >= div.left - 2
-                        && pt.x <= div.right + 2
-                        && pt.y >= div.top
-                        && pt.y <= div.bottom)
-                {
-                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
-                        SetCursor(cur);
-                        return LRESULT(1);
+            let hit = (lparam.0 & 0xFFFF) as u32;
+            if hit == HTCLIENT || app.dragging_split.get() {
+                if let Some(div) = app.split_divider_rect() {
+                    let mut pt = POINT::default();
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    if app.dragging_split.get()
+                        || (pt.x >= div.left - 2
+                            && pt.x <= div.right + 2
+                            && pt.y >= div.top
+                            && pt.y <= div.bottom)
+                    {
+                        if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
+                            SetCursor(cur);
+                            return LRESULT(1);
+                        }
                     }
                 }
             }
@@ -2162,6 +2499,13 @@ unsafe extern "system" fn main_wnd_proc(
                 let _ = ReleaseCapture();
                 app.state.borrow().save_session();
                 return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if app.dragging_split.replace(false) {
+                app.state.borrow().save_session();
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -2225,9 +2569,12 @@ unsafe extern "system" fn main_wnd_proc(
         }
 
         WM_GETMINMAXINFO => {
-            let mmi = &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO);
-            mmi.ptMinTrackSize.x = app.scale(520);
-            mmi.ptMinTrackSize.y = app.scale(380);
+            if lparam.0 != 0 {
+                let mmi =
+                    &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO);
+                mmi.ptMinTrackSize.x = app.scale(520);
+                mmi.ptMinTrackSize.y = app.scale(380);
+            }
             LRESULT(0)
         }
 
@@ -2249,10 +2596,12 @@ unsafe extern "system" fn main_wnd_proc(
 
         WM_MOVE => {
             app.hide_popup();
-            if let Some(ctrl) = app.chrome_ctrl.borrow().clone() {
+            let chrome_c = app.chrome_ctrl.borrow().clone();
+            if let Some(ctrl) = chrome_c {
                 let _ = ctrl.NotifyParentWindowPositionChanged();
             }
-            if let Some(ctrl) = app.vtabs_ctrl.borrow().clone() {
+            let vtabs_c = app.vtabs_ctrl.borrow().clone();
+            if let Some(ctrl) = vtabs_c {
                 let _ = ctrl.NotifyParentWindowPositionChanged();
             }
             let vis_ctrls: Vec<ICoreWebView2Controller> = {
@@ -2274,16 +2623,18 @@ unsafe extern "system" fn main_wnd_proc(
             if new_dpi > 0 {
                 app.dpi.set(new_dpi);
             }
-            let suggested = &*(lparam.0 as *const RECT);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            if lparam.0 != 0 {
+                let suggested = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             app.layout_webviews();
             LRESULT(0)
         }
@@ -2293,11 +2644,9 @@ unsafe extern "system" fn main_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
             let (bg_col, div_col, acc_col, _) = app.theme_colors();
             let bg = CreateSolidBrush(bg_col);
-            let _ = FillRect(hdc, &rc, bg);
+            let _ = FillRect(hdc, &ps.rcPaint, bg);
             let _ = DeleteObject(bg);
 
             // Paint Split View divider and subtle active-pane indicator
@@ -2349,6 +2698,9 @@ unsafe extern "system" fn main_wnd_proc(
             let cds_ptr = lparam.0 as *const CopyDataStruct;
             if !cds_ptr.is_null() {
                 let cds = &*cds_ptr;
+                if (cds.cb_data as usize) > MAX_COPYDATA_BYTES {
+                    return LRESULT(0);
+                }
                 if cds.dw_data == COPYDATA_OPEN_URL_MAGIC {
                     // Never hijack normal external links into Incognito, App Mode, or secondary-profile windows
                     let accept_default = {
@@ -2376,6 +2728,10 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     return LRESULT(1);
                 } else if cds.dw_data == COPYDATA_MERGE_PREVIEW_MAGIC {
+                    let sender = HWND(wparam.0 as *mut std::ffi::c_void);
+                    if !is_sender_same_crbrowser_exe(sender) {
+                        return LRESULT(0);
+                    }
                     let active = if cds.cb_data > 0 && !cds.lp_data.is_null() {
                         *(cds.lp_data as *const u8) != 0
                     } else {
@@ -2387,6 +2743,10 @@ unsafe extern "system" fn main_wnd_proc(
                     && cds.cb_data > 0
                     && !cds.lp_data.is_null()
                 {
+                    let sender = HWND(wparam.0 as *mut std::ffi::c_void);
+                    if !is_sender_same_crbrowser_exe(sender) {
+                        return LRESULT(0);
+                    }
                     let slice = std::slice::from_raw_parts(
                         cds.lp_data as *const u8,
                         cds.cb_data as usize,
@@ -2424,82 +2784,46 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
 
-        WM_APP_UPDATE_EVENT => {
-            let ptr = lparam.0 as *mut crate::updater::UpdateCheckOutcome;
-            if !ptr.is_null() {
-                let outcome = unsafe { Box::from_raw(ptr) };
-                webview::handle_update_outcome(&app, *outcome);
-            }
-            LRESULT(0)
-        }
-
-        WM_APP_TRANSLATE_RESULT => {
-            let ptr = lparam.0 as *mut crate::extensions::TranslateOutcome;
-            if !ptr.is_null() {
-                let outcome = unsafe { Box::from_raw(ptr) };
-                webview::handle_translate_outcome(&app, *outcome);
-            }
-            LRESULT(0)
-        }
-
-        WM_APP_TRANSLATE_BATCH_RESULT => {
-            let ptr = lparam.0 as *mut crate::extensions::BatchTranslateOutcome;
-            if !ptr.is_null() {
-                let outcome = unsafe { Box::from_raw(ptr) };
-                webview::handle_batch_translate_outcome(&app, *outcome);
-            }
-            LRESULT(0)
-        }
-
-        WM_APP_CODE_RUN_RESULT => {
-            let ptr = lparam.0 as *mut crate::code_runner::CodeRunOutcome;
-            if !ptr.is_null() {
-                let outcome = unsafe { Box::from_raw(ptr) };
-                webview::handle_code_run_outcome(&app, *outcome);
-            }
-            LRESULT(0)
-        }
-
-        WM_APP_SUGGEST_RESULT => {
-            let ptr = lparam.0 as *mut crate::extensions::SuggestOutcome;
-            if !ptr.is_null() {
-                let outcome = unsafe { Box::from_raw(ptr) };
-                if !app.closing.get() {
-                    webview::handle_suggest_outcome(&app, *outcome);
-                }
-            }
-            LRESULT(0)
-        }
-
-        WM_APP_CRX_INSTALL_RESULT => {
-            let ptr = lparam.0 as *mut crate::ext_store::CrxInstallOutcome;
-            if !ptr.is_null() {
-                let outcome = unsafe { Box::from_raw(ptr) };
-                if !app.closing.get() {
-                    webview::handle_crx_install_outcome(&app, *outcome);
-                }
-            }
-            LRESULT(0)
-        }
-
-        WM_APP_ADBLOCK_UPDATED => {
-            let ptr = lparam.0 as *mut crate::adblock::AdblockUpdateOutcome;
-            if !ptr.is_null() {
-                let outcome = unsafe { Box::from_raw(ptr) };
-                if !app.closing.get() {
-                    webview::handle_adblock_update_outcome(&app, *outcome);
+        WM_APP_ASYNC_EVENT => {
+            let events = drain_async_events_for_hwnd(hwnd);
+            if !app.closing.get() {
+                for ev in events {
+                    if app.closing.get() {
+                        break;
+                    }
+                    match ev {
+                        AppAsyncEvent::Update(o) => webview::handle_update_outcome(&app, o),
+                        AppAsyncEvent::Translate(o) => webview::handle_translate_outcome(&app, o),
+                        AppAsyncEvent::TranslateBatch(o) => {
+                            webview::handle_batch_translate_outcome(&app, o)
+                        }
+                        AppAsyncEvent::CodeRun(o) => webview::handle_code_run_outcome(&app, o),
+                        AppAsyncEvent::Suggest(o) => webview::handle_suggest_outcome(&app, o),
+                        AppAsyncEvent::CrxInstall(o) => {
+                            webview::handle_crx_install_outcome(&app, o)
+                        }
+                        AppAsyncEvent::AdblockUpdated(o) => {
+                            webview::handle_adblock_update_outcome(&app, o)
+                        }
+                    }
                 }
             }
             LRESULT(0)
         }
 
         WM_APP_DEFERRED_ACTION => {
-            let ptr = lparam.0 as *mut DeferredAction;
-            if !ptr.is_null() {
-                let action = unsafe { Box::from_raw(ptr) };
-                if !app.closing.get() {
-                    webview::handle_deferred_action(&app, *action);
+            loop {
+                let next_action = app.pending_deferred.borrow_mut().pop_front();
+                let Some(action) = next_action else {
+                    break;
+                };
+                if app.closing.get() {
+                    if let DeferredAction::PromptDownloadSaveAs { deferral, .. } = action {
+                        let _ = deferral.Complete();
+                    }
+                    continue;
                 }
+                webview::handle_deferred_action(&app, action);
             }
             LRESULT(0)
         }
@@ -2512,9 +2836,17 @@ unsafe extern "system" fn main_wnd_proc(
         WM_ACTIVATE => {
             let active_state = (wparam.0 & 0xFFFF) as u32;
             if active_state == 0 {
-                // Main window deactivated; if newly active window is not our popup, hide popup
+                // Main window deactivated; keep popup open if focus moved to popup/submenu or its child WebView2 HWND
                 let other = HWND(lparam.0 as *mut std::ffi::c_void);
-                if other != app.popup_hwnd.get() && other != app.submenu_hwnd.get() {
+                let pop = app.popup_hwnd.get();
+                let sub = app.submenu_hwnd.get();
+                let is_pop = !pop.0.is_null()
+                    && !other.0.is_null()
+                    && (other == pop || IsChild(pop, other).as_bool());
+                let is_sub = !sub.0.is_null()
+                    && !other.0.is_null()
+                    && (other == sub || IsChild(sub, other).as_bool());
+                if !is_pop && !is_sub {
                     app.hide_popup();
                 }
             }
@@ -2555,6 +2887,12 @@ unsafe extern "system" fn main_wnd_proc(
             if !app.closing.get() {
                 crate::storage::flush_disk_writes();
             }
+            clear_async_events_for_hwnd(hwnd);
+            let extra_dirs: Vec<std::path::PathBuf> =
+                std::mem::take(&mut app.state.borrow_mut().extra_incognito_dirs);
+            for d in extra_dirs {
+                crate::storage::cleanup_incognito_dir(&d);
+            }
             app.state.borrow().storage.cleanup_incognito();
             // Drop the Rc stored in GWLP_USERDATA
             let ptr = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
@@ -2580,13 +2918,19 @@ unsafe extern "system" fn popup_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
-        let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
-        if !cs.lpCreateParams.is_null() {
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+        if lparam.0 != 0 {
+            let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            let existing = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                cs.lpCreateParams as isize,
             );
+            if existing == 0 && !cs.lpCreateParams.is_null() {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                    cs.lpCreateParams as isize,
+                );
+            }
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -2596,6 +2940,22 @@ unsafe extern "system" fn popup_wnd_proc(
     };
 
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                let suggested = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            LRESULT(0)
+        }
         windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE => {
             if app.popup_no_activate.get() {
                 return LRESULT(3); // MA_NOACTIVATE
@@ -2609,8 +2969,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 let sub = app.submenu_hwnd.get();
                 let is_sub = !sub.0.is_null()
                     && !other.0.is_null()
-                    && (other == sub
-                        || windows::Win32::UI::WindowsAndMessaging::IsChild(sub, other).as_bool());
+                    && (other == sub || IsChild(sub, other).as_bool());
                 if !is_sub {
                     app.hide_popup();
                 }
@@ -2639,13 +2998,19 @@ unsafe extern "system" fn submenu_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
-        let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
-        if !cs.lpCreateParams.is_null() {
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+        if lparam.0 != 0 {
+            let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            let existing = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                cs.lpCreateParams as isize,
             );
+            if existing == 0 && !cs.lpCreateParams.is_null() {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                    cs.lpCreateParams as isize,
+                );
+            }
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -2655,6 +3020,22 @@ unsafe extern "system" fn submenu_wnd_proc(
     };
 
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                let suggested = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            LRESULT(0)
+        }
         windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE => {
             LRESULT(3) // MA_NOACTIVATE: never steal focus from main menu popup
         }
@@ -2665,8 +3046,7 @@ unsafe extern "system" fn submenu_wnd_proc(
                 let pop = app.popup_hwnd.get();
                 let is_pop = !pop.0.is_null()
                     && !other.0.is_null()
-                    && (other == pop
-                        || windows::Win32::UI::WindowsAndMessaging::IsChild(pop, other).as_bool());
+                    && (other == pop || IsChild(pop, other).as_bool());
                 if !is_pop {
                     app.hide_popup();
                 }
@@ -2685,5 +3065,23 @@ unsafe extern "system" fn submenu_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_colorref_rejects_multibyte_utf8() {
+        assert!(parse_hex_colorref("#4f8cff").is_some());
+        assert_eq!(parse_hex_colorref("빨강"), None);
+        assert_eq!(parse_hex_colorref("#빨강"), None);
+    }
+
+    #[test]
+    fn sanitize_dialog_name_handles_invalid_chars() {
+        assert_eq!(sanitize_dialog_default_name("a:b*c?.pdf", "page.pdf"), "a_b_c_.pdf");
+        assert_eq!(sanitize_dialog_default_name("CON", "page.pdf"), "page.pdf");
     }
 }

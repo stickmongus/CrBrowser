@@ -18,7 +18,6 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment6, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NavigationCompletedEventArgs2, ICoreWebView2NewWindowRequestedEventArgs,
     ICoreWebView2Profile2, ICoreWebView2Profile7, ICoreWebView2Settings2, ICoreWebView2Settings4,
-    ICoreWebView2Settings8,
     ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_2,
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8, ICoreWebView2_9,
     COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
@@ -56,6 +55,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED,
     COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS,
     COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
     COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET,
     COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED,
@@ -106,19 +107,23 @@ const UNLOCK_RIGHT_CLICK_JS: &str = r#"
 
 const VIDEO_PIP_JS: &str = r#"
 (async function() {
+  const send = (status) => {
+    try { window.chrome?.webview?.postMessage({ __cr_ext: 'pip_result', status }); } catch {}
+  };
   const videos = Array.from(document.querySelectorAll('video')).filter(v => v.readyState >= 2);
   const v = videos.find(x => !x.paused) || videos[0];
-  if (!v) return 'NO_VIDEO';
+  if (!v) { send('NO_VIDEO'); return; }
   try {
     if (document.pictureInPictureElement) {
       await document.exitPictureInPicture();
-      return 'EXITED';
+      send('EXITED');
+      return;
     }
     v.removeAttribute('disablePictureInPicture');
     await v.requestPictureInPicture();
-    return 'ENTERED';
+    send('ENTERED');
   } catch (e) {
-    return 'ERR:' + e.message;
+    send('ERR:' + (e && e.message ? e.message : 'failed'));
   }
 })();
 "#;
@@ -533,15 +538,14 @@ pub fn handle_adblock_update_outcome(app: &Rc<BrowserApp>, outcome: adblock::Adb
 }
 
 fn reload_adblock_engine_and_sync(app: &Rc<BrowserApp>) {
-    let (cache_dir, custom_domains, allowed_domains) = {
+    let (custom_domains, allowed_domains) = {
         let st = app.state.borrow();
         (
-            st.storage.adblock_cache_dir(),
             st.storage.settings.adblock_custom_domains.clone(),
             st.storage.settings.adblock_allowed_domains.clone(),
         )
     };
-    let _ = adblock::reload_engine(&cache_dir, &custom_domains, &allowed_domains);
+    let _ = adblock::update_user_domains(&custom_domains, &allowed_domains);
     force_sync_adblock_to_all_tabs(app);
 }
 
@@ -557,6 +561,7 @@ fn start_element_picker(app: &BrowserApp, tab_id: u64) {
         })
     };
     if let Some(wv) = wv_opt {
+        app.picker_active_tabs.borrow_mut().insert(tab_id);
         let js_w = to_wide(adblock::ELEMENT_PICKER_JS);
         unsafe {
             let _ = wv.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
@@ -735,6 +740,7 @@ pub fn init_environment(app: Rc<BrowserApp>) {
             now_millis()
         ));
         let _ = std::fs::create_dir_all(&dir);
+        app.state.borrow_mut().extra_incognito_dirs.push(dir.clone());
         (dir.to_string_lossy().to_string(), true)
     } else {
         (base_data_dir, false)
@@ -744,9 +750,7 @@ pub fn init_environment(app: Rc<BrowserApp>) {
     let options = CoreWebView2EnvironmentOptions::default();
     if attempt < 2 || use_recovery_dir {
         unsafe {
-            options.set_additional_browser_arguments(
-                "--process-per-site --disable-features=msSmartScreenProtection --safebrowsing-disable-download-protection".to_string(),
-            );
+            options.set_additional_browser_arguments("--process-per-site".to_string());
             options.set_are_browser_extensions_enabled(true);
         }
     }
@@ -1419,22 +1423,25 @@ fn ensure_tab_webview_with_popup(
                 }
             };
 
-            let (initial_url, muted, mobile) = {
+            let tab_init = {
                 let mut st = app_clone.state.borrow_mut();
                 if let Some(tab) = st.tab_by_id_mut(tab_id) {
                     tab.controller = Some(ctrl.clone());
                     tab.webview = Some(wv.clone());
                     tab.webview_creating = false;
                     tab.last_active_ms = now_millis();
-                    (tab.url.clone(), tab.muted, tab.mobile_view)
+                    Some((tab.url.clone(), tab.muted, tab.mobile_view))
                 } else {
-                    if let Some((_, deferral)) = popup_opt {
-                        unsafe {
-                            let _ = deferral.Complete();
-                        }
-                    }
-                    return Ok(());
+                    None
                 }
+            };
+            let Some((initial_url, muted, mobile)) = tab_init else {
+                if let Some((_, deferral)) = popup_opt {
+                    unsafe {
+                        let _ = deferral.Complete();
+                    }
+                }
+                return Ok(());
             };
 
             let is_init_internal = pages::is_internal_url(&initial_url);
@@ -1492,12 +1499,6 @@ fn configure_content_webview(
             if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
                 let _ = s4.SetIsGeneralAutofillEnabled(autofill_en);
                 let _ = s4.SetIsPasswordAutosaveEnabled(pw_save_en);
-            }
-            // Custom download manager (`args.SetHandled(true)`) hides Edge's built-in "Keep/Delete"
-            // SmartScreen prompt; disable hidden WebView2 reputation prompts so `.exe`/installer
-            // downloads never stall silently (OS Windows Defender real-time scan still protects files).
-            if let Ok(s8) = settings.cast::<ICoreWebView2Settings8>() {
-                let _ = s8.SetIsReputationCheckingRequired(false);
             }
             if mobile {
                 if let Ok(s2) = settings.cast::<ICoreWebView2Settings2>() {
@@ -1599,8 +1600,8 @@ fn configure_content_webview(
                     };
 
                     let req_url = paused.request.url.as_str();
-                    if req_url.starts_with("https://cbrowser.example")
-                        || !(req_url.starts_with("http://") || req_url.starts_with("https://"))
+                    if pages::is_internal_url(req_url)
+                        || !(crate::storage::is_http_or_https_url(req_url))
                     {
                         continue_req();
                         return Ok(());
@@ -1846,13 +1847,15 @@ fn configure_content_webview(
                         } else {
                             (None, tab.url.clone())
                         }
-                    } else if !uri.is_empty() && !uri.starts_with("data:") {
+                    } else if !uri.is_empty() {
                         let disp = pages::to_display_url(&uri);
                         let is_int = pages::is_internal_url(&disp);
                         tab.url = disp.clone();
                         if is_int {
                             tab.favicon.clear();
                             tab.last_internal_url = Some(disp.clone());
+                        } else {
+                            tab.last_internal_url = None;
                         }
                         tab.ads_blocked = 0;
                         tab.blocked_domains.clear();
@@ -1867,6 +1870,8 @@ fn configure_content_webview(
                     (None, uri.clone())
                 }
             };
+            // Clear Element Picker session on any navigation in this tab
+            app_c.picker_active_tabs.borrow_mut().remove(&tab_id);
             if let Some(prev_internal) = restore_internal_url {
                 unsafe {
                     let _ = args.SetCancel(true);
@@ -2057,7 +2062,7 @@ fn configure_content_webview(
                     tab.loading = false;
                     tab.can_go_back = can_back;
                     tab.can_go_forward = can_fwd;
-                    if !is_about_blank && !display_url.is_empty() && !display_url.starts_with("data:") {
+                    if !is_about_blank && !display_url.is_empty() {
                         tab.url = display_url.clone();
                     }
                     if let Some(t) = pages::internal_route_title(&tab.url) {
@@ -2095,21 +2100,40 @@ fn configure_content_webview(
                     && !display_url.starts_with("data:")
                     && !display_url.is_empty()
                 {
-                    if let Some(orig_http) = st
-                        .tab_by_id_mut(tab_id)
-                        .and_then(|t| t.https_upgraded_from.take())
-                    {
-                        let host = adblock::extract_host(&orig_http)
-                            .unwrap_or_default()
-                            .to_ascii_lowercase();
-                        if !host.is_empty() {
+                    let is_cert_err = matches!(
+                        err_status,
+                        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+                            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+                            | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS
+                            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+                            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
+                    );
+                    if !is_cert_err {
+                        if let Some(orig_http) = st
+                            .tab_by_id_mut(tab_id)
+                            .and_then(|t| t.https_upgraded_from.take())
+                        {
+                            let host = adblock::extract_host(&orig_http)
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            if !host.is_empty() {
+                                if let Some(tab) = st.tab_by_id_mut(tab_id) {
+                                    tab.https_fallback_hosts.insert(host);
+                                }
+                            }
+                            st.set_toast("HTTPS 미지원 사이트 — HTTP로 자동 전환했습니다", "info");
+                            https_fallback_url = Some(orig_http);
+                        } else {
+                            let (code, msg) = describe_web_error(err_status);
+                            show_err_html = Some(pages::error_page_html(&display_url, code, msg));
                             if let Some(tab) = st.tab_by_id_mut(tab_id) {
-                                tab.https_fallback_hosts.insert(host);
+                                tab.pending_error_html = true;
                             }
                         }
-                        st.set_toast("HTTPS 미지원 사이트 — HTTP로 자동 전환했습니다", "info");
-                        https_fallback_url = Some(orig_http);
                     } else {
+                        if let Some(tab) = st.tab_by_id_mut(tab_id) {
+                            tab.https_upgraded_from = None;
+                        }
                         let (code, msg) = describe_web_error(err_status);
                         show_err_html = Some(pages::error_page_html(&display_url, code, msg));
                         if let Some(tab) = st.tab_by_id_mut(tab_id) {
@@ -2158,10 +2182,7 @@ fn configure_content_webview(
                     String::new()
                 }
             };
-            if !src.is_empty()
-                && !src.starts_with("data:")
-                && !src.eq_ignore_ascii_case("about:blank")
-            {
+            if !src.is_empty() && !src.eq_ignore_ascii_case("about:blank") {
                 let display = pages::to_display_url(&src);
                 {
                     let mut st = app_c.state.borrow_mut();
@@ -2323,7 +2344,7 @@ fn configure_content_webview(
         let mut token = EventRegistrationToken::default();
         let handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
             app_c.hide_popup();
-            let pane_changed = {
+            let (pane_changed, was_suspended) = {
                 let mut st = app_c.state.borrow_mut();
                 let new_pane = if st.right_tab_id == Some(tab_id) {
                     ActivePane::Right
@@ -2332,15 +2353,19 @@ fn configure_content_webview(
                 } else {
                     st.active_pane
                 };
+                let mut susp = false;
                 if let Some(tab) = st.tab_by_id_mut(tab_id) {
                     tab.last_active_ms = now_millis();
-                    tab.suspended = false;
+                    susp = tab.suspended;
                 }
                 let changed = st.active_pane != new_pane;
                 st.active_pane = new_pane;
-                changed
+                (changed, susp)
             };
-            if pane_changed {
+            if was_suspended {
+                resume_tab_if_suspended(&app_c, tab_id);
+            }
+            if pane_changed || was_suspended {
                 app_c.layout_webviews();
                 app_c.update_window_title();
                 push_ui_state(&app_c);
@@ -2917,11 +2942,24 @@ fn configure_content_webview(
                     .unwrap_or(false);
                 let token_ok = v["__cr_token"].as_str() == Some(internal_bridge_token());
                 let src_ok = src.eq_ignore_ascii_case("about:blank")
-                    || src.starts_with(pages::INTERNAL_HOST);
+                    || pages::is_internal_url(&src);
                 if tab_is_internal && src_ok && token_ok {
                     handle_internal_page_message(&app_c, tab_id, &json_str);
                 } else {
                     match v["__cr_ext"].as_str() {
+                        Some("pip_result") => {
+                            let status = v["status"].as_str().unwrap_or("");
+                            if status == "NO_VIDEO" {
+                                app_c.state.borrow_mut().set_toast("재생 중인 영상을 찾지 못했습니다", "warn");
+                            } else if status == "ENTERED" {
+                                app_c.state.borrow_mut().set_toast("영상 PiP 모드가 시작되었습니다", "success");
+                            } else if status == "EXITED" {
+                                app_c.state.borrow_mut().set_toast("영상 PiP 모드가 종료되었습니다", "info");
+                            } else if status.starts_with("ERR:") {
+                                app_c.state.borrow_mut().set_toast("이 영상은 PiP 모드를 지원하지 않습니다", "warn");
+                            }
+                            push_ui_state(&app_c);
+                        }
                         Some("find_count") => {
                             let cur = v["current"].as_u64().unwrap_or(0) as usize;
                             let tot = v["total"].as_u64().unwrap_or(0) as usize;
@@ -2978,9 +3016,22 @@ fn configure_content_webview(
                             toggle_tts_reader(&app_c, tab_id);
                         }
                         Some("adblock_pick_rule") => {
-                            let host = adblock::normalize_domain(v["host"].as_str().unwrap_or(""));
+                            // Only accept Element Picker rules from tabs where the user explicitly started the picker
+                            if !app_c.picker_active_tabs.borrow_mut().remove(&tab_id) {
+                                return Ok(());
+                            }
+                            let trusted_host = app_c
+                                .state
+                                .borrow()
+                                .tab_by_id(tab_id)
+                                .and_then(|t| adblock::extract_host(&t.url))
+                                .unwrap_or_default();
+                            let host = adblock::normalize_domain(&trusted_host);
                             let sel = v["selector"].as_str().unwrap_or("").trim();
-                            if !host.is_empty() && !sel.is_empty() && sel.len() <= 260 {
+                            if !host.is_empty()
+                                && host.contains('.')
+                                && adblock::is_valid_standard_css_selector(sel)
+                            {
                                 let rule = format!("{host}##{sel}");
                                 {
                                     let mut st = app_c.state.borrow_mut();
@@ -3607,32 +3658,39 @@ fn build_internal_page_data_json(app: &BrowserApp, display_url: &str) -> Option<
         } else {
             Vec::new()
         };
-        let recent_closed: Vec<Value> = st
-            .closed_tabs
-            .iter()
-            .enumerate()
-            .rev()
-            .take(15)
-            .map(|(idx, c)| {
-                json!({
-                    "index": idx,
-                    "title": if c.title.trim().is_empty() { &c.url } else { &c.title },
-                    "url": c.url,
+        let include_bookmarks = matches!(route.as_str(), "bookmarks" | "newtab");
+        let include_history = matches!(route.as_str(), "history" | "newtab");
+        let include_downloads = route == "downloads";
+        let include_ext = route == "extensions";
+        let recent_closed: Vec<Value> = if route == "newtab" || route == "history" {
+            st.closed_tabs
+                .iter()
+                .enumerate()
+                .rev()
+                .take(15)
+                .map(|(idx, c)| {
+                    json!({
+                        "index": idx,
+                        "title": if c.title.trim().is_empty() { &c.url } else { &c.title },
+                        "url": c.url,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         json!({
             "type": "page_data",
             "route": route,
             "settings": st.storage.settings,
-            "bookmarks": st.storage.bookmarks,
-            "history": st.storage.history,
+            "bookmarks": if include_bookmarks { serde_json::to_value(&st.storage.bookmarks).unwrap_or(Value::Array(Vec::new())) } else { Value::Array(Vec::new()) },
+            "history": if include_history { serde_json::to_value(&st.storage.history).unwrap_or(Value::Array(Vec::new())) } else { Value::Array(Vec::new()) },
             "recent_closed": recent_closed,
-            "speed_dial": st.storage.speed_dial,
-            "downloads": st.storage.downloads,
-            "userscripts": st.storage.userscripts,
-            "browser_extensions": st.storage.browser_extensions,
-            "workspaces": st.storage.workspaces,
+            "speed_dial": if route == "newtab" { serde_json::to_value(&st.storage.speed_dial).unwrap_or(Value::Array(Vec::new())) } else { Value::Array(Vec::new()) },
+            "downloads": if include_downloads { serde_json::to_value(&st.storage.downloads).unwrap_or(Value::Array(Vec::new())) } else { Value::Array(Vec::new()) },
+            "userscripts": if include_ext { serde_json::to_value(&st.storage.userscripts).unwrap_or(Value::Array(Vec::new())) } else { Value::Array(Vec::new()) },
+            "browser_extensions": if include_ext { serde_json::to_value(&st.storage.browser_extensions).unwrap_or(Value::Array(Vec::new())) } else { Value::Array(Vec::new()) },
+            "workspaces": if route == "newtab" || route == "settings" { serde_json::to_value(&st.storage.workspaces).unwrap_or(Value::Array(Vec::new())) } else { Value::Array(Vec::new()) },
             "workspace_files": ws_files,
             "workspace_dir": st.storage.workspace_dir().to_string_lossy().to_string(),
             "task_manager": task_manager,
@@ -4797,6 +4855,12 @@ fn toggle_mobile_view(app: &Rc<BrowserApp>, tab_id: u64) {
             None => return,
         }
     };
+    let is_internal = app
+        .state
+        .borrow()
+        .tab_by_id(tab_id)
+        .map(|t| pages::is_internal_url(&t.url))
+        .unwrap_or(false);
     if let Some(wv) = wv_opt {
         unsafe {
             if let Ok(settings) = wv.Settings() {
@@ -4809,7 +4873,9 @@ fn toggle_mobile_view(app: &Rc<BrowserApp>, tab_id: u64) {
                     let _ = s2.SetUserAgent(PCWSTR(ua_w.as_ptr()));
                 }
             }
-            let _ = wv.Reload();
+            if !is_internal {
+                let _ = wv.Reload();
+            }
         }
     }
     push_ui_state(app);
@@ -4841,21 +4907,9 @@ fn trigger_pip(app: &Rc<BrowserApp>, tab_id: u64) {
         .tab_by_id(tab_id)
         .and_then(|t| t.webview.clone());
     if let Some(wv) = wv_opt {
-        let app_c = Rc::clone(app);
-        let cb = ExecuteScriptCompletedHandler::create(Box::new(move |_, res_json| {
-            if res_json.contains("NO_VIDEO") {
-                app_c.state.borrow_mut().set_toast("재생 중인 영상을 찾지 못했습니다", "warn");
-            } else if res_json.contains("ENTERED") {
-                app_c.state.borrow_mut().set_toast("영상 PiP 모드가 시작되었습니다", "success");
-            } else if res_json.contains("EXITED") {
-                app_c.state.borrow_mut().set_toast("영상 PiP 모드가 종료되었습니다", "info");
-            }
-            push_ui_state(&app_c);
-            Ok(())
-        }));
         let w = to_wide(VIDEO_PIP_JS);
         unsafe {
-            let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), &cb);
+            let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), None);
         }
     }
 }
@@ -5867,18 +5921,16 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 if !url.is_empty() {
                     navigate_active(app, &url);
                 } else if let Some(ans) = pages::eval_math_expression(&query_snapshot) {
-                    // User selected the Calculator row and pressed Enter -> copy result to clipboard!
-                    if let Some(cwv) = app.chrome_wv.borrow().clone() {
-                        let val_json = serde_json::to_string(&ans).unwrap_or_else(|_| "\"\"".into());
-                        let js = format!("try{{navigator.clipboard.writeText({val_json});}}catch{{}}");
-                        let w = to_wide(&js);
-                        unsafe {
-                            let _ = cwv.ExecuteScript(PCWSTR(w.as_ptr()), None);
-                        }
+                    // User selected the Calculator row and pressed Enter -> copy via Win32 clipboard!
+                    if crate::window::copy_text_to_clipboard(&ans) {
+                        app.state
+                            .borrow_mut()
+                            .set_toast(format!("계산 결과 '{ans}' 복사됨"), "success");
+                    } else {
+                        app.state
+                            .borrow_mut()
+                            .set_toast("클립보드 복사에 실패했습니다", "warn");
                     }
-                    app.state
-                        .borrow_mut()
-                        .set_toast(format!("계산 결과 '{ans}' 복사됨"), "success");
                     push_ui_state(app);
                 } else if let Some(input) = v["input"].as_str() {
                     navigate_active(app, input);
@@ -5895,7 +5947,8 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
         }
         "hide_popup" => app.hide_popup(),
         "open_in_browser" => {
-            if let Some(u) = app.state.borrow().focused_tab().map(|t| t.url.clone()) {
+            let url = app.state.borrow().focused_tab().map(|t| t.url.clone());
+            if let Some(u) = url {
                 open_url_in_normal_browser(app, &u);
             }
         }
@@ -6184,10 +6237,16 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             | "set_site_permission"
             | "toggle_https_first"
             | "toggle_block_notifications"
+            | "toggle_site_adblock"
+            | "toggle_site_popup"
+            | "toggle_global_adblock"
+            | "allow_blocked_domain"
+            | "clear_site_cosmetic_rules"
             | "delete_profile"
             | "delete_scrap"
             | "download_pause"
             | "download_resume"
+            | "download_cancel"
             | "ext_toggle"
             | "ext_remove"
             | "ws_save"
@@ -6391,6 +6450,9 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             }
         }
         "copy_toast" => {
+            if let Some(txt) = v["text"].as_str() {
+                let _ = crate::window::copy_text_to_clipboard(txt);
+            }
             let msg = v["message"].as_str().unwrap_or("클립보드에 복사되었습니다");
             app.state.borrow_mut().set_toast(msg, "success");
             push_ui_state(app);
@@ -6537,7 +6599,8 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         "toggle_site_popup" => toggle_site_popup_whitelist(app),
         "start_element_picker" => {
             app.hide_popup();
-            if let Some(id) = app.state.borrow().focused_tab_id() {
+            let id = app.state.borrow().focused_tab_id();
+            if let Some(id) = id {
                 start_element_picker(app, id);
             }
         }
@@ -6850,13 +6913,13 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             }
         }
         "download_open" => {
-            if let Some(p) = v["path"].as_str() {
-                app.open_path_in_shell(p, false);
+            if let Some(p) = resolve_known_download_path(app, &v) {
+                app.open_path_in_shell(&p, false);
             }
         }
         "download_reveal" => {
-            if let Some(p) = v["path"].as_str() {
-                app.open_path_in_shell(p, true);
+            if let Some(p) = resolve_known_download_path(app, &v) {
+                app.open_path_in_shell(&p, true);
             }
         }
         "download_pause" => {
@@ -6923,7 +6986,8 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         "open_app_window" => open_current_as_app_window(app),
         "create_app_shortcut" => create_current_app_shortcut(app),
         "open_in_browser" => {
-            if let Some(u) = app.state.borrow().focused_tab().map(|t| t.url.clone()) {
+            let url = app.state.borrow().focused_tab().map(|t| t.url.clone());
+            if let Some(u) = url {
                 open_url_in_normal_browser(app, &u);
             }
         }
@@ -6968,11 +7032,76 @@ fn cancel_download(app: &Rc<BrowserApp>, id: &str) {
     refresh_downloads_popup_if_open(app);
 }
 
+/// Resolves a download file path strictly from CrBrowser's recorded `storage.downloads`
+/// (by `id` or exact recorded `save_path`) so IPC messages cannot launch arbitrary executables.
+fn resolve_known_download_path(app: &BrowserApp, v: &Value) -> Option<String> {
+    let st = app.state.borrow();
+    if let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(d) = st.storage.downloads.iter().find(|d| d.id == id) {
+            if !d.save_path.is_empty() {
+                return Some(d.save_path.clone());
+            }
+        }
+    }
+    if let Some(p) = v["path"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(d) = st
+            .storage
+            .downloads
+            .iter()
+            .find(|d| !d.save_path.is_empty() && d.save_path.eq_ignore_ascii_case(p))
+        {
+            return Some(d.save_path.clone());
+        }
+    }
+    None
+}
+
+fn is_code_path_authorized(app: &BrowserApp, path: &std::path::Path) -> bool {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if app.code_allowed_paths.borrow().contains(&target)
+        || app.code_allowed_paths.borrow().contains(path)
+    {
+        return true;
+    }
+    for folder in app.code_allowed_folders.borrow().iter() {
+        let canon_folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone());
+        if target.starts_with(&canon_folder) || path.starts_with(folder) {
+            return true;
+        }
+    }
+    false
+}
+
+fn tab_webview_if_internal_route(
+    app: &BrowserApp,
+    tab_id: u64,
+    expected_route: &str,
+) -> Option<ICoreWebView2> {
+    let st = app.state.borrow();
+    let t = st.tab_by_id(tab_id)?;
+    if pages::is_internal_url(&t.url) && pages::internal_route_name(&t.url) == expected_route {
+        t.webview.clone()
+    } else {
+        None
+    }
+}
+
 fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &str) {
     let Ok(v) = serde_json::from_str::<Value>(json_str) else {
         return;
     };
     let action = v["action"].as_str().unwrap_or("");
+    let sender_route = app
+        .state
+        .borrow()
+        .tab_by_id(tab_id)
+        .filter(|t| pages::is_internal_url(&t.url))
+        .map(|t| pages::internal_route_name(&t.url))
+        .unwrap_or_default();
+    // Enforce route-level privilege separation: local code runner & file I/O are ONLY allowed from `crbrowser://code`
+    if action.starts_with("code_") && sender_route != "code" {
+        return;
+    }
     match action {
         "newtab_suggest" => {
             let q = v["query"].as_str().unwrap_or("");
@@ -7026,6 +7155,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
         }
         "copy_calc_result" => {
             if let Some(val) = v["value"].as_str() {
+                let _ = crate::window::copy_text_to_clipboard(val);
                 app.state
                     .borrow_mut()
                     .set_toast(format!("계산 결과 복사됨: {val}"), "success");
@@ -7225,13 +7355,13 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             broadcast_internal_pages(app);
         }
         "download_open" => {
-            if let Some(p) = v["path"].as_str() {
-                app.open_path_in_shell(p, false);
+            if let Some(p) = resolve_known_download_path(app, &v) {
+                app.open_path_in_shell(&p, false);
             }
         }
         "download_reveal" => {
-            if let Some(p) = v["path"].as_str() {
-                app.open_path_in_shell(p, true);
+            if let Some(p) = resolve_known_download_path(app, &v) {
+                app.open_path_in_shell(&p, true);
             }
         }
         "download_pause" => {
@@ -7273,6 +7403,10 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 let prev_pw = st.storage.settings.password_autosave;
                 let prev_ad = st.storage.settings.adblock_enabled;
                 let prev_yt = st.storage.settings.ext_youtube_enhancer;
+                let prev_yt_shorts = st.storage.settings.ext_youtube_hide_shorts;
+                let prev_cookie = st.storage.settings.ext_cookie_blocker;
+                let prev_clear = st.storage.settings.ext_clear_urls;
+                let prev_tr = st.storage.settings.ext_inline_translate;
                 let s = &mut st.storage.settings;
                 if let Some(e) = v["search_engine"].as_str() {
                     s.search_engine = e.to_string();
@@ -7365,8 +7499,12 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     || prev_force_dark != s.force_dark_web;
                 let af_changed =
                     prev_autofill != s.autofill_enabled || prev_pw != s.password_autosave;
-                let ad_changed =
-                    prev_ad != s.adblock_enabled || prev_yt != s.ext_youtube_enhancer;
+                let ad_changed = prev_ad != s.adblock_enabled
+                    || prev_yt != s.ext_youtube_enhancer
+                    || prev_yt_shorts != s.ext_youtube_hide_shorts
+                    || prev_cookie != s.ext_cookie_blocker
+                    || prev_clear != s.ext_clear_urls
+                    || prev_tr != s.ext_inline_translate;
                 st.storage.save_settings();
                 st.set_toast("설정이 저장되었습니다", "success");
                 (bm_changed, want_vtabs, th_changed, af_changed, ad_changed)
@@ -7413,23 +7551,41 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
         "add_adblock_custom_rule" => {
             let raw = v["rule"].as_str().unwrap_or("").trim();
             if !raw.is_empty() {
-                if raw.contains("##") {
-                    let rule = raw.to_string();
-                    {
-                        let mut st = app.state.borrow_mut();
-                        if !st
-                            .storage
-                            .settings
-                            .adblock_custom_cosmetic
-                            .iter()
-                            .any(|r| r == &rule)
+                if let Some((doms_part, sel_part)) = raw.split_once("##") {
+                    let sel = sel_part.trim();
+                    let doms_clean: Vec<String> = doms_part
+                        .split(',')
+                        .map(adblock::normalize_domain)
+                        .filter(|d| !d.is_empty() && d.contains('.'))
+                        .collect();
+                    let doms_valid = doms_part.trim().is_empty() || !doms_clean.is_empty();
+                    if doms_valid && adblock::is_valid_standard_css_selector(sel) {
+                        let rule = if doms_clean.is_empty() {
+                            format!("##{sel}")
+                        } else {
+                            format!("{}##{sel}", doms_clean.join(","))
+                        };
                         {
-                            st.storage.settings.adblock_custom_cosmetic.push(rule);
-                            st.storage.save_settings();
-                            st.set_toast("사용자 코스메틱 차단 규칙이 추가되었습니다", "success");
+                            let mut st = app.state.borrow_mut();
+                            if !st
+                                .storage
+                                .settings
+                                .adblock_custom_cosmetic
+                                .iter()
+                                .any(|r| r == &rule)
+                            {
+                                st.storage.settings.adblock_custom_cosmetic.push(rule);
+                                st.storage.save_settings();
+                                st.set_toast("사용자 코스메틱 차단 규칙이 추가되었습니다", "success");
+                            }
                         }
+                        force_sync_adblock_to_all_tabs(app);
+                    } else {
+                        app.state.borrow_mut().set_toast(
+                            "안전하지 않거나 잘못된 CSS 선택자 규칙입니다",
+                            "warn",
+                        );
                     }
-                    force_sync_adblock_to_all_tabs(app);
                 } else {
                     let dom = adblock::normalize_domain(raw);
                     if !dom.is_empty() && dom.contains('.') {
@@ -7799,37 +7955,43 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
         "code_create_local_file" => {
             let folder = v["folder"].as_str().unwrap_or("");
             let name = v["name"].as_str().unwrap_or("");
-            match code_runner::create_file_in_folder(folder, name) {
-                Ok(full_path) => {
-                    let path_str = full_path.to_string_lossy().to_string();
-                    let wv_opt = app
-                        .state
-                        .borrow()
-                        .tab_by_id(tab_id)
-                        .and_then(|t| t.webview.clone());
-                    if let Some(wv) = wv_opt {
-                        let msg = json!({
-                            "type": "local_file_created",
-                            "name": name.trim().replace('\\', "/"),
-                            "path": path_str,
-                        });
-                        if let Ok(s) = serde_json::to_string(&msg) {
-                            let w = to_wide(&s);
-                            unsafe {
-                                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+            let folder_path = std::path::PathBuf::from(folder);
+            if !is_code_path_authorized(app, &folder_path) {
+                app.state.borrow_mut().set_toast(
+                    "허용되지 않은 폴더입니다. 먼저 '폴더 열기'로 프로젝트 폴더를 선택하세요",
+                    "warn",
+                );
+                push_ui_state(app);
+            } else {
+                match code_runner::create_file_in_folder(folder, name) {
+                    Ok(full_path) => {
+                        let canon = std::fs::canonicalize(&full_path).unwrap_or_else(|_| full_path.clone());
+                        app.code_allowed_paths.borrow_mut().insert(canon);
+                        let path_str = full_path.to_string_lossy().to_string();
+                        if let Some(wv) = tab_webview_if_internal_route(app, tab_id, "code") {
+                            let msg = json!({
+                                "type": "local_file_created",
+                                "name": name.trim().replace('\\', "/"),
+                                "path": path_str,
+                            });
+                            if let Ok(s) = serde_json::to_string(&msg) {
+                                let w = to_wide(&s);
+                                unsafe {
+                                    let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+                                }
                             }
                         }
+                        app.state
+                            .borrow_mut()
+                            .set_toast(format!("로컬 파일 생성됨: {name}"), "success");
+                        push_ui_state(app);
                     }
-                    app.state
-                        .borrow_mut()
-                        .set_toast(format!("로컬 파일 생성됨: {name}"), "success");
-                    push_ui_state(app);
-                }
-                Err(e) => {
-                    app.state
-                        .borrow_mut()
-                        .set_toast(format!("파일 생성 실패: {e}"), "warn");
-                    push_ui_state(app);
+                    Err(e) => {
+                        app.state
+                            .borrow_mut()
+                            .set_toast(format!("파일 생성 실패: {e}"), "warn");
+                        push_ui_state(app);
+                    }
                 }
             }
         }
@@ -8619,18 +8781,15 @@ pub fn handle_deferred_action(app: &Rc<BrowserApp>, action: DeferredAction) {
             ) {
                 match std::fs::read_to_string(&path) {
                     Ok(content) => {
+                        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        app.code_allowed_paths.borrow_mut().insert(canon);
                         let name = path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("file.txt")
                             .to_string();
                         let path_str = path.to_string_lossy().to_string();
-                        let wv_opt = app
-                            .state
-                            .borrow()
-                            .tab_by_id(tab_id)
-                            .and_then(|t| t.webview.clone());
-                        if let Some(wv) = wv_opt {
+                        if let Some(wv) = tab_webview_if_internal_route(app, tab_id, "code") {
                             let msg = json!({
                                 "type": "local_file_opened",
                                 "path": path_str,
@@ -8658,15 +8817,17 @@ pub fn handle_deferred_action(app: &Rc<BrowserApp>, action: DeferredAction) {
             if let Some(dir) =
                 crate::window::pick_folder_dialog(app.hwnd.get(), "프로젝트 폴더 열기 - CrBrowser Code")
             {
+                let canon_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+                {
+                    let mut folders = app.code_allowed_folders.borrow_mut();
+                    if !folders.contains(&canon_dir) {
+                        folders.push(canon_dir);
+                    }
+                }
                 let files = code_runner::scan_project_folder(&dir, 120);
                 let folder_str = dir.to_string_lossy().to_string();
                 let count = files.len();
-                let wv_opt = app
-                    .state
-                    .borrow()
-                    .tab_by_id(tab_id)
-                    .and_then(|t| t.webview.clone());
-                if let Some(wv) = wv_opt {
+                if let Some(wv) = tab_webview_if_internal_route(app, tab_id, "code") {
                     let msg = json!({
                         "type": "local_folder_opened",
                         "folder": folder_str,
@@ -8807,7 +8968,16 @@ pub fn handle_deferred_action(app: &Rc<BrowserApp>, action: DeferredAction) {
             save_as,
         } => {
             let target_path = if !save_as && !existing_path.is_empty() {
-                Some(std::path::PathBuf::from(&existing_path))
+                let candidate = std::path::PathBuf::from(&existing_path);
+                if is_code_path_authorized(app, &candidate) {
+                    Some(candidate)
+                } else {
+                    crate::window::pick_save_file_dialog(
+                        app.hwnd.get(),
+                        "다른 이름으로 저장 - CrBrowser Code",
+                        &default_name,
+                    )
+                }
             } else {
                 crate::window::pick_save_file_dialog(
                     app.hwnd.get(),
@@ -8816,8 +8986,10 @@ pub fn handle_deferred_action(app: &Rc<BrowserApp>, action: DeferredAction) {
                 )
             };
             if let Some(path) = target_path {
-                match std::fs::write(&path, &content) {
+                match crate::storage::write_file_atomic(&path, content.as_bytes()) {
                     Ok(()) => {
+                        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        app.code_allowed_paths.borrow_mut().insert(canon);
                         let name = path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -8828,12 +9000,7 @@ pub fn handle_deferred_action(app: &Rc<BrowserApp>, action: DeferredAction) {
                             .borrow_mut()
                             .set_toast(format!("로컬 파일 저장됨: {name}"), "success");
                         push_ui_state(app);
-                        let wv_opt = app
-                            .state
-                            .borrow()
-                            .tab_by_id(tab_id)
-                            .and_then(|t| t.webview.clone());
-                        if let Some(wv) = wv_opt {
+                        if let Some(wv) = tab_webview_if_internal_route(app, tab_id, "code") {
                             let msg = json!({
                                 "type": "local_file_saved",
                                 "path": path_str,
@@ -8936,12 +9103,7 @@ pub fn handle_batch_translate_outcome(
 }
 
 pub fn handle_code_run_outcome(app: &Rc<BrowserApp>, outcome: code_runner::CodeRunOutcome) {
-    let wv_opt = app
-        .state
-        .borrow()
-        .tab_by_id(outcome.tab_id)
-        .and_then(|t| t.webview.clone());
-    let Some(wv) = wv_opt else {
+    let Some(wv) = tab_webview_if_internal_route(app, outcome.tab_id, "code") else {
         return;
     };
     let msg = json!({
@@ -9261,7 +9423,7 @@ fn merge_tab_into_window(
     let Ok(json_str) = serde_json::to_string(&payload) else {
         return false;
     };
-    if !crate::window::send_merge_tab(target_hwnd, &json_str) {
+    if !crate::window::send_merge_tab(app.hwnd.get(), target_hwnd, &json_str) {
         app.state.borrow_mut().set_toast(
             "대상 창과 프로필/모드가 달라 합칠 수 없습니다",
             "warn",
@@ -9296,11 +9458,12 @@ fn handle_tab_drag_move(app: &BrowserApp, _tab_id: u64) {
         .unwrap_or_default();
     let prev = app.merge_hover_hwnd.get();
     if prev != hover {
+        let sender = app.hwnd.get();
         if !prev.0.is_null() {
-            crate::window::send_merge_preview(prev, false);
+            crate::window::send_merge_preview(sender, prev, false);
         }
         if !hover.0.is_null() {
-            crate::window::send_merge_preview(hover, true);
+            crate::window::send_merge_preview(sender, hover, true);
         }
         app.merge_hover_hwnd.set(hover);
     }
@@ -9310,7 +9473,7 @@ fn handle_tab_drag_end(app: &Rc<BrowserApp>, tab_id: u64, dropped_inside: bool) 
     // Always clear any merge highlight on other windows
     let prev_hover = app.merge_hover_hwnd.replace(windows::Win32::Foundation::HWND::default());
     if !prev_hover.0.is_null() {
-        crate::window::send_merge_preview(prev_hover, false);
+        crate::window::send_merge_preview(app.hwnd.get(), prev_hover, false);
     }
     if dropped_inside {
         return;
@@ -9645,7 +9808,7 @@ fn dedupe_tabs(app: &Rc<BrowserApp>) {
                 || Some(t.id) == right_id
                 || t.pinned
             {
-                let key = t.url.trim().trim_end_matches('/').to_ascii_lowercase();
+                let key = crate::storage::canonical_url_dedupe_key(&t.url);
                 if !key.is_empty() && key != "crbrowser://newtab" {
                     seen.insert(key);
                 }
@@ -9659,7 +9822,7 @@ fn dedupe_tabs(app: &Rc<BrowserApp>) {
             {
                 continue;
             }
-            let key = t.url.trim().trim_end_matches('/').to_ascii_lowercase();
+            let key = crate::storage::canonical_url_dedupe_key(&t.url);
             if key.is_empty() || key == "crbrowser://newtab" {
                 continue;
             }
@@ -10001,7 +10164,15 @@ pub fn handle_suggest_outcome(app: &Rc<BrowserApp>, outcome: extensions::Suggest
             if st.newtab_suggest_seq == outcome.seq
                 && st.newtab_suggest_query.trim() == outcome.query
             {
-                let wv = st.tab_by_id(tab_id).and_then(|t| t.webview.clone());
+                let wv = st.tab_by_id(tab_id).and_then(|t| {
+                    if pages::is_internal_url(&t.url)
+                        && pages::internal_route_name(&t.url) == "newtab"
+                    {
+                        t.webview.clone()
+                    } else {
+                        None
+                    }
+                });
                 wv.map(|w| (w, st.newtab_suggest_query.clone()))
             } else {
                 None
@@ -10394,13 +10565,19 @@ fn remove_browser_extension(app: &Rc<BrowserApp>, ext_id: &str) {
                             };
                             if let Some(p) = managed_path {
                                 if !p.is_empty() {
-                                    let pb = std::path::PathBuf::from(&p);
-                                    let _ = std::fs::remove_dir_all(&pb);
-                                    // If extracted from a nested ZIP subfolder inside extensions_dir, prune the empty parent too
                                     let ext_root = app_done.state.borrow().storage.extensions_dir();
-                                    if let Some(parent) = pb.parent() {
-                                        if parent != ext_root && parent.starts_with(&ext_root) {
-                                            let _ = std::fs::remove_dir(parent);
+                                    let pb = std::path::PathBuf::from(&p);
+                                    if let (Ok(canon_root), Ok(canon_pb)) =
+                                        (std::fs::canonicalize(&ext_root), std::fs::canonicalize(&pb))
+                                    {
+                                        if canon_pb != canon_root && canon_pb.starts_with(&canon_root) {
+                                            let _ = std::fs::remove_dir_all(&canon_pb);
+                                            // If extracted from a nested ZIP subfolder inside extensions_dir, prune the empty parent too
+                                            if let Some(parent) = canon_pb.parent() {
+                                                if parent != canon_root && parent.starts_with(&canon_root) {
+                                                    let _ = std::fs::remove_dir(parent);
+                                                }
+                                            }
                                         }
                                     }
                                 }

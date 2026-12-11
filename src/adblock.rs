@@ -5,15 +5,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use url::Url;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_DECOMPRESSION_FLAG_DEFLATE, WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
 };
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+struct WinHttpHandle(*mut std::ffi::c_void);
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
 
 /// Comprehensive built-in ad, tracker, telemetry & error-reporter domain blocklist.
 /// Matched by exact host or subdomain suffix (e.g. `doubleclick.net` matches `ad.doubleclick.net`).
@@ -1058,6 +1070,8 @@ struct AdblockEngine {
     /// Generic URL pattern block rules + token inverted index.
     pattern_block_pool: Vec<NetRule>,
     pattern_block_index: HashMap<String, Vec<u32>>,
+    /// Built-in / short pattern block rules whose tokens are too short for the inverted index (e.g. `/ads.js`).
+    unindexed_pattern_blocks: Vec<NetRule>,
     /// Generic URL pattern exception rules + token inverted index.
     pattern_allow_pool: Vec<NetRule>,
     pattern_allow_index: HashMap<String, Vec<u32>>,
@@ -1208,6 +1222,10 @@ fn matches_abp_pattern(haystack: &str, pattern: &str, anchor_start: bool, anchor
 /// for accurate first-party vs third-party (`$3p` / `$1p`) classification.
 pub fn registrable_domain(host: &str) -> &str {
     let h = host.trim_matches('.');
+    // IPv4 / IPv6 literals are their own host, never split by dots
+    if h.starts_with('[') || h.parse::<std::net::Ipv4Addr>().is_ok() {
+        return h;
+    }
     let mut dots = [0usize; 4];
     let mut count = 0usize;
     for (i, b) in h.bytes().enumerate().rev() {
@@ -1233,7 +1251,11 @@ pub fn registrable_domain(host: &str) -> &str {
         ("co" | "or" | "ne" | "go" | "ac" | "re" | "pe" | "hs" | "ms" | "es", "kr")
             | ("co" | "ne" | "or" | "go" | "ac" | "gr" | "ed", "jp")
             | ("co" | "org" | "ac" | "gov" | "me" | "ltd", "uk")
-            | ("com" | "net" | "org" | "edu" | "gov", "au" | "cn" | "tw" | "hk" | "sg" | "br" | "mx" | "tr")
+            | ("co" | "org" | "ac" | "gov" | "net", "nz" | "in" | "za" | "il")
+            | ("com" | "net" | "org" | "edu" | "gov", "au" | "cn" | "tw" | "hk" | "sg" | "br" | "mx" | "tr" | "ar")
+            | ("github", "io")
+            | ("pages", "dev")
+            | ("cloudfront", "net")
     );
     if is_two_part_tld {
         if count >= 3 {
@@ -1343,6 +1365,34 @@ fn is_common_noise_token(tok: &str) -> bool {
     )
 }
 
+/// Extracts a non-noise (`>= 4` chars) alphanumeric token that is strictly bounded on both sides
+/// by non-alphanumeric, non-wildcard characters so exact URL token lookup never false-negatives.
+fn pick_bounded_index_token(pattern: &str) -> Option<String> {
+    let bytes = pattern.as_bytes();
+    let mut best: Option<&str> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if i - start >= 4 {
+            let left_ok = start > 0 && bytes[start - 1] != b'*';
+            let right_ok = i < bytes.len() && bytes[i] != b'*';
+            if left_ok && right_ok {
+                let tok = &pattern[start..i];
+                if !is_common_noise_token(tok) && best.is_none_or(|b| tok.len() > b.len()) {
+                    best = Some(tok);
+                }
+            }
+        }
+    }
+    best.map(|s| s.to_string())
+}
+
 /// Extracts the single best (longest non-noise, >= 4 chars) alphanumeric token for inverted indexing.
 fn pick_index_token(pattern: &str) -> Option<String> {
     let bytes = pattern.as_bytes();
@@ -1387,21 +1437,37 @@ where
     }
 }
 
-/// Extracts lowercase host and the byte offset in `url_lower` immediately following the host
-/// (pointing at `:port`, `/path`, `?query`, or end-of-string).
+/// Extracts lowercase host (handling `http`/`https`/`ws`/`wss`, `userinfo@`, `[ipv6]`, and
+/// trailing-dot FQDNs) and the slice immediately following the host.
 fn split_url_host(url_lower: &str) -> Option<(&str, &str)> {
     let after_scheme = url_lower
         .strip_prefix("https://")
-        .or_else(|| url_lower.strip_prefix("http://"))?;
-    let end = after_scheme
+        .or_else(|| url_lower.strip_prefix("http://"))
+        .or_else(|| url_lower.strip_prefix("wss://"))
+        .or_else(|| url_lower.strip_prefix("ws://"))?;
+    let auth_end = after_scheme
         .bytes()
-        .position(|b| matches!(b, b'/' | b'?' | b'#' | b':'))
+        .position(|b| matches!(b, b'/' | b'?' | b'#'))
         .unwrap_or(after_scheme.len());
-    let host = &after_scheme[..end];
+    let authority = &after_scheme[..auth_end];
+    let host_port = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let (raw_host, port_offset) = if host_port.starts_with('[') {
+        let close = host_port.find(']')?;
+        (&host_port[..=close], close + 1)
+    } else {
+        let end = host_port.find(':').unwrap_or(host_port.len());
+        (&host_port[..end], end)
+    };
+    let host = raw_host.trim_end_matches('.');
     if host.is_empty() {
         return None;
     }
-    let after_host = &after_scheme[end..];
+    // Offset in `after_scheme` right after the host (pointing at `:port`, `/path`, `?query`, or EOF)
+    let host_start_in_after = host_port.as_ptr() as usize - after_scheme.as_ptr() as usize;
+    let after_host = &after_scheme[host_start_in_after + port_offset..];
     Some((host, after_host))
 }
 
@@ -1414,7 +1480,7 @@ impl AdblockEngine {
         let mut user_allowed_domains: HashSet<String> = HashSet::new();
         for d in allowed_domains {
             let norm = normalize_domain(d);
-            if !norm.is_empty() {
+            if !norm.is_empty() && norm.contains('.') {
                 user_allowed_domains.insert(norm);
             }
         }
@@ -1471,28 +1537,33 @@ impl AdblockEngine {
         let mut domain_allow_rules: HashMap<String, Vec<NetRule>> = HashMap::new();
         let mut pattern_block_pool: Vec<NetRule> = Vec::new();
         let mut pattern_block_index: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut unindexed_pattern_blocks: Vec<NetRule> = Vec::new();
         let mut pattern_allow_pool: Vec<NetRule> = Vec::new();
         let mut pattern_allow_index: HashMap<String, Vec<u32>> = HashMap::new();
         let mut document_exceptions: HashSet<String> = HashSet::new();
         let mut generichide_hosts: HashSet<String> = HashSet::new();
         let mut elemhide_hosts: HashSet<String> = HashSet::new();
 
-        // Seed built-in URL fragments into pattern index
+        // Seed built-in URL fragments into pattern index (keeping short/unindexable ones like `/ads.js`)
         for &frag in BLOCKED_URL_FRAGMENTS {
             let pat = frag.to_ascii_lowercase();
-            if let Some(tok) = pick_index_token(&pat) {
+            let rule = NetRule {
+                pattern: pat.clone(),
+                anchor_start: false,
+                anchor_end: false,
+                types: TYPE_ALL,
+                third_party: None,
+                include_domains: Vec::new(),
+                exclude_domains: Vec::new(),
+                important: false,
+            };
+            // Only index if the token is bounded on both sides inside the pattern (otherwise `/popunder` misses `/popunder2.js`)
+            if let Some(tok) = pick_bounded_index_token(&pat) {
                 let idx = pattern_block_pool.len() as u32;
-                pattern_block_pool.push(NetRule {
-                    pattern: pat,
-                    anchor_start: false,
-                    anchor_end: false,
-                    types: TYPE_ALL,
-                    third_party: None,
-                    include_domains: Vec::new(),
-                    exclude_domains: Vec::new(),
-                    important: false,
-                });
+                pattern_block_pool.push(rule);
                 pattern_block_index.entry(tok).or_default().push(idx);
+            } else {
+                unindexed_pattern_blocks.push(rule);
             }
         }
 
@@ -1517,6 +1588,7 @@ impl AdblockEngine {
 
         let mut list_kr_generic: Vec<String> = Vec::new();
         let mut easylist_generic: Vec<String> = Vec::new();
+        let mut cookie_generic: Vec<String> = Vec::new();
 
         let mut easylist_rules = 0usize;
         let mut easyprivacy_rules = 0usize;
@@ -1612,13 +1684,23 @@ impl AdblockEngine {
             if let Ok(text) = fs::read_to_string(dir.join("cookie_list.txt")) {
                 let parsed = parse_abp_filter_list(&text);
                 cookie_rules = parsed.total_accepted();
-                merge_parsed(parsed, None);
+                merge_parsed(parsed, Some(&mut cookie_generic));
             }
         }
 
-        // Assemble prioritized generic cosmetic rules: Global built-in -> List-KR -> EasyList high-signal
+        // Assemble prioritized generic cosmetic rules: Global built-in -> List-KR -> CookieList -> EasyList
         for sel in list_kr_generic {
             if generic_cosmetic.len() >= MAX_GENERIC_COSMETIC {
+                break;
+            }
+            if !global_cosmetic_exceptions.contains(&sel) && generic_seen.insert(sel.clone()) {
+                generic_cosmetic.push(sel);
+            }
+        }
+        // Include high-signal cookie banner generic selectors (capped so EasyList retains budget)
+        let cookie_cap = (generic_cosmetic.len() + 350).min(MAX_GENERIC_COSMETIC);
+        for sel in cookie_generic {
+            if generic_cosmetic.len() >= cookie_cap {
                 break;
             }
             if !global_cosmetic_exceptions.contains(&sel) && generic_seen.insert(sel.clone()) {
@@ -1703,11 +1785,14 @@ impl AdblockEngine {
             + custom_blocked_domains.len()
             + domain_rule_count
             + pattern_block_pool.len()
+            + unindexed_pattern_blocks.len()
             + allow_rule_count;
+        let network_domains =
+            pure_blocked_domains.len() + custom_blocked_domains.len() + domain_block_rules.len();
 
         let stats = AdblockStats {
             network_rules,
-            network_domains: network_rules,
+            network_domains,
             cosmetic_hosts: cosmetic_by_host.len(),
             cosmetic_rules: total_cosmetic_rules + total_procedural_rules,
             procedural_rules: total_procedural_rules,
@@ -1727,6 +1812,7 @@ impl AdblockEngine {
             domain_allow_rules,
             pattern_block_pool,
             pattern_block_index,
+            unindexed_pattern_blocks,
             pattern_allow_pool,
             pattern_allow_index,
             document_exceptions,
@@ -1747,6 +1833,7 @@ impl AdblockEngine {
         };
         if req_host == "localhost"
             || req_host == "127.0.0.1"
+            || req_host == "[::1]"
             || req_host == "cbrowser.example"
             || req_host.ends_with(".local")
         {
@@ -1822,7 +1909,7 @@ impl AdblockEngine {
             }
         }
 
-        // 4. Token-indexed generic URL pattern rules (only when not already `$important` matched)
+        // 4. Token-indexed + unindexed generic URL pattern rules (only when not already `$important` matched)
         if !matched_important && !self.pattern_block_index.is_empty() {
             for_each_url_token(&url_lower, |tok| {
                 if let Some(ids) = self.pattern_block_index.get(tok) {
@@ -1844,6 +1931,20 @@ impl AdblockEngine {
                 }
                 false
             });
+        }
+        if !matched_important && !self.unindexed_pattern_blocks.is_empty() {
+            for r in &self.unindexed_pattern_blocks {
+                if !r.important && matched_normal {
+                    continue;
+                }
+                if r.matches_meta(&page_lower, res_type, is_3p) && r.matches_haystack(&url_lower) {
+                    if r.important {
+                        matched_important = true;
+                        break;
+                    }
+                    matched_normal = true;
+                }
+            }
         }
 
         if !matched_normal && !matched_important {
@@ -1907,6 +2008,7 @@ fn engine_lock() -> &'static RwLock<AdblockEngine> {
 }
 
 /// Initializes or rebuilds the global adblock engine from cached filter lists and user rules.
+/// Drops the old engine outside the write lock to avoid blocking network requests during deallocation.
 pub fn reload_engine(
     cache_dir: &Path,
     custom_domains: &[String],
@@ -1914,10 +2016,45 @@ pub fn reload_engine(
 ) -> AdblockStats {
     let built = AdblockEngine::build(Some(cache_dir), custom_domains, allowed_domains);
     let stats = built.stats.clone();
-    if let Ok(mut guard) = engine_lock().write() {
-        *guard = built;
-    }
+    let old = engine_lock()
+        .write()
+        .ok()
+        .map(|mut guard| std::mem::replace(&mut *guard, built));
+    drop(old);
     stats
+}
+
+/// Fast O(1) in-place update of user custom blocked/allowed domains without reparsing 30MB of filter lists on the UI thread.
+pub fn update_user_domains(custom_domains: &[String], allowed_domains: &[String]) -> AdblockStats {
+    if let Ok(mut guard) = engine_lock().write() {
+        guard.custom_blocked_domains.clear();
+        for d in custom_domains {
+            let norm = normalize_domain(d);
+            if !norm.is_empty() && norm.contains('.') {
+                guard.custom_blocked_domains.insert(norm);
+            }
+        }
+        guard.user_allowed_domains.clear();
+        for d in allowed_domains {
+            let norm = normalize_domain(d);
+            if !norm.is_empty() && norm.contains('.') {
+                guard.user_allowed_domains.insert(norm);
+            }
+        }
+        let domain_rule_count: usize = guard.domain_block_rules.values().map(Vec::len).sum();
+        let allow_rule_count: usize = guard.domain_allow_rules.values().map(Vec::len).sum();
+        guard.stats.network_rules = guard.pure_blocked_domains.len()
+            + guard.custom_blocked_domains.len()
+            + domain_rule_count
+            + guard.pattern_block_pool.len()
+            + guard.unindexed_pattern_blocks.len()
+            + allow_rule_count;
+        guard.stats.network_domains = guard.pure_blocked_domains.len()
+            + guard.custom_blocked_domains.len()
+            + guard.domain_block_rules.len();
+        return guard.stats.clone();
+    }
+    engine_stats()
 }
 
 pub fn engine_stats() -> AdblockStats {
@@ -1940,14 +2077,16 @@ pub fn needs_initial_download(cache_dir: &Path) -> bool {
     !cache_dir.join("easylist.txt").is_file()
         || !cache_dir.join("easyprivacy.txt").is_file()
         || !cache_dir.join("list_kr.txt").is_file()
+        || !cache_dir.join("peter_lowe.txt").is_file()
         || !cache_dir.join("hagezi_light.txt").is_file()
         || !cache_dir.join("cookie_list.txt").is_file()
 }
 
 fn is_protected_root(domain: &str) -> bool {
-    PROTECTED_ROOT_DOMAINS
-        .iter()
-        .any(|&p| domain == p || domain == format!("www.{p}"))
+    static PROTECTED_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let set = PROTECTED_SET.get_or_init(|| PROTECTED_ROOT_DOMAINS.iter().copied().collect());
+    let base = domain.strip_prefix("www.").unwrap_or(domain);
+    set.contains(base)
 }
 
 fn is_domain_allowed(domain: &str, allowed: &HashSet<String>) -> bool {
@@ -2013,29 +2152,89 @@ impl ParsedFilterList {
     }
 }
 
-fn is_valid_standard_css_selector(sel: &str) -> bool {
+/// Validates that `sel` is a safe standard CSS selector (blocks CSS injection via `@import`, `;`,
+/// `{`, `}`, comments `/*`, newlines, unbalanced quotes/brackets, and overly broad `*`/`html`/`body`).
+pub fn is_valid_standard_css_selector(sel: &str) -> bool {
     let s = sel.trim();
     if s.is_empty() || s.len() > 260 {
         return false;
     }
+    if s == "*" || s.eq_ignore_ascii_case("html") || s.eq_ignore_ascii_case("body") {
+        return false;
+    }
+    if s.bytes()
+        .any(|b| matches!(b, b'{' | b'}' | b';' | b'@' | b'\r' | b'\n' | b'\0'))
+        || s.contains("/*")
+        || s.contains("*/")
+        || s.contains("</")
+    {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
     const UNSUPPORTED: &[&str] = &[
         ":-abp-",
         ":has-text(",
         ":contains(",
         ":matches-css(",
+        ":matches-css-before(",
+        ":matches-css-after(",
         ":matches-attr(",
+        ":matches-media(",
         ":xpath(",
         ":upward(",
+        ":nth-ancestor(",
         ":remove(",
+        ":remove-attr(",
+        ":remove-class(",
         ":style(",
         ":watch-attr(",
         ":matches-path(",
         ":min-text-length(",
         ":others(",
-        "{",
-        "}",
     ];
-    !UNSUPPORTED.iter().any(|bad| s.contains(bad))
+    if UNSUPPORTED.iter().any(|bad| lower.contains(bad)) {
+        return false;
+    }
+    // Verify balanced quotes, brackets, and parentheses so selectors cannot break out of a chunk
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut parens: i32 = 0;
+    let mut brackets: i32 = 0;
+    for b in s.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' => parens += 1,
+            b')' => {
+                parens -= 1;
+                if parens < 0 {
+                    return false;
+                }
+            }
+            b'[' => brackets += 1,
+            b']' => {
+                brackets -= 1;
+                if brackets < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    !escaped && in_quote.is_none() && parens == 0 && brackets == 0
 }
 
 /// Parses safe domain-scoped procedural rules like `div.card:has-text(광고)` or `span:has-text(AD):upward(tr)`.
@@ -2045,11 +2244,18 @@ fn parse_procedural_rule(sel: &str) -> Option<ProceduralRule> {
         return None;
     }
     // Reject unsupported extended operators
+    let lower = s.to_ascii_lowercase();
     for bad in [
         ":matches-css(",
+        ":matches-css-before(",
+        ":matches-css-after(",
         ":matches-attr(",
+        ":matches-media(",
         ":xpath(",
         ":remove(",
+        ":remove-attr(",
+        ":remove-class(",
+        ":nth-ancestor(",
         ":style(",
         ":watch-attr(",
         ":matches-path(",
@@ -2057,7 +2263,7 @@ fn parse_procedural_rule(sel: &str) -> Option<ProceduralRule> {
         ":others(",
         ":-abp-has(",
     ] {
-        if s.contains(bad) {
+        if lower.contains(bad) {
             return None;
         }
     }
@@ -2086,13 +2292,22 @@ fn parse_procedural_rule(sel: &str) -> Option<ProceduralRule> {
         if !before_up.ends_with(')') {
             return None;
         }
-        (&before_up[..p], &before_up[p + 10..before_up.len() - 1])
+        let inner = &before_up[p + 10..before_up.len() - 1];
+        // Reject chained pseudo-classes like `:has-text(AD):not(...)`
+        if inner.contains(')') {
+            return None;
+        }
+        (&before_up[..p], inner)
     } else {
         let p = before_up.find(":-abp-contains(")?;
         if !before_up.ends_with(')') {
             return None;
         }
-        (&before_up[..p], &before_up[p + 15..before_up.len() - 1])
+        let inner = &before_up[p + 15..before_up.len() - 1];
+        if inner.contains(')') {
+            return None;
+        }
+        (&before_up[..p], inner)
     };
 
     let base = base.trim();
@@ -2134,6 +2349,7 @@ fn parse_modifiers(opts_str: &str, is_exception: bool) -> Option<ParsedModifiers
     let mut third_party: Option<bool> = None;
     let mut include_domains: Vec<String> = Vec::new();
     let mut exclude_domains: Vec<String> = Vec::new();
+    let mut saw_positive_domain = false;
     let mut important = false;
     let mut has_document = false;
     let mut has_generichide = false;
@@ -2204,15 +2420,22 @@ fn parse_modifiers(opts_str: &str, is_exception: bool) -> Option<ParsedModifiers
                 {
                     for raw_d in dom_list.split('|') {
                         let raw_d = raw_d.trim();
-                        if raw_d.is_empty() || raw_d.contains('*') || raw_d.starts_with('/') {
+                        if raw_d.is_empty() {
                             continue;
                         }
                         if let Some(neg) = raw_d.strip_prefix('~') {
+                            if neg.contains('*') || neg.starts_with('/') {
+                                continue;
+                            }
                             let d = normalize_domain(neg);
                             if !d.is_empty() && d.contains('.') {
                                 exclude_domains.push(d);
                             }
                         } else {
+                            saw_positive_domain = true;
+                            if raw_d.contains('*') || raw_d.starts_with('/') {
+                                continue;
+                            }
                             let d = normalize_domain(raw_d);
                             if !d.is_empty() && d.contains('.') {
                                 include_domains.push(d);
@@ -2227,6 +2450,12 @@ fn parse_modifiers(opts_str: &str, is_exception: bool) -> Option<ParsedModifiers
                 }
             }
         }
+    }
+
+    // Critical safety: if a rule specified positive domain restrictions (e.g. `$domain=google.*`)
+    // and NONE survived normalization, NEVER widen it to a global rule!
+    if saw_positive_domain && include_domains.is_empty() {
+        return None;
     }
 
     let types = if pos_types != 0 {
@@ -2293,14 +2522,20 @@ fn parse_abp_filter_list(text: &str) -> ParsedFilterList {
             continue;
         }
 
-        // Skip scriptlets / CSS injection / HTML filtering (`#%#`, `#$#`, `#?#`, `$$`, `##+js`)
+        // Skip scriptlets / CSS injection / HTML filtering (`#%#`, `#$#`, `#?#`, `$$`, `##+js`, `##^`, `#@?#`, etc.)
         if line.contains("#%#")
             || line.contains("#$#")
             || line.contains("#?#")
+            || line.contains("#$?#")
             || line.contains("#@$#")
             || line.contains("#@%#")
+            || line.contains("#@?#")
+            || line.contains("#@#^")
+            || line.contains("#@#+js(")
             || line.contains("$$")
+            || line.contains("$@$")
             || line.contains("##+js(")
+            || line.contains("##^")
         {
             continue;
         }
@@ -2346,19 +2581,29 @@ fn parse_abp_filter_list(text: &str) -> ParsedFilterList {
 
             let mut inc_hosts = Vec::new();
             let mut exc_hosts = Vec::new();
+            let mut saw_positive_host = false;
             for raw_h in domains_part.split(',') {
                 let raw_h = raw_h.trim();
+                if raw_h.is_empty() {
+                    continue;
+                }
                 if let Some(neg) = raw_h.strip_prefix('~') {
                     let h = normalize_domain(neg);
                     if !h.is_empty() && h.contains('.') {
                         exc_hosts.push(h);
                     }
                 } else {
+                    saw_positive_host = true;
                     let h = normalize_domain(raw_h);
                     if !h.is_empty() && h.contains('.') {
                         inc_hosts.push(h);
                     }
                 }
+            }
+
+            // Never promote a domain-scoped rule like `google.*,~mail.google.com##.ad` into a global rule!
+            if saw_positive_host && inc_hosts.is_empty() {
+                continue;
             }
 
             if inc_hosts.is_empty() && !exc_hosts.is_empty() {
@@ -2449,18 +2694,25 @@ fn parse_abp_filter_list(text: &str) -> ParsedFilterList {
             let rest = &after_anchor[split_idx..];
 
             // Handle `@@||site.com^$document`, `$generichide`, and `$elemhide` properly
-            if is_exception && (rest.is_empty() || rest == "^") {
+            // (only promote to global host exception when not restricted by `$domain=` or `$3p`)
+            if is_exception
+                && (rest.is_empty() || rest == "^")
+                && mods.include_domains.is_empty()
+                && mods.exclude_domains.is_empty()
+                && mods.third_party.is_none()
+            {
                 if mods.is_document_only {
                     out.document_exceptions.push(dom);
                     out.accepted_count += 1;
                     continue;
                 }
-                if mods.is_generichide {
-                    out.generichide_hosts.push(dom);
-                    continue;
-                }
-                if mods.is_elemhide {
-                    out.elemhide_hosts.push(dom);
+                if mods.is_generichide || mods.is_elemhide {
+                    if mods.is_generichide {
+                        out.generichide_hosts.push(dom.clone());
+                    }
+                    if mods.is_elemhide {
+                        out.elemhide_hosts.push(dom);
+                    }
                     continue;
                 }
             }
@@ -2468,7 +2720,7 @@ fn parse_abp_filter_list(text: &str) -> ParsedFilterList {
                 continue;
             }
 
-            let is_whole_domain = rest.is_empty() || rest == "^" || rest == "^|" || rest == "/";
+            let is_whole_domain = rest.is_empty() || rest == "^" || rest == "/";
             let (mut pat_clean, anchor_end) = if is_whole_domain {
                 (String::new(), false)
             } else {
@@ -2577,115 +2829,127 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn is_valid_filter_list_body(text: &str) -> bool {
+    let head = text.trim_start_matches('\u{feff}').trim_start();
+    let head_lower: String = head.chars().take(64).collect::<String>().to_ascii_lowercase();
+    !(head_lower.starts_with("<!doctype html")
+        || head_lower.starts_with("<html")
+        || head_lower.starts_with("<?xml"))
+}
+
 fn winhttp_fetch_text(host: &str, path: &str) -> Option<String> {
     let ua_w = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36");
     let host_w = to_wide(host);
     let path_w = to_wide(path);
 
     unsafe {
-        let h_session = WinHttpOpen(
+        let h_session = WinHttpHandle(WinHttpOpen(
             PCWSTR(ua_w.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
-        );
-        if h_session.is_null() {
+        ));
+        if h_session.0.is_null() {
             return None;
         }
-        let _ = WinHttpSetTimeouts(h_session, 8_000, 8_000, 15_000, 25_000);
-        let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS.to_le_bytes();
+        let _ = WinHttpSetTimeouts(h_session.0, 8_000, 8_000, 15_000, 25_000);
+        let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_le_bytes();
         let _ = WinHttpSetOption(
-            Some(h_session),
+            Some(h_session.0),
             WINHTTP_OPTION_REDIRECT_POLICY,
             Some(&policy_bytes),
         );
+        let decomp_bytes = (WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE).to_le_bytes();
+        let _ = WinHttpSetOption(
+            Some(h_session.0),
+            WINHTTP_OPTION_DECOMPRESSION,
+            Some(&decomp_bytes),
+        );
 
-        let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), 443, 0);
-        if h_connect.is_null() {
-            let _ = WinHttpCloseHandle(h_session);
+        let h_connect = WinHttpHandle(WinHttpConnect(h_session.0, PCWSTR(host_w.as_ptr()), 443, 0));
+        if h_connect.0.is_null() {
             return None;
         }
-        let h_request = WinHttpOpenRequest(
-            h_connect,
+        let h_request = WinHttpHandle(WinHttpOpenRequest(
+            h_connect.0,
             w!("GET"),
             PCWSTR(path_w.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
             WINHTTP_FLAG_SECURE,
-        );
-        if h_request.is_null() {
-            let _ = WinHttpCloseHandle(h_connect);
-            let _ = WinHttpCloseHandle(h_session);
+        ));
+        if h_request.0.is_null() {
             return None;
         }
 
-        let ok = WinHttpSendRequest(h_request, None, None, 0, 0, 0).is_ok()
-            && WinHttpReceiveResponse(h_request, std::ptr::null_mut()).is_ok();
+        let ok = WinHttpSendRequest(h_request.0, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(h_request.0, std::ptr::null_mut()).is_ok();
         if !ok {
-            let _ = WinHttpCloseHandle(h_request);
-            let _ = WinHttpCloseHandle(h_connect);
-            let _ = WinHttpCloseHandle(h_session);
             return None;
         }
 
         let mut status: u32 = 0;
         let mut slen = std::mem::size_of::<u32>() as u32;
-        let _ = WinHttpQueryHeaders(
-            h_request,
+        if WinHttpQueryHeaders(
+            h_request.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some(&mut status as *mut u32 as *mut std::ffi::c_void),
             &mut slen,
             std::ptr::null_mut(),
-        );
-        if status != 200 {
-            let _ = WinHttpCloseHandle(h_request);
-            let _ = WinHttpCloseHandle(h_connect);
-            let _ = WinHttpCloseHandle(h_session);
+        )
+        .is_err()
+            || status != 200
+        {
             return None;
         }
 
         let mut body: Vec<u8> = Vec::with_capacity(512 * 1024);
+        let mut chunk = vec![0u8; 65_536];
         const MAX_BYTES: usize = 24 * 1024 * 1024;
         loop {
             let mut avail: u32 = 0;
-            if WinHttpQueryDataAvailable(h_request, &mut avail).is_err() || avail == 0 {
+            if WinHttpQueryDataAvailable(h_request.0, &mut avail).is_err() {
+                return None;
+            }
+            if avail == 0 {
                 break;
             }
-            let to_read = (avail as usize).min(65_536);
-            let mut chunk = vec![0u8; to_read];
+            let to_read = (avail as usize).min(chunk.len());
             let mut read: u32 = 0;
             if WinHttpReadData(
-                h_request,
+                h_request.0,
                 chunk.as_mut_ptr() as *mut std::ffi::c_void,
                 to_read as u32,
                 &mut read,
             )
             .is_err()
-                || read == 0
             {
+                return None;
+            }
+            if read == 0 {
                 break;
+            }
+            if body.len().saturating_add(read as usize) > MAX_BYTES {
+                return None;
             }
             body.extend_from_slice(&chunk[..read as usize]);
-            if body.len() >= MAX_BYTES {
-                break;
-            }
         }
 
-        let _ = WinHttpCloseHandle(h_request);
-        let _ = WinHttpCloseHandle(h_connect);
-        let _ = WinHttpCloseHandle(h_session);
-        String::from_utf8(body).ok()
+        String::from_utf8(body)
+            .ok()
+            .filter(|s| is_valid_filter_list_body(s))
     }
 }
 
-/// Downloads EasyList, EasyPrivacy, List-KR (Korean), and Peter Lowe filter lists in parallel,
-/// persists them to `cache_dir`, reloads the live Rust ABP engine, and posts `msg_id` to `hwnd`.
+/// Downloads EasyList, EasyPrivacy, List-KR (Korean), Peter Lowe, HaGeZi, and CookieList in parallel,
+/// atomically persists them to `cache_dir`, reloads the live Rust ABP engine (preserving any
+/// concurrent user-domain toggles), and posts an `AppAsyncEvent::AdblockUpdated` to `hwnd`.
 pub fn spawn_filter_list_update(
     hwnd: HWND,
-    msg_id: u32,
+    _msg_id: u32,
     cache_dir: PathBuf,
     custom_domains: Vec<String>,
     allowed_domains: Vec<String>,
@@ -2782,37 +3046,59 @@ pub fn spawn_filter_list_update(
 
         let mut updated_lists = Vec::new();
         if let Some(txt) = el_text {
-            if fs::write(cache_dir.join("easylist.txt"), txt.as_bytes()).is_ok() {
+            if crate::storage::write_file_atomic(&cache_dir.join("easylist.txt"), txt.as_bytes()).is_ok() {
                 updated_lists.push("EasyList");
             }
         }
         if let Some(txt) = ep_text {
-            if fs::write(cache_dir.join("easyprivacy.txt"), txt.as_bytes()).is_ok() {
+            if crate::storage::write_file_atomic(&cache_dir.join("easyprivacy.txt"), txt.as_bytes()).is_ok() {
                 updated_lists.push("EasyPrivacy");
             }
         }
         if let Some(txt) = kr_text {
-            if fs::write(cache_dir.join("list_kr.txt"), txt.as_bytes()).is_ok() {
+            if crate::storage::write_file_atomic(&cache_dir.join("list_kr.txt"), txt.as_bytes()).is_ok() {
                 updated_lists.push("List-KR");
             }
         }
         if let Some(txt) = pl_text {
-            if fs::write(cache_dir.join("peter_lowe.txt"), txt.as_bytes()).is_ok() {
+            if crate::storage::write_file_atomic(&cache_dir.join("peter_lowe.txt"), txt.as_bytes()).is_ok() {
                 updated_lists.push("Peter Lowe");
             }
         }
         if let Some(txt) = hz_text {
-            if fs::write(cache_dir.join("hagezi_light.txt"), txt.as_bytes()).is_ok() {
+            if crate::storage::write_file_atomic(&cache_dir.join("hagezi_light.txt"), txt.as_bytes()).is_ok() {
                 updated_lists.push("HaGeZi");
             }
         }
         if let Some(txt) = ck_text {
-            if fs::write(cache_dir.join("cookie_list.txt"), txt.as_bytes()).is_ok() {
+            if crate::storage::write_file_atomic(&cache_dir.join("cookie_list.txt"), txt.as_bytes()).is_ok() {
                 updated_lists.push("CookieList");
             }
         }
 
-        let stats = reload_engine(&cache_dir, &custom_domains, &allowed_domains);
+        // Preserve any user custom/allowed domain toggles made while downloading
+        let mut built = AdblockEngine::build(Some(&cache_dir), &custom_domains, &allowed_domains);
+        let stats = {
+            let old = if let Ok(mut guard) = engine_lock().write() {
+                if !guard.custom_blocked_domains.is_empty() || !guard.user_allowed_domains.is_empty() {
+                    built.custom_blocked_domains = guard.custom_blocked_domains.clone();
+                    built.user_allowed_domains = guard.user_allowed_domains.clone();
+                }
+                let st = built.stats.clone();
+                let prev = std::mem::replace(&mut *guard, built);
+                Some((prev, st))
+            } else {
+                None
+            };
+            match old {
+                Some((prev, st)) => {
+                    drop(prev);
+                    st
+                }
+                None => engine_stats(),
+            }
+        };
+
         let ok = !updated_lists.is_empty();
         let message = if ok {
             format!(
@@ -2825,44 +3111,34 @@ pub fn spawn_filter_list_update(
             "광고 필터 서버에 연결할 수 없어 기존 캐시 규칙을 유지합니다".to_string()
         };
         let updated_ms = crate::storage::now_millis();
-        let boxed = Box::new(AdblockUpdateOutcome {
-            ok,
-            message,
-            updated_ms,
-        });
-        let ptr = Box::into_raw(boxed);
-        unsafe {
-            if PostMessageW(
-                HWND(hwnd_raw as *mut std::ffi::c_void),
-                msg_id,
-                WPARAM(0),
-                LPARAM(ptr as isize),
-            )
-            .is_err()
-            {
-                drop(Box::from_raw(ptr));
-            }
-        }
+        crate::window::post_async_event(
+            HWND(hwnd_raw as *mut std::ffi::c_void),
+            crate::window::AppAsyncEvent::AdblockUpdated(AdblockUpdateOutcome {
+                ok,
+                message,
+                updated_ms,
+            }),
+        );
     });
 }
 
 pub fn extract_host(raw_url: &str) -> Option<String> {
     Url::parse(raw_url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
+        .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
 }
 
 pub fn is_host_whitelisted(host: &str, whitelist: &[String]) -> bool {
-    let h = host.to_lowercase();
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
     whitelist.iter().any(|w| {
-        let wl = w.to_lowercase();
-        h == wl || h.ends_with(&format!(".{wl}"))
+        let wl = w.trim_end_matches('.').to_ascii_lowercase();
+        !wl.is_empty() && host_matches_domain(&h, &wl)
     })
 }
 
 /// Counts user custom cosmetic rules that apply to `host`.
 pub fn count_custom_cosmetic_for_host(host: &str, custom_cosmetic: &[String]) -> usize {
-    let h = host.to_ascii_lowercase();
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty() {
         return 0;
     }
@@ -2871,8 +3147,8 @@ pub fn count_custom_cosmetic_for_host(host: &str, custom_cosmetic: &[String]) ->
         .filter(|rule| {
             if let Some((doms, _)) = rule.split_once("##") {
                 doms.split(',').any(|d| {
-                    let dl = d.trim().to_ascii_lowercase();
-                    !dl.is_empty() && (h == dl || h.ends_with(&format!(".{dl}")))
+                    let dl = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                    !dl.is_empty() && host_matches_domain(&h, &dl)
                 })
             } else {
                 false
@@ -2971,8 +3247,8 @@ pub fn cosmetic_script_for_host(host: &str, custom_cosmetic: &[String]) -> Strin
                 false
             } else {
                 doms.split(',').any(|d| {
-                    let dl = d.trim().to_ascii_lowercase();
-                    !dl.is_empty() && (h == dl || h.ends_with(&format!(".{dl}")))
+                    let dl = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                    !dl.is_empty() && host_matches_domain(&h, &dl)
                 })
             };
             if applies && seen.insert(sel.to_string()) {
@@ -3040,12 +3316,20 @@ pub fn cosmetic_script_for_host(host: &str, custom_cosmetic: &[String]) -> Strin
   const boot=()=>{{
     applyCss();
     runProcs();
-    if(!window.__crAdObserver&&document.documentElement){{
+    if(window.__crAdObserver){{
+      try{{ window.__crAdObserver.disconnect(); }}catch{{}}
+      window.__crAdObserver=null;
+    }}
+    if(document.documentElement){{
       let raf=0;
+      let lastProcMs=0;
       const mo=new MutationObserver(()=>{{
         if(!document.getElementById('__cbrowser_adblock_css')) applyCss();
         if(procs.length&&!raf){{
-          raf=requestAnimationFrame(()=>{{ raf=0; runProcs(); }});
+          const now=performance.now();
+          if(now-lastProcMs>=120){{
+            raf=requestAnimationFrame(()=>{{ raf=0; lastProcMs=performance.now(); runProcs(); }});
+          }}
         }}
       }});
       mo.observe(document.documentElement,{{childList:true,subtree:procs.length>0}});
@@ -3129,6 +3413,7 @@ pub const SPOTIFY_ADBLOCK_EARLY_JS: &str = r#"
 
   // 1. Intercept internal Spotify Web Player ad track promise resolution (`spotify:ad:*`)
   try {
+    const seenFns = new WeakMap();
     const innerProxy = {
       apply(target, thisArg, args) {
         try {
@@ -3145,8 +3430,12 @@ pub const SPOTIFY_ADBLOCK_EARLY_JS: &str = r#"
         try {
           const cb = args && args[0];
           if (typeof cb === 'function') {
-            const src = Function.prototype.toString.call(cb);
-            if (src.includes('this._getCacheKey')) {
+            let match = seenFns.get(cb);
+            if (match === undefined) {
+              match = Function.prototype.toString.call(cb).includes('this._getCacheKey');
+              seenFns.set(cb, match);
+            }
+            if (match) {
               args[0] = new Proxy(cb, innerProxy);
             }
           }
@@ -3158,11 +3447,13 @@ pub const SPOTIFY_ADBLOCK_EARLY_JS: &str = r#"
   } catch {}
 
   // 2. Rewrite unencrypted ad audio URLs in `-spclient.spotify.com/storage-resolve/files/audio/interactive`
-  const AD_AUDIO_RE = /https:\/\/[a-zA-Z0-9\-]+\.?(?:spotifycdn\.com|scdn\.co)\/audio\/[0-9a-f]{40}(?:\?[^\s"]*)?/g;
+  const AD_AUDIO_RE = /https:\/\/(?:[a-zA-Z0-9\-]+\.)+(?:spotifycdn\.com|scdn\.co)\/audio\/[0-9a-f]{40}(?:\?[^\s"]*)?/g;
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     window.fetch = async function(input, init) {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const url = typeof input === 'string'
+        ? input
+        : (input instanceof URL ? input.href : (input && input.url) || '');
       const res = await origFetch.apply(this, arguments);
       if (!url || !url.includes('spclient') || !url.includes('.spotify.com/storage-resolve/files/audio/interactive')) {
         return res;
@@ -3176,6 +3467,7 @@ pub const SPOTIFY_ADBLOCK_EARLY_JS: &str = r#"
         const replaced = text.replace(AD_AUDIO_RE, SILENT_MP3);
         const headers = new Headers(res.headers);
         headers.delete('content-length');
+        headers.delete('content-encoding');
         return new Response(replaced, {
           status: res.status,
           statusText: res.statusText,
@@ -3257,25 +3549,48 @@ pub const ELEMENT_PICKER_JS: &str = r##"
     'font:12px/1.45 "Segoe UI Variable","Segoe UI","Malgun Gothic",sans-serif',
     'padding:12px', 'user-select:none'
   ].join(';');
-  hud.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-      <strong style="font-size:12.5px;color:#fff;">CrBrowser 요소 선택 차단기</strong>
-      <span style="font-size:11px;color:#93a0b6;">ESC 취소</span>
-    </div>
-    <div id="__cr_pk_hint" style="font-size:11px;color:#9aa5ba;margin-bottom:6px;">숨길 광고나 배너 위에 마우스를 올리고 클릭하세요. (휠 / ↑↓ 범위 조절)</div>
-    <input id="__cr_pk_sel" type="text" readonly style="width:100%;box-sizing:border-box;background:#101218;color:#9cc4ff;border:1px solid rgba(255,255,255,0.12);border-radius:7px;padding:6px 8px;font:11.5px Consolas,monospace;margin-bottom:9px;outline:none;" placeholder="선택된 요소 없음" />
-    <div style="display:flex;gap:6px;align-items:center;">
-      <button id="__cr_pk_up" style="flex:0 0 auto;background:#252936;color:#d6deec;border:1px solid rgba(255,255,255,0.1);border-radius:7px;padding:5px 9px;cursor:pointer;font-size:11.5px;">상위 ↑</button>
-      <button id="__cr_pk_dn" style="flex:0 0 auto;background:#252936;color:#d6deec;border:1px solid rgba(255,255,255,0.1);border-radius:7px;padding:5px 9px;cursor:pointer;font-size:11.5px;">하위 ↓</button>
-      <div style="flex:1;"></div>
-      <button id="__cr_pk_cancel" style="background:#262a36;color:#cbd5e1;border:0;border-radius:7px;padding:6px 10px;cursor:pointer;font-size:11.5px;">취소</button>
-      <button id="__cr_pk_save" style="background:#4f8cff;color:#fff;border:0;border-radius:7px;padding:6px 12px;cursor:pointer;font-size:11.5px;font-weight:600;">숨기기 저장</button>
-    </div>
-  `;
+
+  const hdr = document.createElement('div');
+  hdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;';
+  const titleStrong = document.createElement('strong');
+  titleStrong.style.cssText = 'font-size:12.5px;color:#fff;';
+  titleStrong.textContent = 'CrBrowser 요소 선택 차단기';
+  const escSpan = document.createElement('span');
+  escSpan.style.cssText = 'font-size:11px;color:#93a0b6;';
+  escSpan.textContent = 'ESC 취소';
+  hdr.append(titleStrong, escSpan);
+
+  const hintEl = document.createElement('div');
+  hintEl.style.cssText = 'font-size:11px;color:#9aa5ba;margin-bottom:6px;';
+  hintEl.textContent = '숨길 광고나 배너 위에 마우스를 올리고 클릭하세요. (휠 / ↑↓ 범위 조절)';
+
+  const selInput = document.createElement('input');
+  selInput.type = 'text';
+  selInput.readOnly = true;
+  selInput.placeholder = '선택된 요소 없음';
+  selInput.style.cssText = 'width:100%;box-sizing:border-box;background:#101218;color:#9cc4ff;border:1px solid rgba(255,255,255,0.12);border-radius:7px;padding:6px 8px;font:11.5px Consolas,monospace;margin-bottom:9px;outline:none;user-select:text;';
+
+  const actions = document.createElement('div');
+  actions.style.cssText = 'display:flex;gap:6px;align-items:center;';
+  const upBtn = document.createElement('button');
+  upBtn.textContent = '상위 ↑';
+  upBtn.style.cssText = 'flex:0 0 auto;background:#252936;color:#d6deec;border:1px solid rgba(255,255,255,0.1);border-radius:7px;padding:5px 9px;cursor:pointer;font-size:11.5px;';
+  const dnBtn = document.createElement('button');
+  dnBtn.textContent = '하위 ↓';
+  dnBtn.style.cssText = 'flex:0 0 auto;background:#252936;color:#d6deec;border:1px solid rgba(255,255,255,0.1);border-radius:7px;padding:5px 9px;cursor:pointer;font-size:11.5px;';
+  const spacer = document.createElement('div');
+  spacer.style.flex = '1';
+  const cancelBtn = document.createElement('button');
+  cancelBtn.textContent = '취소';
+  cancelBtn.style.cssText = 'background:#262a36;color:#cbd5e1;border:0;border-radius:7px;padding:6px 10px;cursor:pointer;font-size:11.5px;';
+  const saveBtn = document.createElement('button');
+  saveBtn.textContent = '숨기기 저장';
+  saveBtn.style.cssText = 'background:#4f8cff;color:#fff;border:0;border-radius:7px;padding:6px 12px;cursor:pointer;font-size:11.5px;font-weight:600;';
+  actions.append(upBtn, dnBtn, spacer, cancelBtn, saveBtn);
+
+  hud.append(hdr, hintEl, selInput, actions);
   document.documentElement.appendChild(hud);
 
-  const selInput = hud.querySelector('#__cr_pk_sel');
-  const hintEl = hud.querySelector('#__cr_pk_hint');
   let targetEl = null;
   let locked = false;
   let childStack = [];
@@ -3312,12 +3627,21 @@ pub const ELEMENT_PICKER_JS: &str = r##"
 
   function saveRule() {
     const selector = (selInput.value || '').trim();
-    if (!selector) return;
+    if (!selector || /[{}@;\r\n]/.test(selector) || selector === '*' || /^(html|body)$/i.test(selector)) {
+      hintEl.textContent = '유효하지 않은 CSS 선택자입니다.';
+      return;
+    }
     try {
-      let st = document.getElementById('__cbrowser_adblock_css');
+      document.querySelector(selector);
+    } catch {
+      hintEl.textContent = 'CSS 선택자 문법이 올바르지 않습니다.';
+      return;
+    }
+    try {
+      let st = document.getElementById('__cbrowser_adblock_picker_css');
       if (!st) {
         st = document.createElement('style');
-        st.id = '__cbrowser_adblock_css';
+        st.id = '__cbrowser_adblock_picker_css';
         (document.head || document.documentElement).appendChild(st);
       }
       st.textContent += `\n${selector} { display: none !important; visibility: hidden !important; height: 0 !important; }\n`;
@@ -3377,10 +3701,10 @@ pub const ELEMENT_PICKER_JS: &str = r##"
     }
   };
 
-  hud.querySelector('#__cr_pk_up').onclick = (e) => { e.stopPropagation(); stepUp(); };
-  hud.querySelector('#__cr_pk_dn').onclick = (e) => { e.stopPropagation(); stepDown(); };
-  hud.querySelector('#__cr_pk_cancel').onclick = (e) => { e.stopPropagation(); destroy(); };
-  hud.querySelector('#__cr_pk_save').onclick = (e) => { e.stopPropagation(); saveRule(); };
+  upBtn.onclick = (e) => { e.stopPropagation(); stepUp(); };
+  dnBtn.onclick = (e) => { e.stopPropagation(); stepDown(); };
+  cancelBtn.onclick = (e) => { e.stopPropagation(); destroy(); };
+  saveBtn.onclick = (e) => { e.stopPropagation(); saveRule(); };
 
   document.addEventListener('mousemove', onMove, true);
   document.addEventListener('click', onClick, true);
@@ -3576,5 +3900,42 @@ news.kr##.sponsored-card:has-text(광고):upward(2)
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_security_and_parser_regressions() {
+        // 1. CSS injection & broad selector blocking
+        assert!(!is_valid_standard_css_selector(".x{} @import url(https://evil.com); .y"));
+        assert!(!is_valid_standard_css_selector("*"));
+        assert!(!is_valid_standard_css_selector("body"));
+        assert!(!is_valid_standard_css_selector("div[attr='unclosed"));
+        assert!(is_valid_standard_css_selector("div.ad-banner > a[href^='https://']"));
+
+        // 2. Wildcard `$domain=foo.*` and `google.*,~mail.google.com##.ad` must NEVER widen globally
+        let parsed = parse_abp_filter_list(
+            "||example-cdn.net/script.js$domain=foo.*\ngoogle.*,~mail.google.com##.wild-ad\n",
+        );
+        assert!(parsed.domain_block_rules.is_empty());
+        assert!(parsed.generic_cosmetic.is_empty());
+
+        // 3. Trailing-dot FQDN, userinfo@, WebSocket, and short `/ads.js` fragments
+        let eng = AdblockEngine::build(None, &[], &[]);
+        assert_eq!(
+            eng.evaluate_request("https://doubleclick.net./ad.js", "news.kr", TYPE_SCRIPT),
+            BlockAction::Block
+        );
+        assert_eq!(
+            eng.evaluate_request("https://user:pass@doubleclick.net/ad.js", "news.kr", TYPE_SCRIPT),
+            BlockAction::Block
+        );
+        assert_eq!(
+            eng.evaluate_request("wss://doubleclick.net/ws", "news.kr", TYPE_OTHER),
+            BlockAction::Block
+        );
+        assert_eq!(
+            eng.evaluate_request("https://example.org/ads.js", "example.org", TYPE_SCRIPT),
+            BlockAction::Block
+        );
+        assert_eq!(registrable_domain("127.0.0.1"), "127.0.0.1");
     }
 }

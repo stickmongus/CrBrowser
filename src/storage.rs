@@ -126,8 +126,11 @@ impl Settings {
             "naver" => format!("https://search.naver.com/search.naver?query={encoded}"),
             "bing" => format!("https://www.bing.com/search?q={encoded}"),
             "duckduckgo" => format!("https://duckduckgo.com/?q={encoded}"),
-            "custom" if self.custom_search_url.contains("{}") => {
-                self.custom_search_url.replace("{}", &encoded)
+            "custom"
+                if self.custom_search_url.contains("{}")
+                    && is_http_or_https_url(self.custom_search_url.trim()) =>
+            {
+                self.custom_search_url.trim().replace("{}", &encoded)
             }
             _ => format!("https://www.google.com/search?q={encoded}"),
         }
@@ -203,6 +206,8 @@ pub struct SessionData {
     pub split_right_index: Option<usize>,
     pub split_ratio: f32,
     #[serde(default)]
+    pub active_pane: crate::state::ActivePane,
+    #[serde(default)]
     pub groups: Vec<TabGroup>,
 }
 
@@ -274,6 +279,93 @@ pub struct Storage {
     pub scraps: Vec<ScrapItem>,
     pub browser_extensions: Vec<BrowserExtensionMeta>,
     pub workspaces: Vec<WorkspacePreset>,
+}
+
+pub fn is_http_or_https_url(raw: &str) -> bool {
+    let t = raw.trim();
+    (t.len() >= 7 && t.is_char_boundary(7) && t[..7].eq_ignore_ascii_case("http://"))
+        || (t.len() >= 8 && t.is_char_boundary(8) && t[..8].eq_ignore_ascii_case("https://"))
+}
+
+pub fn is_valid_hex_color(raw: &str) -> bool {
+    let t = raw.trim();
+    t.len() == 7 && t.starts_with('#') && t[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn sanitize_hex_color(raw: &str, fallback: &str) -> String {
+    let t = raw.trim();
+    if is_valid_hex_color(t) {
+        t.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+/// Normalizes a URL for deduplication: lowercases ONLY scheme & host, trims trailing slash on
+/// path (preserving case sensitivity of path, query, and fragment per RFC 3986).
+pub fn canonical_url_dedupe_key(raw: &str) -> String {
+    let t = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(t) {
+        let mut s = parsed.as_str().to_string();
+        if parsed.query().is_none() && parsed.fragment().is_none() && parsed.path() == "/" {
+            s = s.trim_end_matches('/').to_string();
+        } else if parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && parsed.path().ends_with('/')
+            && parsed.path().len() > 1
+        {
+            let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+            parsed.set_path(&trimmed_path);
+            s = parsed.as_str().to_string();
+        }
+        s
+    } else {
+        t.trim_end_matches('/').to_string()
+    }
+}
+
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn cleanup_incognito_dir(dir: &Path) {
+    for attempt in 0..4 {
+        if !dir.exists() {
+            return;
+        }
+        if fs::remove_dir_all(dir).is_ok() {
+            return;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+    }
 }
 
 pub fn sanitize_profile_id(raw: &str) -> String {
@@ -357,16 +449,17 @@ impl Storage {
             profile_root
         };
 
-        let mut settings: Settings = read_json(&v2_dir.join("settings.json")).unwrap_or_default();
+        let settings_path = v2_dir.join("settings.json");
+        let settings_existed = settings_path.exists();
+        let (mut settings, settings_read_ok) = read_json_with_backup::<Settings>(&settings_path);
+        let mut settings_needs_save = !settings_existed;
         // Migrate legacy cbrowser:// home URL prefix to crbrowser://
         if let Some(rest) = settings.home_url.strip_prefix("cbrowser://") {
             settings.home_url = format!("crbrowser://{rest}");
-            if !incognito {
-                write_json(&v2_dir.join("settings.json"), &settings);
-            }
+            settings_needs_save = true;
         }
-        // Migrate legacy 1.5.3 engine_setting.txt if v2 settings file doesn't exist yet
-        if !v2_dir.join("settings.json").exists() {
+        // Migrate legacy 1.5.3 engine_setting.txt ONLY for the default profile on first v2 run
+        if !settings_existed && profile_id == "default" {
             if let Ok(legacy_engine) = fs::read_to_string(base_dir.join("engine_setting.txt")) {
                 let e = legacy_engine.trim().to_lowercase();
                 if e == "naver" || e == "google" {
@@ -375,23 +468,27 @@ impl Storage {
             }
         }
 
-        let mut bookmarks: Vec<Bookmark> =
-            read_json(&v2_dir.join("bookmarks.json")).unwrap_or_default();
-        if !v2_dir.join("bookmarks.json").exists() {
-            if let Ok(legacy_bm) = fs::read_to_string(base_dir.join("bookmarks.txt")) {
-                for line in legacy_bm.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Some((title, url)) = trimmed.split_once('|') {
-                        bookmarks.push(Bookmark {
-                            id: new_id(),
-                            title: title.trim().to_string(),
-                            url: url.trim().to_string(),
-                            folder: String::new(),
-                            created_at: now_millis(),
-                        });
+        let bm_path = v2_dir.join("bookmarks.json");
+        let bm_existed = bm_path.exists();
+        let (mut bookmarks, bm_read_ok) = read_json_with_backup::<Vec<Bookmark>>(&bm_path);
+        let bm_needs_save = !bm_existed;
+        if !bm_existed {
+            if profile_id == "default" {
+                if let Ok(legacy_bm) = fs::read_to_string(base_dir.join("bookmarks.txt")) {
+                    for line in legacy_bm.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Some((title, url)) = trimmed.split_once('|') {
+                            bookmarks.push(Bookmark {
+                                id: new_id(),
+                                title: title.trim().to_string(),
+                                url: url.trim().to_string(),
+                                folder: String::new(),
+                                created_at: now_millis(),
+                            });
+                        }
                     }
                 }
             }
@@ -406,8 +503,18 @@ impl Storage {
             read_json(&v2_dir.join("history.json")).unwrap_or_default()
         };
 
-        let speed_dial: Vec<SpeedDialItem> = read_json(&v2_dir.join("speed_dial.json"))
-            .unwrap_or_else(default_speed_dial);
+        let sd_path = v2_dir.join("speed_dial.json");
+        let sd_existed = sd_path.exists();
+        let (speed_dial, sd_read_ok) = match read_json_status::<Vec<SpeedDialItem>>(&sd_path) {
+            JsonLoad::Ok(v) => (v, true),
+            JsonLoad::Missing => (default_speed_dial(), true),
+            JsonLoad::Corrupt => {
+                backup_corrupt_file(&sd_path);
+                (default_speed_dial(), true)
+            }
+            JsonLoad::IoError => (default_speed_dial(), false),
+        };
+        let sd_needs_save = !sd_existed;
 
         let mut downloads: Vec<DownloadRecord> = if incognito {
             Vec::new()
@@ -457,9 +564,15 @@ impl Storage {
             workspaces,
         };
         if !incognito {
-            storage.save_settings();
-            storage.save_bookmarks();
-            storage.save_speed_dial();
+            if settings_needs_save && settings_read_ok {
+                storage.save_settings();
+            }
+            if bm_needs_save && bm_read_ok {
+                storage.save_bookmarks();
+            }
+            if sd_needs_save && sd_read_ok {
+                storage.save_speed_dial();
+            }
             if fixed_stale_downloads {
                 storage.save_downloads();
             }
@@ -501,19 +614,17 @@ impl Storage {
         let info = ProfileInfo {
             id,
             name: display.to_string(),
-            color: if color.starts_with('#') && color.len() == 7 {
-                color.to_string()
-            } else {
-                "#30a46c".to_string()
-            },
+            color: sanitize_hex_color(color, "#30a46c"),
         };
         profiles.push(info.clone());
-        write_json(&self.base_dir.join("profiles.json"), &profiles);
+        if let Ok(json) = serde_json::to_string_pretty(&profiles) {
+            let _ = write_file_atomic(&self.base_dir.join("profiles.json"), json.as_bytes());
+        }
         info
     }
 
     pub fn delete_profile(&self, id: &str) -> bool {
-        if id == "default" || id == self.profile_id {
+        if id == "default" || id == self.profile_id || id != sanitize_profile_id(id) {
             return false;
         }
         let mut profiles = self.list_profiles();
@@ -522,9 +633,14 @@ impl Storage {
         if profiles.len() == before {
             return false;
         }
-        write_json(&self.base_dir.join("profiles.json"), &profiles);
-        let pdir = self.base_dir.join("profiles").join(id);
-        let _ = fs::remove_dir_all(pdir);
+        if let Ok(json) = serde_json::to_string_pretty(&profiles) {
+            let _ = write_file_atomic(&self.base_dir.join("profiles.json"), json.as_bytes());
+        }
+        let profiles_root = self.base_dir.join("profiles");
+        let pdir = profiles_root.join(id);
+        if pdir.parent() == Some(profiles_root.as_path()) {
+            let _ = fs::remove_dir_all(pdir);
+        }
         true
     }
 
@@ -599,8 +715,10 @@ impl Storage {
         }
         let mut added = 0usize;
         let now = now_millis();
+        let mut existing_urls: std::collections::HashSet<String> =
+            self.bookmarks.iter().map(|b| b.url.clone()).collect();
         for (title, url, folder) in collected {
-            if !self.bookmarks.iter().any(|b| b.url == url) {
+            if existing_urls.insert(url.clone()) {
                 self.bookmarks.push(Bookmark {
                     id: new_id(),
                     title,
@@ -626,13 +744,16 @@ impl Storage {
         let now = now_millis();
         let mut folder_stack: Vec<String> = Vec::new();
         let mut pending_folder: Option<String> = None;
+        let mut existing_urls: std::collections::HashSet<String> =
+            self.bookmarks.iter().map(|b| b.url.clone()).collect();
 
+        // Replace `&amp;` LAST to avoid double-unescaping `&amp;lt;` into `<`
         let unescape = |s: &str| {
-            s.replace("&amp;", "&")
-                .replace("&lt;", "<")
+            s.replace("&lt;", "<")
                 .replace("&gt;", ">")
                 .replace("&quot;", "\"")
                 .replace("&#39;", "'")
+                .replace("&amp;", "&")
         };
 
         while idx < lower.len() {
@@ -640,7 +761,7 @@ impl Storage {
                 break;
             };
             let start = idx + lt_rel;
-            let Some(gt_rel) = lower[start..].find('>') else {
+            let Some(gt_rel) = find_tag_close(&lower[start..]) else {
                 break;
             };
             let tag_end = start + gt_rel;
@@ -675,13 +796,18 @@ impl Storage {
                 folder_stack.pop();
                 idx = tag_end + 1;
                 continue;
-            } else if tag_lower.starts_with("<a ") {
+            } else if tag_lower.starts_with("<a")
+                && tag_lower
+                    .as_bytes()
+                    .get(2)
+                    .is_some_and(|b| b.is_ascii_whitespace())
+            {
                 if let Some(close_rel) = lower[tag_end + 1..].find("</a>") {
                     let title_raw = html[tag_end + 1..tag_end + 1 + close_rel].trim();
                     idx = tag_end + 1 + close_rel + 4;
 
-                    if let Some(hpos) = tag_lower.find("href=") {
-                        let after = &tag_str[hpos + 5..];
+                    if let Some(hpos) = find_attr_value_start(tag_lower, "href") {
+                        let after = tag_str[hpos..].trim_start();
                         let url_raw = if let Some(rest) = after.strip_prefix('"') {
                             rest.split('"').next().unwrap_or("")
                         } else if let Some(rest) = after.strip_prefix('\'') {
@@ -690,9 +816,7 @@ impl Storage {
                             after.split_whitespace().next().unwrap_or("")
                         };
                         let url_val = unescape(url_raw);
-                        if (url_val.starts_with("http://") || url_val.starts_with("https://"))
-                            && !self.bookmarks.iter().any(|b| b.url == url_val)
-                        {
+                        if is_http_or_https_url(&url_val) && existing_urls.insert(url_val.clone()) {
                             let title = if title_raw.is_empty() {
                                 url_val.clone()
                             } else {
@@ -783,31 +907,47 @@ impl Storage {
             out.push_str("    </DL><p>\n");
         }
         out.push_str("</DL><p>\n");
-        fs::write(&path, out).map_err(|e| e.to_string())?;
+        write_file_atomic(&path, out.as_bytes()).map_err(|e| e.to_string())?;
         Ok(path)
     }
 
     pub fn save_userscripts(&self) {
-        write_json(&self.v2_dir.join("userscripts.json"), &self.userscripts);
+        if !self.incognito {
+            write_json(&self.v2_dir.join("userscripts.json"), &self.userscripts);
+        }
     }
 
     pub fn workspace_dir(&self) -> PathBuf {
-        let dir = self.v2_dir.join("workspace");
+        let dir = if self.incognito {
+            self.webview_data_dir.join("workspace")
+        } else {
+            self.v2_dir.join("workspace")
+        };
         let _ = fs::create_dir_all(&dir);
         dir
     }
 
     fn safe_workspace_path(&self, filename: &str) -> Option<PathBuf> {
-        let clean = filename.trim().replace('\\', "/");
+        let clean = filename.trim();
         if clean.is_empty()
-            || clean.contains("..")
-            || clean.starts_with('/')
-            || clean.contains(':')
-            || clean.contains('/')
+            || clean == "."
+            || clean == ".."
+            || clean.ends_with('.')
+            || clean.ends_with(' ')
+            || clean.len() > 160
+            || clean.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            })
+            || is_windows_reserved_name(clean)
         {
             return None;
         }
-        Some(self.workspace_dir().join(clean))
+        let mut comps = Path::new(clean).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => Some(self.workspace_dir().join(clean)),
+            _ => None,
+        }
     }
 
     pub fn list_workspace_files(&self) -> Vec<WorkspaceFile> {
@@ -856,7 +996,7 @@ impl Storage {
 
     pub fn save_workspace_file(&self, filename: &str, content: &str) -> bool {
         if let Some(p) = self.safe_workspace_path(filename) {
-            fs::write(p, content).is_ok()
+            write_file_atomic(&p, content.as_bytes()).is_ok()
         } else {
             false
         }
@@ -877,7 +1017,9 @@ impl Storage {
     }
 
     pub fn save_bookmarks(&self) {
-        write_json(&self.v2_dir.join("bookmarks.json"), &self.bookmarks);
+        if !self.incognito {
+            write_json(&self.v2_dir.join("bookmarks.json"), &self.bookmarks);
+        }
     }
 
     pub fn save_history(&self) {
@@ -948,13 +1090,14 @@ impl Storage {
     }
 
     pub fn record_visit(&mut self, url: &str, title: &str) {
+        let lower_prefix = url.len() >= 6 && url.is_char_boundary(6);
+        let is_about = lower_prefix && url[..6].eq_ignore_ascii_case("about:");
+        let is_data = url.len() >= 5 && url.is_char_boundary(5) && url[..5].eq_ignore_ascii_case("data:");
         if self.incognito
             || url.is_empty()
-            || url.starts_with("crbrowser://")
-            || url.starts_with("cbrowser://")
-            || url.starts_with("https://cbrowser.example")
-            || url.starts_with("about:")
-            || url.starts_with("data:")
+            || crate::pages::is_internal_url(url)
+            || is_about
+            || is_data
         {
             return;
         }
@@ -999,11 +1142,7 @@ impl Storage {
     }
 
     pub fn ensure_bookmarked(&mut self, title: &str, url: &str) -> Option<(Bookmark, bool)> {
-        if url.is_empty()
-            || url.starts_with("crbrowser://")
-            || url.starts_with("cbrowser://")
-            || url.starts_with("https://cbrowser.example")
-        {
+        if url.is_empty() || crate::pages::is_internal_url(url) {
             return None;
         }
         if let Some(existing) = self.bookmarks.iter().find(|b| b.url == url) {
@@ -1046,7 +1185,7 @@ impl Storage {
         let mut seen = std::collections::HashSet::new();
         let before = self.bookmarks.len();
         self.bookmarks.retain(|b| {
-            let key = b.url.trim().trim_end_matches('/').to_ascii_lowercase();
+            let key = canonical_url_dedupe_key(&b.url);
             seen.insert(key)
         });
         let removed = before.saturating_sub(self.bookmarks.len());
@@ -1111,9 +1250,146 @@ impl Storage {
 
     pub fn cleanup_incognito(&self) {
         if self.incognito {
-            let _ = fs::remove_dir_all(&self.webview_data_dir);
+            cleanup_incognito_dir(&self.webview_data_dir);
         }
     }
+}
+
+fn find_tag_close(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in s.bytes().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_attr_value_start(tag_lower: &str, attr_name: &str) -> Option<usize> {
+    let needle = format!("{attr_name}=");
+    let mut search_from = 0usize;
+    while let Some(rel) = tag_lower[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let boundary_ok = pos > 0
+            && tag_lower
+                .as_bytes()
+                .get(pos - 1)
+                .is_some_and(|b| b.is_ascii_whitespace());
+        if boundary_ok {
+            return Some(pos + needle.len());
+        }
+        search_from = pos + needle.len();
+    }
+    None
+}
+
+enum JsonLoad<T> {
+    Ok(T),
+    Missing,
+    Corrupt,
+    IoError,
+}
+
+fn read_json_status<T: for<'de> Deserialize<'de>>(path: &Path) -> JsonLoad<T> {
+    match fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(val) => JsonLoad::Ok(val),
+            Err(_) => JsonLoad::Corrupt,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => JsonLoad::Missing,
+        Err(_) => JsonLoad::IoError,
+    }
+}
+
+fn backup_corrupt_file(path: &Path) {
+    let mut backup_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "data.json".to_string());
+    backup_name.push_str(&format!(".corrupt.{}", now_millis()));
+    let backup_path = path.with_file_name(backup_name);
+    let _ = fs::rename(path, backup_path);
+}
+
+fn read_json_with_backup<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> (T, bool) {
+    match read_json_status::<T>(path) {
+        JsonLoad::Ok(v) => (v, true),
+        JsonLoad::Missing => (T::default(), true),
+        JsonLoad::Corrupt => {
+            backup_corrupt_file(path);
+            (T::default(), true)
+        }
+        JsonLoad::IoError => (T::default(), false),
+    }
+}
+
+/// Atomically writes `data` to `path` via temp file + `sync_all` + Win32 `MoveFileExW`.
+/// Never falls back to truncating the live target file in place.
+pub fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let pid = std::process::id();
+    let seq = new_id();
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    tmp_name.push_str(&format!(".{pid}.{seq}.tmp"));
+    let tmp = path.with_file_name(tmp_name);
+
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+
+    let tmp_w: Vec<u16> = tmp
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    for attempt in 0..5 {
+        let ok = unsafe {
+            MoveFileExW(
+                PCWSTR(tmp_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .is_ok()
+        };
+        if ok {
+            return Ok(());
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(std::io::Error::other("atomic MoveFileExW failed"))
 }
 
 fn default_bookmarks() -> Vec<Bookmark> {
@@ -1147,9 +1423,13 @@ enum DiskJob {
     Flush(std::sync::mpsc::SyncSender<()>),
 }
 
+static WRITER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn disk_writer() -> &'static std::sync::mpsc::Sender<DiskJob> {
     static TX: std::sync::OnceLock<std::sync::mpsc::Sender<DiskJob>> = std::sync::OnceLock::new();
     TX.get_or_init(|| {
+        WRITER_STARTED.store(true, std::sync::atomic::Ordering::Release);
         let (tx, rx) = std::sync::mpsc::channel::<DiskJob>();
         std::thread::spawn(move || {
             use std::collections::HashMap;
@@ -1172,27 +1452,7 @@ fn disk_writer() -> &'static std::sync::mpsc::Sender<DiskJob> {
                     }
                 }
                 for (path, json) in pending {
-                    let pid = std::process::id();
-                    let tmp_ext = format!("json.{pid}.tmp");
-                    let tmp = path.with_extension(&tmp_ext);
-                    if fs::write(&tmp, &json).is_ok() {
-                        let mut renamed = false;
-                        for attempt in 0..3 {
-                            if fs::rename(&tmp, &path).is_ok() {
-                                renamed = true;
-                                break;
-                            }
-                            if attempt < 2 {
-                                std::thread::sleep(std::time::Duration::from_millis(15));
-                            }
-                        }
-                        if !renamed {
-                            let _ = fs::write(&path, &json);
-                            let _ = fs::remove_file(&tmp);
-                        }
-                    } else {
-                        let _ = fs::write(&path, &json);
-                    }
+                    let _ = write_file_atomic(&path, json.as_bytes());
                 }
                 for ack in flushers {
                     let _ = ack.send(());
@@ -1205,9 +1465,12 @@ fn disk_writer() -> &'static std::sync::mpsc::Sender<DiskJob> {
 
 /// Blocks briefly on app exit until all background JSON writes have completed cleanly.
 pub fn flush_disk_writes() {
+    if !WRITER_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
     if disk_writer().send(DiskJob::Flush(ack_tx)).is_ok() {
-        let _ = ack_rx.recv_timeout(std::time::Duration::from_millis(1500));
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_millis(3000));
     }
 }
 
@@ -1220,5 +1483,55 @@ fn write_json<T: Serialize>(path: &Path, val: &T) {
 fn write_json_compact<T: Serialize>(path: &Path, val: &T) {
     if let Ok(json) = serde_json::to_string(val) {
         let _ = disk_writer().send(DiskJob::Write(path.to_path_buf(), json));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_dedupe_preserves_path_and_query_case() {
+        assert_eq!(
+            canonical_url_dedupe_key("HTTPS://Example.COM/"),
+            canonical_url_dedupe_key("https://example.com")
+        );
+        assert_ne!(
+            canonical_url_dedupe_key("https://www.youtube.com/watch?v=AbCdEf"),
+            canonical_url_dedupe_key("https://www.youtube.com/watch?v=abcdef")
+        );
+    }
+
+    #[test]
+    fn hex_color_validation_strict() {
+        assert!(is_valid_hex_color("#4f8cff"));
+        assert!(!is_valid_hex_color("#0;a:b"));
+        assert!(!is_valid_hex_color("#빨강"));
+        assert_eq!(sanitize_hex_color("#12345z", "#4f8cff"), "#4f8cff");
+    }
+
+    #[test]
+    fn reserved_windows_names_rejected() {
+        assert!(is_windows_reserved_name("CON"));
+        assert!(is_windows_reserved_name("nul.txt"));
+        assert!(is_windows_reserved_name("Com1.js"));
+        assert!(!is_windows_reserved_name("console.js"));
+    }
+
+    #[test]
+    fn custom_search_url_rejects_javascript_scheme() {
+        let s = Settings {
+            search_engine: "custom".to_string(),
+            custom_search_url: "javascript:alert('{}')".to_string(),
+            ..Settings::default()
+        };
+        assert!(s.search_url_for("test").starts_with("https://www.google.com/"));
+    }
+
+    #[test]
+    fn attr_finder_respects_boundaries() {
+        let tag = r#"<a data-href="https://bad.com" href="https://good.com">"#;
+        let pos = find_attr_value_start(tag, "href").unwrap();
+        assert!(tag[pos..].starts_with("\"https://good.com\""));
     }
 }

@@ -1,7 +1,7 @@
 ; CrBrowser 2.0 Installer Script (Inno Setup 6)
 
 #define MyAppName "CrBrowser"
-#define MyAppVersion "2.9.5"
+#define MyAppVersion "2.10.0"
 #define MyAppPublisher "CrBrowser"
 #define MyAppExeName "CrBrowser.exe"
 
@@ -27,6 +27,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+AppMutex=CrBrowserAppMutex
 RestartApplications=no
 
 [Languages]
@@ -51,7 +52,7 @@ Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppE
 ; Windows Default Web Browser Registration (works for both per-user non-admin and all-users installs!)
 Root: HKA; Subkey: "Software\Classes\CrBrowserHTML"; ValueType: string; ValueName: ""; ValueData: "CrBrowser HTML Document"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\CrBrowserHTML\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKA; Subkey: "Software\Classes\CrBrowserHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\CrBrowserHTML\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" -- ""%1"""
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser"; ValueType: string; ValueName: ""; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"
 Root: HKA; Subkey: "Software\Clients\StartMenuInternet\CrBrowser\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "CrBrowser - 빠르고 가벼운 네이티브 Windows 웹 브라우저"

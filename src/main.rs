@@ -12,13 +12,33 @@ mod webview;
 mod window;
 
 use std::rc::Rc;
+use windows::core::w;
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, MSG,
 };
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+        let (head, tail) = s.split_at(prefix.len());
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+fn parse_pos_pair(val: &str) -> Option<(i32, i32)> {
+    let (xs, ys) = val.split_once(',')?;
+    let x = xs.trim().parse::<i32>().ok()?;
+    let y = ys.trim().parse::<i32>().ok()?;
+    Some((x, y))
+}
 
 fn main() {
     let mut incognito = false;
@@ -27,21 +47,34 @@ fn main() {
     let mut profile_id = "default".to_string();
     let mut initial_url: Option<String> = None;
     let mut initial_pos: Option<(i32, i32)> = None;
+    let mut end_of_options = false;
 
-    let mut args_iter = std::env::args().skip(1);
+    let mut args_iter = std::env::args().skip(1).peekable();
     while let Some(arg) = args_iter.next() {
+        if end_of_options {
+            if initial_url.is_none() && !arg.trim().is_empty() {
+                initial_url = Some(arg);
+            }
+            continue;
+        }
+        if arg == "--" {
+            end_of_options = true;
+            continue;
+        }
         if arg.eq_ignore_ascii_case("--incognito") || arg.eq_ignore_ascii_case("-incognito") {
             incognito = true;
-        } else if arg.eq_ignore_ascii_case("--new-window") || arg.eq_ignore_ascii_case("-new-window") {
+        } else if arg.eq_ignore_ascii_case("--new-window")
+            || arg.eq_ignore_ascii_case("-new-window")
+        {
             force_new_window = true;
         } else if arg.eq_ignore_ascii_case("--app") {
             app_mode = true;
-            if let Some(u) = args_iter.next() {
-                if !u.trim().is_empty() {
-                    initial_url = Some(u);
+            if let Some(next) = args_iter.peek() {
+                if !next.starts_with('-') && !next.trim().is_empty() {
+                    initial_url = args_iter.next();
                 }
             }
-        } else if let Some(rest) = arg.strip_prefix("--app=") {
+        } else if let Some(rest) = strip_prefix_ascii_ci(&arg, "--app=") {
             app_mode = true;
             if !rest.trim().is_empty() {
                 initial_url = Some(rest.to_string());
@@ -50,21 +83,17 @@ fn main() {
             if let Some(p) = args_iter.next() {
                 profile_id = storage::sanitize_profile_id(&p);
             }
-        } else if let Some(rest) = arg.strip_prefix("--profile=") {
+        } else if let Some(rest) = strip_prefix_ascii_ci(&arg, "--profile=") {
             profile_id = storage::sanitize_profile_id(rest);
         } else if arg.eq_ignore_ascii_case("--window-pos") {
             if let Some(val) = args_iter.next() {
-                if let Some((xs, ys)) = val.split_once(',') {
-                    if let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>()) {
-                        initial_pos = Some((x, y));
-                    }
+                if let Some(pos) = parse_pos_pair(&val) {
+                    initial_pos = Some(pos);
                 }
             }
-        } else if let Some(rest) = arg.strip_prefix("--window-pos=") {
-            if let Some((xs, ys)) = rest.split_once(',') {
-                if let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>()) {
-                    initial_pos = Some((x, y));
-                }
+        } else if let Some(rest) = strip_prefix_ascii_ci(&arg, "--window-pos=") {
+            if let Some(pos) = parse_pos_pair(rest) {
+                initial_pos = Some(pos);
             }
         } else if !arg.starts_with('-') && initial_url.is_none() {
             initial_url = Some(arg);
@@ -81,25 +110,54 @@ fn main() {
         return;
     }
 
-    unsafe {
+    let app_mutex = unsafe { CreateMutexW(None, false, w!("CrBrowserAppMutex")).ok() };
+
+    let com_initialized = unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()
+    };
 
-    let app = window::BrowserApp::new(incognito, &profile_id, app_mode, initial_url, initial_pos);
-    if window::create_windows(&app).is_ok() {
-        webview::init_environment(Rc::clone(&app));
+    // Scope BrowserApp so all COM interfaces are dropped BEFORE CoUninitialize()
+    let incognito_cleanup_dir: Option<std::path::PathBuf> = {
+        let app =
+            window::BrowserApp::new(incognito, &profile_id, app_mode, initial_url, initial_pos);
+        if window::create_windows(&app).is_ok() {
+            webview::init_environment(Rc::clone(&app));
 
-        let mut msg = MSG::default();
-        unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            let mut msg = MSG::default();
+            unsafe {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
+        }
+        let dir = {
+            let st = app.state.borrow();
+            if st.storage.incognito {
+                Some(st.storage.webview_data_dir.clone())
+            } else {
+                None
+            }
+        };
+        drop(app);
+        dir
+    };
+
+    if com_initialized {
+        unsafe {
+            CoUninitialize();
         }
     }
 
-    unsafe {
-        CoUninitialize();
+    // Retry deleting incognito WebView2 data after COM/environment handles are released
+    if let Some(dir) = incognito_cleanup_dir {
+        storage::cleanup_incognito_dir(&dir);
+    }
+
+    if let Some(h) = app_mutex {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
     }
 }

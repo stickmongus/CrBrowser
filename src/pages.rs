@@ -7,9 +7,60 @@ pub const POPUP_HTML: &str = include_str!("../assets/popup.html");
 pub const PAGES_HTML: &str = include_str!("../assets/pages.html");
 pub const VTABS_HTML: &str = include_str!("../assets/vtabs.html");
 
+const KNOWN_INTERNAL_ROUTES: &[&str] = &[
+    "newtab",
+    "bookmarks",
+    "history",
+    "downloads",
+    "extensions",
+    "code",
+    "tasks",
+    "settings",
+    "changelog",
+];
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+        let (head, tail) = s.split_at(prefix.len());
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+/// Checks whether `url` has exact host `cbrowser.example` on `https://` (preventing prefix
+/// spoofing like `https://cbrowser.example.evil.com`).
+pub fn strip_internal_host_prefix(url: &str) -> Option<&str> {
+    let rest = strip_prefix_ci(url, INTERNAL_HOST)?;
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || rest.starts_with('?')
+        || rest.starts_with('#')
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+pub fn normalize_internal_route(raw: &str) -> &'static str {
+    let base = raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw)
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    KNOWN_INTERNAL_ROUTES
+        .iter()
+        .copied()
+        .find(|&r| r == base)
+        .unwrap_or("newtab")
+}
+
 pub fn to_display_url(webview_url: &str) -> String {
-    if let Some(rest) = webview_url.strip_prefix(INTERNAL_HOST) {
-        let route = if let Some((_, hash)) = rest.split_once('#') {
+    if let Some(rest) = strip_internal_host_prefix(webview_url) {
+        let route_raw = if let Some((_, hash)) = rest.split_once('#') {
             hash.trim_start_matches('/')
         } else {
             let no_query = rest.split('?').next().unwrap_or(rest);
@@ -18,44 +69,53 @@ pub fn to_display_url(webview_url: &str) -> String {
                 .trim_start_matches("app.html")
                 .trim_start_matches('/')
         };
-        let route = if route.is_empty() { "newtab" } else { route };
+        let route = normalize_internal_route(route_raw);
         return format!("crbrowser://{route}");
     }
-    if let Some(rest) = webview_url.strip_prefix("cbrowser://") {
-        let route = rest.trim_matches('/');
-        let route = if route.is_empty() { "newtab" } else { route };
+    if let Some(rest) = strip_prefix_ci(webview_url, "crbrowser://")
+        .or_else(|| strip_prefix_ci(webview_url, "cbrowser://"))
+    {
+        let route = normalize_internal_route(rest);
         return format!("crbrowser://{route}");
     }
     webview_url.to_string()
 }
 
 pub fn is_internal_url(url: &str) -> bool {
-    url.starts_with(INTERNAL_HOST)
-        || url.starts_with("crbrowser://")
-        || url.starts_with("cbrowser://")
+    strip_internal_host_prefix(url).is_some()
+        || strip_prefix_ci(url, "crbrowser://").is_some()
+        || strip_prefix_ci(url, "cbrowser://").is_some()
 }
 
 pub fn internal_route_name(url: &str) -> String {
     let display = to_display_url(url);
-    if let Some(rest) = display.strip_prefix("crbrowser://") {
-        let base = rest.split(['?', '#']).next().unwrap_or(rest).trim_matches('/');
-        if !base.is_empty() {
-            return base.to_ascii_lowercase();
-        }
+    if let Some(rest) = strip_prefix_ci(&display, "crbrowser://") {
+        return normalize_internal_route(rest).to_string();
     }
     "newtab".to_string()
+}
+
+/// Escapes a JSON string for safe embedding inside an HTML `<script>` element.
+fn escape_json_for_inline_script(json: &str) -> String {
+    json.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 /// Builds a 100% self-contained HTML string for `crbrowser://*` internal pages with the initial
 /// route, per-process bridge token, and full `page_data` JSON embedded directly in `<script>`.
 /// Loads via `NavigateToString` — zero virtual host, zero disk I/O, zero HTTP cache, zero blank screens!
 pub fn build_internal_page_html(route: &str, token: &str, boot_json: &str) -> String {
-    let route_json = serde_json::to_string(route).unwrap_or_else(|_| "\"newtab\"".to_string());
-    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
-    let safe_boot = boot_json
-        .replace("</", "<\\/")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
+    let safe_route = normalize_internal_route(route);
+    let route_json = escape_json_for_inline_script(
+        &serde_json::to_string(safe_route).unwrap_or_else(|_| "\"newtab\"".to_string()),
+    );
+    let token_json = escape_json_for_inline_script(
+        &serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string()),
+    );
+    let safe_boot = escape_json_for_inline_script(boot_json);
     let inject = format!(
         "<script>window.__CR_ROUTE={route_json};window.__CR_TOKEN={token_json};window.__CR_BOOT_DATA={safe_boot};</script>"
     );
@@ -67,11 +127,14 @@ pub fn build_internal_page_html(route: &str, token: &str, boot_json: &str) -> St
 }
 
 pub fn internal_route_title(url: &str) -> Option<&'static str> {
+    if !is_internal_url(url) {
+        return None;
+    }
     let display = to_display_url(url);
-    let route = display.strip_prefix("crbrowser://")?;
-    let base = route.split(['?', '#']).next().unwrap_or(route);
+    let route = strip_prefix_ci(&display, "crbrowser://")?;
+    let base = normalize_internal_route(route);
     Some(match base {
-        "newtab" | "" => "새 탭",
+        "newtab" => "새 탭",
         "bookmarks" => "북마크",
         "history" => "방문 기록",
         "downloads" => "다운로드",
@@ -173,16 +236,16 @@ pub fn eval_math_expression(raw: &str) -> Option<String> {
     }
 
     fn parse_term(b: &[u8], pos: &mut usize) -> Option<f64> {
-        let mut left = parse_power(b, pos)?;
+        let mut left = parse_unary(b, pos)?;
         while *pos < b.len() {
             match b[*pos] {
                 b'*' => {
                     *pos += 1;
-                    left *= parse_power(b, pos)?;
+                    left *= parse_unary(b, pos)?;
                 }
                 b'/' => {
                     *pos += 1;
-                    let r = parse_power(b, pos)?;
+                    let r = parse_unary(b, pos)?;
                     if r == 0.0 {
                         return None;
                     }
@@ -190,7 +253,7 @@ pub fn eval_math_expression(raw: &str) -> Option<String> {
                 }
                 b'%' => {
                     *pos += 1;
-                    let r = parse_power(b, pos)?;
+                    let r = parse_unary(b, pos)?;
                     if r == 0.0 {
                         return None;
                     }
@@ -200,20 +263,6 @@ pub fn eval_math_expression(raw: &str) -> Option<String> {
             }
         }
         Some(left)
-    }
-
-    fn parse_power(b: &[u8], pos: &mut usize) -> Option<f64> {
-        let base = parse_unary(b, pos)?;
-        if *pos < b.len() && b[*pos] == b'^' {
-            *pos += 1;
-            let exp = parse_power(b, pos)?;
-            if exp.abs() > 300.0 {
-                return None;
-            }
-            Some(base.powf(exp))
-        } else {
-            Some(base)
-        }
     }
 
     fn parse_unary(b: &[u8], pos: &mut usize) -> Option<f64> {
@@ -227,7 +276,21 @@ pub fn eval_math_expression(raw: &str) -> Option<String> {
                 return Some(-parse_unary(b, pos)?);
             }
         }
-        parse_primary(b, pos)
+        parse_power(b, pos)
+    }
+
+    fn parse_power(b: &[u8], pos: &mut usize) -> Option<f64> {
+        let base = parse_primary(b, pos)?;
+        if *pos < b.len() && b[*pos] == b'^' {
+            *pos += 1;
+            let exp = parse_unary(b, pos)?;
+            if exp.abs() > 300.0 {
+                return None;
+            }
+            Some(base.powf(exp))
+        } else {
+            Some(base)
+        }
     }
 
     fn parse_primary(b: &[u8], pos: &mut usize) -> Option<f64> {
@@ -266,8 +329,14 @@ pub fn eval_math_expression(raw: &str) -> Option<String> {
     if pos != bytes.len() || !val.is_finite() {
         return None;
     }
-    // Format cleanly without floating-point noise (e.g. 14080.0 -> "14,080", 3.14159 -> "3.14159")
+    // Avoid overflow when multiplying very large values by 1e9
+    if val.abs() >= 1e15 {
+        return Some(format!("{val:.6e}"));
+    }
     let rounded = (val * 1e9).round() / 1e9;
+    if !rounded.is_finite() {
+        return None;
+    }
     if (rounded - rounded.trunc()).abs() < 1e-9 && rounded.abs() < 1e15 {
         Some(format_int_with_commas(rounded as i64))
     } else {
@@ -307,6 +376,33 @@ const NON_TLD_FILE_EXTS: &[&str] = &[
     "tmp", "swp",
 ];
 
+fn is_direct_navigable_scheme(lower: &str) -> bool {
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("crbrowser://")
+        || lower.starts_with("cbrowser://")
+        || lower.starts_with("chrome-extension://")
+        || lower.starts_with("extension://")
+        || lower.starts_with("edge://")
+        || lower.starts_with("file://")
+        || lower.starts_with("about:")
+        || lower.starts_with("data:")
+}
+
+fn looks_like_ipv4_host(input: &str) -> bool {
+    let authority = input.split(['/', '?', '#']).next().unwrap_or(input);
+    let host = authority.split(':').next().unwrap_or(authority);
+    host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+fn is_local_http_target(input: &str, lower: &str) -> bool {
+    lower == "localhost"
+        || lower.starts_with("localhost:")
+        || lower.starts_with("localhost/")
+        || lower.starts_with("[::1]")
+        || looks_like_ipv4_host(input)
+}
+
 /// Returns true if a trimmed omnibox query looks like a URL/domain rather than a search query.
 pub fn looks_like_url(input: &str) -> bool {
     let trimmed = input.trim();
@@ -314,19 +410,11 @@ pub fn looks_like_url(input: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_lowercase();
-    if lower.contains("://")
-        || lower.starts_with("crbrowser:")
-        || lower.starts_with("cbrowser:")
-        || lower.starts_with("about:")
-        || lower.starts_with("data:")
-        || lower == "localhost"
-        || lower.starts_with("localhost:")
-        || lower.starts_with("localhost/")
-        || lower.starts_with("127.")
-        || lower.starts_with("192.168.")
-        || lower.starts_with("10.")
-    {
+    if is_direct_navigable_scheme(&lower) || is_local_http_target(trimmed, &lower) {
         return true;
+    }
+    if lower.contains("://") {
+        return false;
     }
     if trimmed.contains('.') {
         let candidate = format!("https://{trimmed}");
@@ -364,38 +452,25 @@ pub fn resolve_omnibox_input(raw: &str, settings: &Settings) -> String {
 
     // Direct known schemes
     let lower = input.to_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("crbrowser://")
-        || lower.starts_with("cbrowser://")
-        || lower.starts_with("chrome-extension://")
-        || lower.starts_with("extension://")
-        || lower.starts_with("edge://")
-        || lower.starts_with("file://")
-        || lower.starts_with("about:")
-        || lower.starts_with("data:")
-    {
+    if is_direct_navigable_scheme(&lower) {
         return to_display_url(input);
     }
 
-    // Windows local file path (e.g. C:\foo\bar.html)
+    // Windows local file path (e.g. C:\foo\bar #1.html) -> percent-encoded file:/// URL
     if input.len() >= 3
         && input.as_bytes()[0].is_ascii_alphabetic()
         && input.as_bytes()[1] == b':'
         && (input.as_bytes()[2] == b'\\' || input.as_bytes()[2] == b'/')
     {
+        if let Ok(file_url) = url::Url::from_file_path(input) {
+            return file_url.to_string();
+        }
         return format!("file:///{}", input.replace('\\', "/"));
     }
 
     // Check if it looks like a hostname / URL (no spaces)
     if !input.contains(char::is_whitespace) {
-        if lower == "localhost"
-            || lower.starts_with("localhost:")
-            || lower.starts_with("localhost/")
-            || lower.starts_with("127.")
-            || lower.starts_with("192.168.")
-            || lower.starts_with("10.")
-        {
+        if is_local_http_target(input, &lower) {
             return format!("http://{input}");
         }
         if looks_like_url(input) {
@@ -410,6 +485,16 @@ pub fn error_page_html(failed_url: &str, error_code: &str, message: &str) -> Str
     let esc_url = html_escape(failed_url);
     let esc_code = html_escape(error_code);
     let esc_msg = html_escape(message);
+    let can_retry = url::Url::parse(failed_url)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
+    let retry_btn = if can_retry {
+        format!(
+            r#"<button class="primary" data-url="{esc_url}" onclick="location.href=this.dataset.url">다시 시도</button>"#
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"<!DOCTYPE html>
 <html lang="ko">
@@ -459,7 +544,7 @@ pub fn error_page_html(failed_url: &str, error_code: &str, message: &str) -> Str
     <div class="url">{esc_url}</div>
     <div class="code">ERR_{esc_code}</div>
     <div class="actions">
-      <button class="primary" data-url="{esc_url}" onclick="location.href=this.dataset.url">다시 시도</button>
+      {retry_btn}
       <button class="ghost" onclick="history.back()">이전 페이지</button>
     </div>
   </div>
@@ -474,4 +559,63 @@ fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_host_prefix_confusion_blocked() {
+        assert!(!is_internal_url("https://cbrowser.example.evil.com/settings"));
+        assert!(is_internal_url("https://cbrowser.example/settings"));
+        assert!(is_internal_url("CRBROWSER://Settings"));
+        assert_eq!(
+            to_display_url("https://cbrowser.example.evil.com/a"),
+            "https://cbrowser.example.evil.com/a"
+        );
+        assert_eq!(to_display_url("CRBROWSER://SETTINGS"), "crbrowser://settings");
+    }
+
+    #[test]
+    fn internal_page_html_escapes_script_breakout() {
+        let html = build_internal_page_html(
+            "newtab</script><script>alert(1)</script>",
+            "tok</script>",
+            r#"{"a":"<!--</script>"}"#,
+        );
+        assert!(!html.contains("alert(1)"));
+        assert!(!html.contains("tok</script>"));
+        assert!(!html.contains("<!--</script>"));
+        assert!(html.contains(r#"window.__CR_ROUTE="newtab""#));
+    }
+
+    #[test]
+    fn error_page_rejects_javascript_retry() {
+        let html = error_page_html("javascript:alert(1)", "TEST", "err");
+        assert!(!html.contains("location.href=this.dataset.url"));
+        let ok = error_page_html("https://example.com", "TEST", "err");
+        assert!(ok.contains("location.href=this.dataset.url"));
+    }
+
+    #[test]
+    fn math_evaluator_precedence_and_overflow() {
+        assert_eq!(eval_math_expression("-2^2").as_deref(), Some("-4"));
+        assert_eq!(eval_math_expression("(-2)^2").as_deref(), Some("4"));
+        assert_eq!(eval_math_expression("12,800 * 1.1").as_deref(), Some("14,080"));
+        let big = eval_math_expression("10^300");
+        assert!(big.as_deref().is_some_and(|s| !s.contains("inf")));
+    }
+
+    #[test]
+    fn omnibox_resolution_edge_cases() {
+        let s = Settings::default();
+        assert!(!looks_like_url("10.5"));
+        assert!(looks_like_url("127.0.0.1:8080"));
+        assert!(!looks_like_url("ftp://example.com"));
+        let resolved = resolve_omnibox_input("10.5", &s);
+        assert!(!resolved.starts_with("http://10.5"));
+        let local = resolve_omnibox_input(r"C:\Temp\a #1.html", &s);
+        assert!(local.starts_with("file:///C:/Temp/a%20%231.html"));
+    }
 }

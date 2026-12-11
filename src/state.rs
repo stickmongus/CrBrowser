@@ -3,15 +3,17 @@ use crate::pages;
 use crate::storage::{
     now_millis, Bookmark, DownloadRecord, SavedTab, SessionData, Settings, Storage, TabGroup,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2DownloadOperation,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivePane {
+    #[default]
     Left,
     Right,
 }
@@ -208,6 +210,7 @@ pub struct BrowserState {
     pub find_current: usize,
     pub find_total: usize,
     pub popup_kind: PopupKind,
+    pub extra_incognito_dirs: Vec<PathBuf>,
     pub omnibox_urls: Vec<String>,
     pub omnibox_selected: Option<usize>,
     pub omnibox_query: String,
@@ -255,6 +258,7 @@ impl BrowserState {
             find_current: 0,
             find_total: 0,
             popup_kind: PopupKind::None,
+            extra_incognito_dirs: Vec::new(),
             omnibox_urls: Vec::new(),
             omnibox_selected: None,
             omnibox_query: String::new(),
@@ -445,6 +449,7 @@ impl BrowserState {
             active_index,
             split_right_index,
             split_ratio: self.split_ratio,
+            active_pane: self.active_pane,
             groups: self.groups.clone(),
         }
     }
@@ -506,7 +511,7 @@ impl BrowserState {
 
         let active = self.focused_tab().map(|t| {
             let is_internal = pages::is_internal_url(&t.url);
-            let display_url = if t.url == "crbrowser://newtab" || t.url == "cbrowser://newtab" {
+            let display_url = if is_internal && pages::internal_route_name(&t.url) == "newtab" {
                 String::new()
             } else {
                 t.url.clone()
@@ -535,7 +540,9 @@ impl BrowserState {
                 url: t.url.clone(),
                 display_url,
                 host,
-                is_https: t.url.starts_with("https://"),
+                is_https: t.url.len() >= 8
+                    && t.url.is_char_boundary(8)
+                    && t.url[..8].eq_ignore_ascii_case("https://"),
                 is_internal,
                 loading: t.loading,
                 can_go_back: t.can_go_back,

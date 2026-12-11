@@ -527,8 +527,7 @@ function renderOmnibox(data) {
     d.onmousedown = (e) => {
       e.preventDefault();
       if (it.kind === 'calc' && it.value) {
-        try { navigator.clipboard.writeText(String(it.value)); } catch {}
-        send('copy_toast', { message: `계산 결과 '${it.value}' 복사됨` });
+        send('copy_toast', { text: String(it.value), message: `계산 결과 '${it.value}' 복사됨` });
         send('close_popup');
       } else {
         send('navigate', { url: it.url });
@@ -713,8 +712,8 @@ function renderMainMenu(s, resetPage = false) {
     mainEl.appendChild(menuItem('window', '바탕화면 앱 바로가기 만들기', '', 'create_app_shortcut'));
     mainEl.appendChild(menuItem('copy', '현재 URL 복사', '', 'copy_toast', { message: 'URL이 클립보드에 복사되었습니다' }));
     mainEl.lastChild.onclick = () => {
-      if (act && act.url) { try { navigator.clipboard.writeText(act.url); } catch {} }
-      send('copy_toast', { message: '현재 URL이 클립보드에 복사되었습니다' });
+      const copyVal = (act && act.url) ? String(act.url) : '';
+      send('copy_toast', { text: copyVal, message: '현재 URL이 클립보드에 복사되었습니다' });
       send('close_popup');
     };
     mainEl.appendChild(sep());
@@ -1055,7 +1054,7 @@ function formatDownloadMeta(d) {
 
 function renderDownloads(dls) {
   const list = dls || [];
-  const sig = list.map(d => `${d.id}:${d.state}:${d.paused ? 1 : 0}:${d.needs_confirm ? 1 : 0}`).join('|');
+  const sig = list.map(d => `${d.id}:${d.state}:${d.paused ? 1 : 0}:${d.needs_confirm ? 1 : 0}:${d.filename || ''}:${d.save_path || ''}`).join('|');
 
   // Patch live progress/speed/bar in place without rebuilding DOM (prevents flicker & dropped clicks!)
   if (root.dataset.dlSig === sig && root.dataset.dlMode === 'downloads') {
@@ -1492,9 +1491,9 @@ function encodeQrMatrix(text) {
     setF(6, i, i % 2 === 0);
     setF(i, 6, i % 2 === 0);
   }
-  // Alignment patterns
+  // Alignment patterns (ISO/IEC 18004: only skip centers overlapping the 3 finder patterns, NEVER timing lines!)
   for (const ar of align) for (const ac of align) {
-    if (isFunc[ar][ac]) continue;
+    if ((ar <= 8 && ac <= 8) || (ar <= 8 && ac >= size - 8) || (ar >= size - 8 && ac <= 8)) continue;
     for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
       const on = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
       setF(ar + dr, ac + dc, on);
@@ -1587,8 +1586,7 @@ function renderQr(d) {
     }
   }
   wrap.querySelector('#qr-copy').onclick = () => {
-    try { navigator.clipboard.writeText(d.url || ''); } catch {}
-    send('copy_toast', { message: '페이지 주소가 클립보드에 복사되었습니다' });
+    send('copy_toast', { text: String(d.url || ''), message: '페이지 주소가 클립보드에 복사되었습니다' });
   };
   wrap.querySelector('#qr-close').onclick = () => send('close_popup');
 }
@@ -1734,7 +1732,7 @@ function renderSidePanel(d) {
       const renderList = () => {
         const q = inp.value.trim().toLowerCase();
         lst.innerHTML = '';
-        const items = (d.bookmarks || []).filter(b => !q || b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q));
+        const items = (d.bookmarks || []).filter(b => !q || (b.title || '').toLowerCase().includes(q) || (b.url || '').toLowerCase().includes(q));
         if (!items.length) { lst.innerHTML = '<div class="empty">북마크가 없습니다.</div>'; return; }
         for (const b of items) {
           const btn = document.createElement('button');
@@ -1754,7 +1752,7 @@ function renderSidePanel(d) {
       const renderList = () => {
         const q = inp.value.trim().toLowerCase();
         lst.innerHTML = '';
-        const items = (d.history || []).filter(h => !q || h.title.toLowerCase().includes(q) || h.url.toLowerCase().includes(q));
+        const items = (d.history || []).filter(h => !q || (h.title || '').toLowerCase().includes(q) || (h.url || '').toLowerCase().includes(q));
         if (!items.length) { lst.innerHTML = '<div class="empty">방문 기록이 없습니다.</div>'; return; }
         for (const h of items) {
           const btn = document.createElement('button');
@@ -2028,7 +2026,7 @@ function renderBookmarkFolderMenu(d) {
     if (next && next !== folder) send('rename_bookmark_folder', { old_name: folder, new_name: next });
   };
   box.querySelector('#bmf-ren-ok').onclick = doRen;
-  box.querySelector('#bmf-ren-inp').onkeydown = (e) => { if (e.key === 'Enter') doRen(); };
+  box.querySelector('#bmf-ren-inp').onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) doRen(); };
   root.appendChild(box);
   root.appendChild(sep());
   root.appendChild(menuItem('folder', '폴더 해제 (북마크를 최상위로)', '', 'delete_bookmark_folder', { folder, move_to_root: true }));
@@ -2046,7 +2044,10 @@ function renderBookmarkOverflow(d) {
   root.appendChild(sep());
   const items = d.bookmarks || [];
   if (!items.length) {
-    root.innerHTML += '<div class="empty">북마크가 없습니다.</div>';
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = '북마크가 없습니다.';
+    root.appendChild(empty);
     return;
   }
   for (const bm of items) {
@@ -2299,6 +2300,10 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   if (data.kind !== 'downloads' && data.kind !== 'update') {
     root.dataset.dlMode = '';
     root.dataset.dlSig = '';
+  }
+  if (data.kind !== 'side_panel' && spState.flushNote) {
+    spState.flushNote();
+    spState.flushNote = null;
   }
   if (data.kind === 'omnibox') renderOmnibox(data);
   else if (data.kind === 'omnibox_select') {
