@@ -154,6 +154,7 @@ pub struct UiSnapshot {
     pub split_active: bool,
     pub active_pane: ActivePane,
     pub split_ratio: f32,
+    pub side_panel_open: bool,
     pub all_muted: bool,
     pub active_downloads_count: usize,
     pub download_progress_pct: Option<u8>,
@@ -210,6 +211,8 @@ pub struct BrowserState {
     pub find_current: usize,
     pub find_total: usize,
     pub popup_kind: PopupKind,
+    pub side_panel_open: bool,
+    pub side_panel_tab: String,
     pub extra_incognito_dirs: Vec<PathBuf>,
     pub omnibox_urls: Vec<String>,
     pub omnibox_selected: Option<usize>,
@@ -258,6 +261,8 @@ impl BrowserState {
             find_current: 0,
             find_total: 0,
             popup_kind: PopupKind::None,
+            side_panel_open: false,
+            side_panel_tab: "notes".to_string(),
             extra_incognito_dirs: Vec::new(),
             omnibox_urls: Vec::new(),
             omnibox_selected: None,
@@ -293,6 +298,14 @@ impl BrowserState {
             54
         } else {
             232
+        }
+    }
+
+    pub fn side_panel_width_logical(&self) -> i32 {
+        if self.fullscreen || self.app_mode || !self.side_panel_open {
+            0
+        } else {
+            344
         }
     }
 
@@ -385,25 +398,122 @@ impl BrowserState {
         });
     }
 
-    pub fn reorder_tab(&mut self, from_id: u64, to_id: u64) -> bool {
+    /// Reorders `from_id` strictly before (`after == false`) or after (`after == true`) `to_id`.
+    /// Preserves pinned/unpinned separation and updates group membership when dropped onto a grouped
+    /// tab (or between tabs of the same group) so group chips never split visually.
+    pub fn reorder_tab_ex(&mut self, from_id: u64, to_id: u64, after: bool) -> bool {
         if from_id == to_id {
             return false;
         }
-        let from_idx = match self.tabs.iter().position(|t| t.id == from_id) {
-            Some(i) => i,
-            None => return false,
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == from_id) else {
+            return false;
         };
-        let to_idx = match self.tabs.iter().position(|t| t.id == to_id) {
-            Some(i) => i,
-            None => return false,
+        let Some(to_idx) = self.tabs.iter().position(|t| t.id == to_id) else {
+            return false;
         };
         // Keep pinned tabs grouped on the left and unpinned on the right
         if self.tabs[from_idx].pinned != self.tabs[to_idx].pinned {
             return false;
         }
-        let tab = self.tabs.remove(from_idx);
-        self.tabs.insert(to_idx, tab);
+        let target_group = self.tabs[to_idx].group_id.clone();
+        let mut insert_idx = if after { to_idx + 1 } else { to_idx };
+        if from_idx < insert_idx {
+            insert_idx = insert_idx.saturating_sub(1);
+        }
+        let mut tab = self.tabs.remove(from_idx);
+        let prev_group = tab.group_id.clone();
+        let insert_idx = insert_idx.min(self.tabs.len());
+
+        // Keep tab groups contiguous: if inserted next to a grouped target (or sandwiched inside a group),
+        // adopt that group's id; if moved next to an ungrouped tab outside any group, clear group_id.
+        if !tab.pinned {
+            let left_gid = insert_idx
+                .checked_sub(1)
+                .and_then(|i| self.tabs.get(i))
+                .and_then(|t| t.group_id.clone());
+            let right_gid = self.tabs.get(insert_idx).and_then(|t| t.group_id.clone());
+            if left_gid.is_some() && left_gid == right_gid {
+                tab.group_id = left_gid;
+            } else if target_group.is_some() {
+                tab.group_id = target_group;
+            } else if tab.group_id.is_some()
+                && tab.group_id != left_gid
+                && tab.group_id != right_gid
+            {
+                tab.group_id = None;
+            }
+        }
+
+        let moved = insert_idx != from_idx || prev_group != tab.group_id;
+        self.tabs.insert(insert_idx, tab);
+        self.cleanup_empty_groups();
+        moved
+    }
+
+    /// Moves `tab_id` to the beginning (`to_end == false`) or end (`to_end == true`) of its
+    /// pinned or unpinned section.
+    pub fn move_tab_to_edge(&mut self, tab_id: u64, to_end: bool) -> bool {
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        let is_pinned = self.tabs[from_idx].pinned;
+        let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
+        let (sec_start, sec_end) = if is_pinned {
+            (0, pinned_count)
+        } else {
+            (pinned_count, self.tabs.len())
+        };
+        if sec_end.saturating_sub(sec_start) <= 1 {
+            return false;
+        }
+        let target_idx = if to_end { sec_end - 1 } else { sec_start };
+        if from_idx == target_idx {
+            // Even if already at edge, allow leaving a group when explicitly dropped at empty end
+            if to_end && self.tabs[from_idx].group_id.is_some() {
+                self.tabs[from_idx].group_id = None;
+                self.cleanup_empty_groups();
+                return true;
+            }
+            return false;
+        }
+        let mut tab = self.tabs.remove(from_idx);
+        if !tab.pinned {
+            let neighbor_gid = if to_end {
+                self.tabs.last().and_then(|t| t.group_id.clone())
+            } else {
+                self.tabs.get(sec_start).and_then(|t| t.group_id.clone())
+            };
+            if tab.group_id != neighbor_gid {
+                tab.group_id = None;
+            }
+        }
+        let insert_idx = target_idx.min(self.tabs.len());
+        self.tabs.insert(insert_idx, tab);
+        self.cleanup_empty_groups();
         true
+    }
+
+    /// Moves `tab_id` by `delta` (-1 left/up, +1 right/down) within its pinned/unpinned section.
+    pub fn move_tab_step(&mut self, tab_id: u64, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        let is_pinned = self.tabs[from_idx].pinned;
+        let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
+        let (sec_start, sec_end) = if is_pinned {
+            (0, pinned_count)
+        } else {
+            (pinned_count, self.tabs.len())
+        };
+        let next_idx = (from_idx as isize) + delta;
+        if next_idx < sec_start as isize || next_idx >= sec_end as isize {
+            return false;
+        }
+        let target_id = self.tabs[next_idx as usize].id;
+        self.reorder_tab_ex(tab_id, target_id, delta > 0)
     }
 
     pub fn toggle_pin(&mut self, tab_id: u64) -> bool {
@@ -617,6 +727,7 @@ impl BrowserState {
             split_active: self.right_tab_id.is_some(),
             active_pane: self.active_pane,
             split_ratio: self.split_ratio,
+            side_panel_open: self.side_panel_open,
             all_muted: self.all_muted,
             active_downloads_count,
             download_progress_pct,
@@ -643,5 +754,59 @@ impl BrowserState {
             adblock_stats: adblock::engine_stats(),
             adblock_updating: self.adblock_updating,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_reorder_directional_and_edges() {
+        let mut st = BrowserState::new(true, "default", false);
+        let p1 = st.alloc_tab("https://p1.example".into(), "P1".into(), true);
+        let a = st.alloc_tab("https://a.example".into(), "A".into(), false);
+        let b = st.alloc_tab("https://b.example".into(), "B".into(), false);
+        let c = st.alloc_tab("https://c.example".into(), "C".into(), false);
+        let ids = |s: &BrowserState| s.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(&st), vec![p1, a, b, c]);
+
+        // Pinned/unpinned cannot cross
+        assert!(!st.reorder_tab_ex(a, p1, false));
+        // Insert A after B -> [p1, b, a, c]
+        assert!(st.reorder_tab_ex(a, b, true));
+        assert_eq!(ids(&st), vec![p1, b, a, c]);
+        // Insert C before B -> [p1, c, b, a]
+        assert!(st.reorder_tab_ex(c, b, false));
+        assert_eq!(ids(&st), vec![p1, c, b, a]);
+        // Step right on C -> [p1, b, c, a]
+        assert!(st.move_tab_step(c, 1));
+        assert_eq!(ids(&st), vec![p1, b, c, a]);
+        // Move A to start of unpinned -> [p1, a, b, c]
+        assert!(st.move_tab_to_edge(a, false));
+        assert_eq!(ids(&st), vec![p1, a, b, c]);
+        // Move A to end -> [p1, b, c, a]
+        assert!(st.move_tab_to_edge(a, true));
+        assert_eq!(ids(&st), vec![p1, b, c, a]);
+    }
+
+    #[test]
+    fn tab_reorder_preserves_group_contiguity() {
+        let mut st = BrowserState::new(true, "default", false);
+        let a = st.alloc_tab("https://a.example".into(), "A".into(), false);
+        let b = st.alloc_tab("https://b.example".into(), "B".into(), false);
+        let c = st.alloc_tab("https://c.example".into(), "C".into(), false);
+        st.groups.push(TabGroup {
+            id: "g1".into(),
+            name: "Work".into(),
+            color: "#4f8cff".into(),
+            collapsed: false,
+        });
+        st.tab_by_id_mut(a).unwrap().group_id = Some("g1".into());
+        st.tab_by_id_mut(b).unwrap().group_id = Some("g1".into());
+
+        // Drop ungrouped C between grouped A and B -> C joins g1
+        assert!(st.reorder_tab_ex(c, a, true));
+        assert_eq!(st.tab_by_id(c).unwrap().group_id.as_deref(), Some("g1"));
     }
 }

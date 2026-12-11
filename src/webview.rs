@@ -579,6 +579,7 @@ fn apply_theme_to_all_webviews(app: &BrowserApp) {
     for ctrl in [
         app.chrome_ctrl.borrow().clone(),
         app.vtabs_ctrl.borrow().clone(),
+        app.sidepanel_ctrl.borrow().clone(),
         app.popup_ctrl.borrow().clone(),
         app.submenu_ctrl.borrow().clone(),
     ]
@@ -590,6 +591,17 @@ fn apply_theme_to_all_webviews(app: &BrowserApp) {
                 let _ = c2.SetDefaultBackgroundColor(ui_color);
             }
         }
+    }
+    let sp_tab = {
+        let st = app.state.borrow();
+        if st.side_panel_open {
+            Some(st.side_panel_tab.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(tab_name) = sp_tab {
+        refresh_side_panel_if_open(app, &tab_name);
     }
     let tab_items: Vec<(ICoreWebView2Controller, ICoreWebView2, bool)> = {
         let st = app.state.borrow();
@@ -1077,6 +1089,96 @@ fn ensure_vtabs_webview(app: &Rc<BrowserApp>) {
             *app_clone.vtabs_wv.borrow_mut() = Some(wv.clone());
 
             let html_w = to_wide(pages::VTABS_HTML);
+            unsafe {
+                let _ = wv.NavigateToString(PCWSTR(html_w.as_ptr()));
+            }
+            app_clone.layout_webviews();
+            Ok(())
+        },
+    ));
+    unsafe {
+        let _ = env.CreateCoreWebView2Controller(hwnd, &handler);
+    }
+}
+
+fn ensure_sidepanel_webview(app: &Rc<BrowserApp>) {
+    if app.sidepanel_ctrl.borrow().is_some() {
+        return;
+    }
+    let Some(env) = app.env.borrow().clone() else {
+        return;
+    };
+    let hwnd = app.hwnd.get();
+    if hwnd.0.is_null() {
+        return;
+    }
+    let app_clone = Rc::clone(app);
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |res, ctrl_opt| {
+            if res.is_err() {
+                return Ok(());
+            }
+            let Some(ctrl) = ctrl_opt else {
+                return Ok(());
+            };
+            if app_clone.closing.get() || app_clone.sidepanel_ctrl.borrow().is_some() {
+                unsafe {
+                    let _ = ctrl.Close();
+                }
+                return Ok(());
+            }
+            set_theme_bg(&app_clone, &ctrl);
+            if let Ok(c4) = ctrl.cast::<ICoreWebView2Controller4>() {
+                unsafe {
+                    let _ = c4.SetAllowExternalDrop(false);
+                }
+            }
+            let wv = unsafe { ctrl.CoreWebView2()? };
+            unsafe {
+                if let Ok(settings) = wv.Settings() {
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                    let _ = settings.SetAreDevToolsEnabled(false);
+                    let _ = settings.SetIsStatusBarEnabled(false);
+                    let _ = settings.SetIsZoomControlEnabled(false);
+                    let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+                }
+            }
+            let app_msg = Rc::clone(&app_clone);
+            let mut token = EventRegistrationToken::default();
+            let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut raw = PWSTR::null();
+                    unsafe {
+                        if args.WebMessageAsJson(&mut raw).is_ok() {
+                            let json_str = take_pwstr(raw);
+                            handle_popup_message(&app_msg, &json_str);
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = wv.add_WebMessageReceived(&msg_handler, &mut token);
+            }
+            // Push initial docked side-panel state as soon as POPUP_HTML finishes loading
+            if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
+                let app_nav = Rc::clone(&app_clone);
+                let mut nav_tok = EventRegistrationToken::default();
+                let nav_handler = DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
+                    let tab = app_nav.state.borrow().side_panel_tab.clone();
+                    refresh_side_panel_if_open(&app_nav, &tab);
+                    Ok(())
+                }));
+                unsafe {
+                    let _ = wv2.add_DOMContentLoaded(&nav_handler, &mut nav_tok);
+                }
+            }
+            attach_accelerator_handler(&ctrl, Rc::clone(&app_clone), true);
+            attach_ui_process_failed(&app_clone, &wv, pages::POPUP_HTML, false);
+            *app_clone.sidepanel_ctrl.borrow_mut() = Some(ctrl);
+            *app_clone.sidepanel_wv.borrow_mut() = Some(wv.clone());
+
+            let html_w = to_wide(pages::POPUP_HTML);
             unsafe {
                 let _ = wv.NavigateToString(PCWSTR(html_w.as_ptr()));
             }
@@ -3407,6 +3509,28 @@ fn handle_shortcut(
                 switch_tab_relative(app, -1);
                 return true;
             }
+            0x21 => {
+                // Ctrl+Shift+PageUp: move active tab left/up
+                let fid = app.state.borrow().focused_tab_id();
+                if let Some(id) = fid {
+                    if app.state.borrow_mut().move_tab_step(id, -1) {
+                        app.state.borrow().save_session();
+                        push_ui_state(app);
+                    }
+                }
+                return true;
+            }
+            0x22 => {
+                // Ctrl+Shift+PageDown: move active tab right/down
+                let fid = app.state.borrow().focused_tab_id();
+                if let Some(id) = fid {
+                    if app.state.borrow_mut().move_tab_step(id, 1) {
+                        app.state.borrow().save_session();
+                        push_ui_state(app);
+                    }
+                }
+                return true;
+            }
             VK_DELETE => {
                 open_or_focus_internal(app, "crbrowser://settings");
                 return true;
@@ -5672,7 +5796,26 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
         }
         "reorder_tab" => {
             if let (Some(from), Some(to)) = (v["from"].as_u64(), v["to"].as_u64()) {
-                if app.state.borrow_mut().reorder_tab(from, to) {
+                let after = v["after"].as_bool().unwrap_or(false);
+                if app.state.borrow_mut().reorder_tab_ex(from, to, after) {
+                    app.state.borrow().save_session();
+                    push_ui_state(app);
+                }
+            }
+        }
+        "move_tab_edge" => {
+            if let Some(id) = v["id"].as_u64() {
+                let to_end = v["to_end"].as_bool().unwrap_or(true);
+                if app.state.borrow_mut().move_tab_to_edge(id, to_end) {
+                    app.state.borrow().save_session();
+                    push_ui_state(app);
+                }
+            }
+        }
+        "move_tab_step" => {
+            if let Some(id) = v["id"].as_u64() {
+                let delta = v["delta"].as_i64().unwrap_or(0) as isize;
+                if app.state.borrow_mut().move_tab_step(id, delta) {
                     app.state.borrow().save_session();
                     push_ui_state(app);
                 }
@@ -5985,10 +6128,31 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             } else {
                 raw_y
             };
-            let has_other_win = !crate::window::find_other_crbrowser_windows(app.hwnd.get()).is_empty();
+            let other_windows: Vec<_> =
+                crate::window::find_other_crbrowser_windows_info(app.hwnd.get())
+                    .into_iter()
+                    .take(6)
+                    .map(|(h, title)| {
+                        json!({
+                            "hwnd": h.0 as isize,
+                            "title": title,
+                        })
+                    })
+                    .collect();
+            let has_other_win = !other_windows.is_empty();
             let tab_info = {
                 let st = app.state.borrow();
+                let pos = st.tabs.iter().position(|t| t.id == tab_id);
+                let pin_count = st.tabs.iter().filter(|t| t.pinned).count();
                 st.tab_by_id(tab_id).map(|t| {
+                    let (sec_start, sec_end) = if t.pinned {
+                        (0usize, pin_count)
+                    } else {
+                        (pin_count, st.tabs.len())
+                    };
+                    let idx = pos.unwrap_or(sec_start);
+                    let can_move_left = idx > sec_start;
+                    let can_move_right = idx + 1 < sec_end;
                     json!({
                         "kind": "tab_menu",
                         "tab": {
@@ -6003,6 +6167,11 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                         "can_reopen": !st.closed_tabs.is_empty(),
                         "split_active": st.right_tab_id.is_some(),
                         "has_other_window": has_other_win,
+                        "other_windows": other_windows,
+                        "tab_count": st.tabs.len(),
+                        "can_move_left": can_move_left,
+                        "can_move_right": can_move_right,
+                        "is_vtabs": st.storage.settings.vertical_tabs,
                         "theme": st.storage.settings.theme,
                         "accent": st.storage.settings.accent_color,
                     })
@@ -6010,7 +6179,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             };
             if let Some(payload) = tab_info {
                 if let Ok(s) = serde_json::to_string(&payload) {
-                    app.show_popup(PopupKind::TabMenu(tab_id), x, y, 260, 520, false, &s);
+                    app.show_popup(PopupKind::TabMenu(tab_id), x, y, 268, 560, false, &s);
                 }
             }
         }
@@ -6225,7 +6394,8 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         }
         return;
     }
-    let in_side_panel = app.state.borrow().popup_kind == PopupKind::SidePanel;
+    let in_side_panel = app.state.borrow().popup_kind == PopupKind::SidePanel
+        || app.state.borrow().side_panel_open;
     let keep_open = matches!(
         action,
         "zoom_in"
@@ -6251,7 +6421,9 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             | "ext_remove"
             | "ws_save"
             | "ws_delete"
-    ) || (in_side_panel && action == "clip_current_page");
+            | "close_side_panel"
+            | "side_panel_tab_changed"
+    ) || (in_side_panel && matches!(action, "clip_current_page" | "side_open_url"));
     if !keep_open {
         app.hide_popup();
     }
@@ -6261,6 +6433,12 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
 
     match action {
         "close_popup" => app.hide_popup(),
+        "close_side_panel" => close_side_panel(app),
+        "side_panel_tab_changed" => {
+            if let Some(tab) = v["tab"].as_str() {
+                app.state.borrow_mut().side_panel_tab = tab.to_string();
+            }
+        }
         "navigate" => {
             if let Some(url) = v["url"].as_str() {
                 navigate_active(app, url);
@@ -6710,10 +6888,42 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 detach_tab_to_new_window(app, id, None);
             }
         }
+        "tab_move_left" => {
+            if let Some(id) = target_tab {
+                if app.state.borrow_mut().move_tab_step(id, -1) {
+                    app.state.borrow().save_session();
+                    push_ui_state(app);
+                }
+            }
+        }
+        "tab_move_right" => {
+            if let Some(id) = target_tab {
+                if app.state.borrow_mut().move_tab_step(id, 1) {
+                    app.state.borrow().save_session();
+                    push_ui_state(app);
+                }
+            }
+        }
+        "tab_move_start" => {
+            if let Some(id) = target_tab {
+                if app.state.borrow_mut().move_tab_to_edge(id, false) {
+                    app.state.borrow().save_session();
+                    push_ui_state(app);
+                }
+            }
+        }
+        "tab_move_end" => {
+            if let Some(id) = target_tab {
+                if app.state.borrow_mut().move_tab_to_edge(id, true) {
+                    app.state.borrow().save_session();
+                    push_ui_state(app);
+                }
+            }
+        }
         "tab_merge_other" => {
             if let Some(id) = target_tab {
                 if let Some((other_hwnd, _)) =
-                    crate::window::find_other_crbrowser_windows(app.hwnd.get())
+                    crate::window::find_other_crbrowser_windows_info(app.hwnd.get())
                         .into_iter()
                         .next()
                 {
@@ -6722,6 +6932,22 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                     app.state
                         .borrow_mut()
                         .set_toast("합칠 다른 CrBrowser 창이 열려 있지 않습니다", "info");
+                    push_ui_state(app);
+                }
+            }
+        }
+        "tab_merge_to_window" => {
+            if let (Some(id), Some(raw_hwnd)) = (target_tab, v["target_hwnd"].as_i64()) {
+                let target = crate::window::find_other_crbrowser_windows_info(app.hwnd.get())
+                    .into_iter()
+                    .find(|(h, _)| (h.0 as isize) == (raw_hwnd as isize))
+                    .map(|(h, _)| h);
+                if let Some(other_hwnd) = target {
+                    merge_tab_into_window(app, id, other_hwnd);
+                } else {
+                    app.state
+                        .borrow_mut()
+                        .set_toast("대상 창을 찾을 수 없습니다", "warn");
                     push_ui_state(app);
                 }
             }
@@ -8136,6 +8362,7 @@ fn build_side_panel_payload(app: &BrowserApp, initial_tab: &str) -> Value {
     let hist: Vec<_> = st.storage.history.iter().take(40).cloned().collect();
     json!({
         "kind": "side_panel",
+        "docked": true,
         "tab": initial_tab,
         "note": st.storage.quick_note.content,
         "scraps": st.storage.scraps,
@@ -8149,12 +8376,18 @@ fn build_side_panel_payload(app: &BrowserApp, initial_tab: &str) -> Value {
 }
 
 fn refresh_side_panel_if_open(app: &BrowserApp, tab: &str) {
-    if app.state.borrow().popup_kind != PopupKind::SidePanel {
+    if !app.state.borrow().side_panel_open {
         return;
     }
-    let payload = build_side_panel_payload(app, tab);
+    let effective_tab = if tab.is_empty() {
+        app.state.borrow().side_panel_tab.clone()
+    } else {
+        app.state.borrow_mut().side_panel_tab = tab.to_string();
+        tab.to_string()
+    };
+    let payload = build_side_panel_payload(app, &effective_tab);
     if let Ok(s) = serde_json::to_string(&payload) {
-        if let Some(wv) = app.popup_wv.borrow().clone() {
+        if let Some(wv) = app.sidepanel_wv.borrow().clone() {
             let w = to_wide(&s);
             unsafe {
                 let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
@@ -8163,20 +8396,40 @@ fn refresh_side_panel_if_open(app: &BrowserApp, tab: &str) {
     }
 }
 
-fn open_side_panel(app: &BrowserApp, initial_tab: &str) {
-    if app.state.borrow().popup_kind == PopupKind::SidePanel {
-        app.hide_popup();
-        return;
+fn close_side_panel(app: &BrowserApp) {
+    let was_open = {
+        let mut st = app.state.borrow_mut();
+        let prev = st.side_panel_open;
+        st.side_panel_open = false;
+        prev
+    };
+    if was_open {
+        app.layout_webviews();
+        push_ui_state(app);
     }
-    let payload = build_side_panel_payload(app, initial_tab);
-    let (cw, ch) = app.client_logical_size();
-    let y = app.state.borrow().chrome_height_logical() + 2;
-    let pw = 360.min((cw - 24).max(280));
-    let ph = (ch - y - 8).max(280);
-    let x = (cw - pw - 6).max(8);
-    if let Ok(s) = serde_json::to_string(&payload) {
-        app.show_popup(PopupKind::SidePanel, x, y, pw, ph, false, &s);
+}
+
+fn open_side_panel(app: &Rc<BrowserApp>, initial_tab: &str) {
+    let now_open = {
+        let mut st = app.state.borrow_mut();
+        if st.app_mode {
+            return;
+        }
+        st.side_panel_open = !st.side_panel_open;
+        if st.side_panel_open && !initial_tab.is_empty() {
+            st.side_panel_tab = initial_tab.to_string();
+        }
+        st.side_panel_open
+    };
+    if now_open {
+        ensure_sidepanel_webview(app);
+        app.layout_webviews();
+        let tab = app.state.borrow().side_panel_tab.clone();
+        refresh_side_panel_if_open(app, &tab);
+    } else {
+        app.layout_webviews();
     }
+    push_ui_state(app);
 }
 
 fn build_site_info_payload(app: &BrowserApp) -> Value {
@@ -9307,18 +9560,32 @@ fn start_clip_current_page(app: &Rc<BrowserApp>, tab_id: u64, tag: String) {
 }
 
 pub fn set_merge_preview(app: &BrowserApp, active: bool) {
-    if let Some(wv) = app.chrome_wv.borrow().clone() {
-        let msg = json!({ "type": "merge_preview", "active": active });
-        if let Ok(s) = serde_json::to_string(&msg) {
-            let w = to_wide(&s);
-            unsafe {
-                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
-            }
+    let msg = json!({ "type": "merge_preview", "active": active });
+    let Ok(s) = serde_json::to_string(&msg) else {
+        return;
+    };
+    let w = to_wide(&s);
+    for wv in [app.chrome_wv.borrow().clone(), app.vtabs_wv.borrow().clone()]
+        .into_iter()
+        .flatten()
+    {
+        unsafe {
+            let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
         }
     }
 }
 
 pub fn accept_merged_tab(app: &Rc<BrowserApp>, url: &str, title: &str, pinned: bool) {
+    let hwnd = app.hwnd.get();
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            );
+        }
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+    }
     create_tab(app, url, title, pinned, true, false);
     app.state
         .borrow_mut()
@@ -9394,10 +9661,14 @@ fn detach_tab_to_new_window(app: &Rc<BrowserApp>, tab_id: u64, pos: Option<(i32,
     let prev_closed = app.state.borrow().closed_tabs.len();
     close_tab(app, tab_id);
     // Moved tab is NOT closed — don't pollute Ctrl+Shift+T reopen stack!
-    let mut st = app.state.borrow_mut();
-    if st.closed_tabs.len() > prev_closed {
-        st.closed_tabs.pop();
+    {
+        let mut st = app.state.borrow_mut();
+        if st.closed_tabs.len() > prev_closed {
+            st.closed_tabs.pop();
+        }
+        st.set_toast("탭을 새 창으로 분리했습니다", "info");
     }
+    push_ui_state(app);
 }
 
 fn merge_tab_into_window(
@@ -9497,14 +9768,14 @@ fn handle_tab_drag_end(app: &Rc<BrowserApp>, tab_id: u64, dropped_inside: bool) 
     } {
         if vtabs_w > 0 {
             pt.x < rc.left - 8
-                || pt.x > rc.left + vtabs_w + 24
-                || pt.y < rc.top - 10
+                || pt.x > rc.left + vtabs_w + 28
+                || pt.y < rc.top - 12
                 || pt.y > rc.bottom + 8
         } else {
-            let tabstrip_bottom = rc.top + app.scale(84);
-            pt.x < rc.left
-                || pt.x > rc.right
-                || pt.y < rc.top - 10
+            let tabstrip_bottom = rc.top + app.scale(96);
+            pt.x < rc.left - 6
+                || pt.x > rc.right + 6
+                || pt.y < rc.top - 12
                 || pt.y > tabstrip_bottom
         }
     } else {

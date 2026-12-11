@@ -46,7 +46,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
     GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow,
+    IsWindowVisible,
     IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageTimeoutW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS,
@@ -593,6 +594,66 @@ pub fn find_crbrowser_window_at_point(self_hwnd: HWND, pt: POINT) -> Option<HWND
     None
 }
 
+/// Lists all other visible, non-cloaked CrBrowser windows (including minimized ones) with titles.
+pub fn find_other_crbrowser_windows_info(self_hwnd: HWND) -> Vec<(HWND, String)> {
+    struct Ctx {
+        self_hwnd: HWND,
+        out: Vec<(HWND, String)>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        if hwnd == ctx.self_hwnd || !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+        let mut cls = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut cls);
+        if len > 0
+            && String::from_utf16_lossy(&cls[..len as usize]) == "CBrowserMainWindow"
+            && is_sender_same_crbrowser_exe(hwnd)
+        {
+            let mut tbuf = [0u16; 256];
+            let tlen = GetWindowTextW(hwnd, &mut tbuf);
+            let raw = if tlen > 0 {
+                String::from_utf16_lossy(&tbuf[..tlen as usize])
+            } else {
+                String::new()
+            };
+            let clean = raw
+                .strip_suffix(" - CrBrowser")
+                .unwrap_or(&raw)
+                .trim()
+                .to_string();
+            let title = if clean.is_empty() {
+                "CrBrowser 창".to_string()
+            } else {
+                clean
+            };
+            ctx.out.push((hwnd, title));
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        self_hwnd,
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.out
+}
+
 pub fn cursor_screen_pos() -> Option<POINT> {
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt) }.is_ok() {
@@ -796,6 +857,8 @@ pub struct BrowserApp {
     pub chrome_wv: RefCell<Option<ICoreWebView2>>,
     pub vtabs_ctrl: RefCell<Option<ICoreWebView2Controller>>,
     pub vtabs_wv: RefCell<Option<ICoreWebView2>>,
+    pub sidepanel_ctrl: RefCell<Option<ICoreWebView2Controller>>,
+    pub sidepanel_wv: RefCell<Option<ICoreWebView2>>,
     pub popup_ctrl: RefCell<Option<ICoreWebView2Controller>>,
     pub popup_wv: RefCell<Option<ICoreWebView2>>,
     pub submenu_ctrl: RefCell<Option<ICoreWebView2Controller>>,
@@ -842,6 +905,8 @@ impl BrowserApp {
             chrome_wv: RefCell::new(None),
             vtabs_ctrl: RefCell::new(None),
             vtabs_wv: RefCell::new(None),
+            sidepanel_ctrl: RefCell::new(None),
+            sidepanel_wv: RefCell::new(None),
             popup_ctrl: RefCell::new(None),
             popup_wv: RefCell::new(None),
             submenu_ctrl: RefCell::new(None),
@@ -929,8 +994,8 @@ impl BrowserApp {
         if st.fullscreen || st.maximized {
             0
         } else {
-            // 3px top frame margin so native Windows top-edge resize works seamlessly
-            self.scale(3)
+            // 4px top frame margin so native Windows top-edge resize works seamlessly
+            self.scale(4)
         }
     }
 
@@ -939,8 +1004,58 @@ impl BrowserApp {
         if st.fullscreen || st.maximized {
             0
         } else {
-            self.scale(1)
+            // 4px left/right/bottom frame margin so WebView2 never swallows border resize grabs
+            self.scale(4)
         }
+    }
+
+    pub fn side_panel_rect(&self) -> Option<RECT> {
+        let hwnd = self.hwnd.get();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let top_inset = self.chrome_top_inset();
+        let side_inset = self.border_inset();
+        let (chrome_h_l, vtabs_w_l, sp_w_l) = {
+            let st = self.state.borrow();
+            (
+                st.chrome_height_logical(),
+                st.vertical_tabs_width_logical(),
+                st.side_panel_width_logical(),
+            )
+        };
+        if sp_w_l <= 0 {
+            return None;
+        }
+        let chrome_h = self.scale(chrome_h_l);
+        let vtabs_w = self.scale(vtabs_w_l);
+        let avail_w = (rc.right - side_inset) - (side_inset + vtabs_w);
+        let min_content_w = self.scale(240);
+        if avail_w <= min_content_w + self.scale(180) {
+            // Narrow window: cap side panel to ~42% of available width
+            let sp_w = ((avail_w as f32) * 0.42).round() as i32;
+            if sp_w < self.scale(180) {
+                return None;
+            }
+            let right = (rc.right - side_inset).max(side_inset);
+            let left = (right - sp_w).max(side_inset + vtabs_w);
+            return Some(RECT {
+                left,
+                top: top_inset + chrome_h,
+                right,
+                bottom: (rc.bottom - side_inset).max(top_inset + chrome_h),
+            });
+        }
+        let sp_w = self.scale(sp_w_l).min(avail_w - min_content_w);
+        let right = (rc.right - side_inset).max(side_inset);
+        let left = (right - sp_w).max(side_inset + vtabs_w);
+        Some(RECT {
+            left,
+            top: top_inset + chrome_h,
+            right,
+            bottom: (rc.bottom - side_inset).max(top_inset + chrome_h),
+        })
     }
 
     pub fn content_rect(&self) -> RECT {
@@ -957,10 +1072,15 @@ impl BrowserApp {
         };
         let chrome_h = self.scale(chrome_h_l);
         let vtabs_w = self.scale(vtabs_w_l);
+        let right_edge = match self.side_panel_rect() {
+            Some(sp) => sp.left,
+            None => (rc.right - side_inset).max(side_inset),
+        };
+        let left_edge = (side_inset + vtabs_w).min(right_edge);
         RECT {
-            left: (side_inset + vtabs_w).min((rc.right - side_inset).max(side_inset)),
+            left: left_edge,
             top: top_inset + chrome_h,
-            right: (rc.right - side_inset).max(side_inset),
+            right: right_edge,
             bottom: (rc.bottom - side_inset).max(top_inset + chrome_h),
         }
     }
@@ -1049,6 +1169,20 @@ impl BrowserApp {
             }
         }
 
+        // Layout Right Docked Side Panel WebView (when open)
+        let sp_rect = self.side_panel_rect();
+        let sp_ctrl_opt = self.sidepanel_ctrl.borrow().clone();
+        if let Some(ctrl) = sp_ctrl_opt {
+            unsafe {
+                if let Some(bounds) = sp_rect {
+                    let _ = ctrl.SetBounds(bounds);
+                    let _ = ctrl.SetIsVisible(true);
+                } else {
+                    let _ = ctrl.SetIsVisible(false);
+                }
+            }
+        }
+
         // Layout Content WebViews (single or split view)
         let cr = self.content_rect();
         let div_rect = self.split_divider_rect();
@@ -1067,10 +1201,14 @@ impl BrowserApp {
             (st.left_tab_id, st.right_tab_id, list)
         };
 
+        // Reserve 2px top accent strip above split panes so active pane indicator is clearly visible
+        let split_top_pad = if div_rect.is_some() { self.scale(2).max(2) } else { 0 };
+        let pane_top = (cr.top + split_top_pad).min(cr.bottom);
+
         let left_bounds = if let Some(div) = div_rect {
             RECT {
                 left: cr.left,
-                top: cr.top,
+                top: pane_top,
                 right: div.left.max(cr.left),
                 bottom: cr.bottom,
             }
@@ -1080,7 +1218,7 @@ impl BrowserApp {
 
         let right_bounds = div_rect.map(|div| RECT {
             left: div.right.min(cr.right),
-            top: cr.top,
+            top: pane_top,
             right: cr.right,
             bottom: cr.bottom,
         });
@@ -2007,6 +2145,15 @@ impl BrowserApp {
             drop(ch_wv);
             drop(ctrl);
         }
+        let sp_wv = self.sidepanel_wv.borrow_mut().take();
+        let sp_ctrl = self.sidepanel_ctrl.borrow_mut().take();
+        if let Some(ctrl) = sp_ctrl {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            drop(sp_wv);
+            drop(ctrl);
+        }
         let env = self.env.borrow_mut().take();
         drop(env);
 
@@ -2604,6 +2751,10 @@ unsafe extern "system" fn main_wnd_proc(
             if let Some(ctrl) = vtabs_c {
                 let _ = ctrl.NotifyParentWindowPositionChanged();
             }
+            let sp_c = app.sidepanel_ctrl.borrow().clone();
+            if let Some(ctrl) = sp_c {
+                let _ = ctrl.NotifyParentWindowPositionChanged();
+            }
             let vis_ctrls: Vec<ICoreWebView2Controller> = {
                 let st = app.state.borrow();
                 [st.left_tab_id, st.right_tab_id]
@@ -2649,7 +2800,19 @@ unsafe extern "system" fn main_wnd_proc(
             let _ = FillRect(hdc, &ps.rcPaint, bg);
             let _ = DeleteObject(bg);
 
-            // Paint Split View divider and subtle active-pane indicator
+            // Paint a crisp 1px outer frame border when restored (frames the 4px resize inset cleanly)
+            if app.border_inset() > 0 {
+                let mut wrc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut wrc);
+                let border_brush = CreateSolidBrush(div_col);
+                let _ = FillRect(hdc, &RECT { left: 0, top: 0, right: wrc.right, bottom: 1 }, border_brush);
+                let _ = FillRect(hdc, &RECT { left: 0, top: wrc.bottom - 1, right: wrc.right, bottom: wrc.bottom }, border_brush);
+                let _ = FillRect(hdc, &RECT { left: 0, top: 0, right: 1, bottom: wrc.bottom }, border_brush);
+                let _ = FillRect(hdc, &RECT { left: wrc.right - 1, top: 0, right: wrc.right, bottom: wrc.bottom }, border_brush);
+                let _ = DeleteObject(border_brush);
+            }
+
+            // Paint Split View divider and visible 2px active-pane top indicator
             if let Some(div) = app.split_divider_rect() {
                 let div_brush = CreateSolidBrush(div_col);
                 let _ = FillRect(hdc, &div, div_brush);
@@ -2666,21 +2829,22 @@ unsafe extern "system" fn main_wnd_proc(
                 let accent = CreateSolidBrush(acc_col);
                 let _ = FillRect(hdc, &pill, accent);
 
-                // Subtle 2px top accent bar over the active split pane
+                // Visible 2px top accent bar over the active split pane (content panes start at cr.top + bar_h)
                 let cr = app.content_rect();
+                let bar_h = app.scale(2).max(2);
                 let active_pane = app.state.borrow().active_pane;
                 let bar = match active_pane {
                     ActivePane::Left => RECT {
                         left: cr.left,
-                        top: cr.top.saturating_sub(2),
+                        top: cr.top,
                         right: div.left,
-                        bottom: cr.top,
+                        bottom: (cr.top + bar_h).min(cr.bottom),
                     },
                     ActivePane::Right => RECT {
                         left: div.right,
-                        top: cr.top.saturating_sub(2),
+                        top: cr.top,
                         right: cr.right,
-                        bottom: cr.top,
+                        bottom: (cr.top + bar_h).min(cr.bottom),
                     },
                 };
                 let _ = FillRect(hdc, &bar, accent);

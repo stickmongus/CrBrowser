@@ -8,11 +8,17 @@
     --bg: #13151b;
     --card: #1c1f28;
     --card-hover: #242834;
+    --surface-soft: rgba(255,255,255,0.07);
+    --surface-mid: rgba(255,255,255,0.12);
+    --switch-off: rgba(255,255,255,0.18);
     --border: rgba(255,255,255,0.08);
+    --border-strong: rgba(255,255,255,0.16);
     --text: #eef1f7;
     --muted: #94a0b4;
     --accent: #4f8cff;
+    --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
     --danger: #e5484d;
+    --danger-text: #ff8589;
     --success: #30a46c;
   }
   [data-theme="midnight"] {
@@ -24,9 +30,15 @@
     --bg: #f1f4f9;
     --card: #ffffff;
     --card-hover: #f5f7fb;
-    --border: rgba(15,23,42,0.09);
+    --surface-soft: rgba(15,23,42,0.06);
+    --surface-mid: rgba(15,23,42,0.11);
+    --switch-off: rgba(15,23,42,0.22);
+    --border: rgba(15,23,42,0.10);
+    --border-strong: rgba(15,23,42,0.22);
     --text: #151922;
-    --muted: #5d677a;
+    --muted: #556070;
+    --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+    --danger-text: #c92a2a;
   }
   * { box-sizing: border-box; }
   body {
@@ -84,13 +96,12 @@
     padding: 9px 12px; border-radius: 11px; cursor: pointer;
     transition: background .1s;
   }
-  .nt-sug-item:hover, .nt-sug-item.sel { background: rgba(79,140,255,0.16); }
+  .nt-sug-item:hover, .nt-sug-item.sel { background: var(--accent-soft); }
   .nt-sug-ic {
     width: 26px; height: 26px; border-radius: 8px; flex-shrink: 0;
     display: flex; align-items: center; justify-content: center;
-    background: rgba(255,255,255,0.06); color: var(--muted);
+    background: var(--surface-soft); color: var(--muted);
   }
-  [data-theme="light"] .nt-sug-ic { background: rgba(15,23,42,0.06); }
   .nt-sug-item.sel .nt-sug-ic, .nt-sug-item:hover .nt-sug-ic { color: var(--accent); }
   .nt-sug-body { flex: 1; min-width: 0; }
   .nt-sug-title {
@@ -103,18 +114,17 @@
   }
   .nt-sug-kind {
     font-size: 10.5px; color: var(--muted); padding: 2px 7px; border-radius: 999px;
-    background: rgba(255,255,255,0.06); flex-shrink: 0;
+    background: var(--surface-soft); flex-shrink: 0;
   }
-  [data-theme="light"] .nt-sug-kind { background: rgba(15,23,42,0.06); }
   .nt-search input {
     flex: 1; height: 38px; border: 0; outline: 0; background: transparent;
     color: var(--text); font-size: 15px; font-family: inherit;
   }
   .nt-search select {
-    border: 0; background: rgba(255,255,255,0.06); color: var(--text);
+    border: 0; background: var(--surface-soft); color: var(--text);
     border-radius: 999px; padding: 7px 12px; font-family: inherit; font-size: 12.5px; cursor: pointer;
   }
-  .nt-search select option { background: #1c1f28; color: #fff; }
+  .nt-search select option { background: var(--card); color: var(--text); }
   .btn {
     border: 0; border-radius: 10px; padding: 9px 16px; font-size: 13px; font-weight: 600;
     cursor: pointer; font-family: inherit; transition: opacity .15s, background .15s;
@@ -122,8 +132,8 @@
   }
   .btn:hover { opacity: 0.9; }
   .btn-primary { background: var(--accent); color: #fff; }
-  .btn-ghost { background: rgba(255,255,255,0.07); color: var(--text); }
-  .btn-danger { background: rgba(229,72,77,0.18); color: #ff8589; }
+  .btn-ghost { background: var(--surface-soft); color: var(--text); }
+  .btn-danger { background: rgba(229,72,77,0.16); color: var(--danger-text); }
 
   .dial-grid {
     width: 100%; display: grid;
@@ -136,7 +146,7 @@
     display: flex; flex-direction: column; align-items: center; gap: 10px;
     cursor: pointer; transition: transform .14s, background .14s, border-color .14s;
   }
-  .dial-card:hover { transform: translateY(-2px); background: var(--card-hover); border-color: rgba(255,255,255,0.16); }
+  .dial-card:hover { transform: translateY(-2px); background: var(--card-hover); border-color: var(--border-strong); }
   .dial-icon {
     width: 46px; height: 46px; border-radius: 14px;
     display: flex; align-items: center; justify-content: center;
@@ -164,7 +174,7 @@
     font-size: 12.5px; font-family: inherit; padding: 3px 8px; border-radius: 6px;
     display: inline-flex; align-items: center; gap: 5px;
   }
-  .nt-footer button:hover { background: rgba(255,255,255,0.08); }
+  .nt-footer button:hover { background: var(--surface-soft); }
 
   /* Manager Pages Layout */
   .page { max-width: 920px; margin: 0 auto; padding: 32px 24px 64px; }
@@ -212,7 +222,7 @@
   .switch input { opacity: 0; width: 0; height: 0; }
   .slider {
     position: absolute; inset: 0; border-radius: 999px; cursor: pointer;
-    background: rgba(255,255,255,0.16); transition: .2s;
+    background: var(--switch-off); transition: .2s;
   }
   .slider::before {
     content: ''; position: absolute; width: 18px; height: 18px; left: 3px; top: 3px;
@@ -225,10 +235,9 @@
   .swatch {
     width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; cursor: pointer;
   }
-  .swatch.active { border-color: #fff; transform: scale(1.12); }
+  .swatch.active { border-color: var(--text); transform: scale(1.12); box-shadow: 0 0 0 2px var(--bg); }
 
-  .bar-bg { height: 6px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; margin-top: 6px; }
-  [data-theme="light"] .bar-bg { background: rgba(15,23,42,0.12); }
+  .bar-bg { height: 6px; border-radius: 99px; background: var(--surface-mid); overflow: hidden; margin-top: 6px; }
   .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width .24s linear; }
   .bar-fill.warn { background: #f59e0b; }
   .bar-fill.indeterminate { width: 32% !important; transition: none; animation: dl-indet 1.2s ease-in-out infinite; }
@@ -248,12 +257,12 @@
   }
   .kbd {
     display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11.5px;
-    background: rgba(255,255,255,0.08); border: 1px solid var(--border); font-family: Consolas, monospace;
+    background: var(--surface-soft); border: 1px solid var(--border); font-family: Consolas, monospace;
   }
   .tag-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
   .tag {
     display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
-    border-radius: 999px; background: rgba(255,255,255,0.07); font-size: 12px;
+    border-radius: 999px; background: var(--surface-soft); font-size: 12px;
   }
   .tag button {
     border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 0;
@@ -2410,7 +2419,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.10.0 (최신 · 전체 모듈 보안·안정성·성능·리소스 대대적 하드닝)</h2>
+        <h2>v2.10.1 (최신 · 우측 도킹 사이드 패널 · 탭 정밀 드래그/단축키 이동 · 창 리사이즈/테마 폴리싱)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>우측 도킹 사이드 패널</b>: 사이드 패널이 콘텐츠를 가리지 않고 창 우측에 깔끔하게 도킹되며 좁은 창에서는 폭을 최대 ~42%로 자동 조절<br>
+          • <b>탭 드래그·그룹 연속성·다중 창 이동 대폭 개선</b>: 가로·세로 탭 앞/뒤 방향별 드롭 표시 및 그룹 연속성 자동 유지, <code>Ctrl+Shift+PageUp/PageDown</code> 키보드 탭 이동, 탭 우클릭 메뉴의 빠른 이동 버튼 및 열린 다른 CrBrowser 창으로 바로 보내기, 팝업 키보드 방향키 탐색 지원<br>
+          • <b>창 프레임·분할 보기·반응형 UI/테마 개선</b>: 창 테두리 4px 네이티브 리사이즈 여백 및 1px 외곽선 보강, 분할 보기 활성 패널 상단 2px 강조 바, 좁은 창(520~960px) 툴바 자동 축약·탭 스크롤 페이드·세로 탭 검색 초기화 버튼 및 라이트/다크/미드나잇 시맨틱 테마 토큰 통일 (단위 테스트 25종 통과)
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.10.0 (전체 모듈 보안·안정성·성능·리소스 대대적 하드닝)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>보안·권한 전면 강화</b>: 업데이터·확장 스토어 HTTPS 호스트 화이트리스트 및 ZIP 폭탄/경로 이탈 검증, 내부 페이지 스크립트 탈출 이스케이프 및 <code>javascript:</code> 차단, 크로스 윈도우 <code>WM_COPYDATA</code> 발신 프로세스 검증·크기 제한, 다운로드/코드 실행 파일 경로 인가 검증<br>
           • <b>Win32·COM·프로세스 안정화</b>: <code>CoUninitialize</code> 전 COM 안전 해제 및 시크릿 프로필 잔여 디렉터리 정리, <code>CrBrowserAppMutex</code>·인스톨러 연동, Windows Job Object(<code>KillOnClose</code>) 기반 코드 실행 자식 프로세스 완전 종료 및 동시 실행 제한, WinHTTP RAII 핸들 정리 및 손상 JSON 자동 백업/원자적 저장<br>
