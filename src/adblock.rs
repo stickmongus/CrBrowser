@@ -836,6 +836,11 @@ const BUILTIN_SITE_COSMETIC: &[(&str, &[&str])] = &[
             "[data-testid=\"billboard-ad\"]",
             "[data-testid=\"hpto-parent-container\"]",
             "[data-testid=\"audio-ad-container\"]",
+            "div[aria-label=\"Advertisement\"]",
+            "a[data-context-item-type=\"ad\"]",
+            "#leaderboard-ad-element",
+            ".ads-container",
+            "[href^=\"https://adclick.g.doubleclick.net/\"]",
         ],
     ),
     (
@@ -926,6 +931,33 @@ pub const TYPE_ALL: u16 = 0xFFFF;
 pub enum BlockAction {
     Allow,
     Block,
+    /// Fulfill intercepted audio ad (`$media`) with a 0.1s silent MP3 so players like Spotify Web
+    /// immediately skip past the ad slot instead of retrying or stalling.
+    SilentAudio,
+}
+
+/// Tiny valid 0.1s silent MP3 (Base64) used by AdGuard/uBlock Origin for seamless audio ad skipping.
+pub const SILENT_MP3_BASE64: &str = "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU2LjQwLjEwMQAAAAAAAAAAAAAA//tUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAAGAAADAABgYGBgYGBgYGBgYGBgYGBggICAgICAgICAgICAgICAgICgoKCgoKCgoKCgoKCgoKCgwMDAwMDAwMDAwMDAwMDAwMDg4ODg4ODg4ODg4ODg4ODg4P////////////////////8AAAAATGF2YzU2LjYwAAAAAAAAAAAAAAAAJAAAAAAAAAAAAwDNZKlY//sUZAAP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAETEFNRTMuOTkuNVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZB4P8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZDwP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZFoP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZHgP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZJYP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV";
+
+fn is_spotify_audio_ad_media(req_host: &str, after_host: &str, page_lower: &str, res_type: u16) -> bool {
+    if res_type != TYPE_MEDIA || !host_matches_domain(page_lower, "spotify.com") {
+        return false;
+    }
+    if req_host == "adstudio-assets.scdn.co"
+        || req_host == "creativeservice-production.scdn.co"
+        || req_host == "media-us.amillionads.com"
+        || req_host == "cf.adxcel.com"
+    {
+        return true;
+    }
+    if after_host.starts_with("/audio/")
+        && (host_matches_domain(req_host, "spotifycdn.com")
+            || (req_host.starts_with("audio-") && host_matches_domain(req_host, "scdn.co"))
+            || (req_host.starts_with("audio-ak") && host_matches_domain(req_host, "akamaized.net")))
+    {
+        return true;
+    }
+    false
 }
 
 const MAX_GENERIC_COSMETIC: usize = 2_500;
@@ -1732,6 +1764,12 @@ impl AdblockEngine {
             && is_domain_allowed(&page_lower, &self.document_exceptions)
         {
             return BlockAction::Allow;
+        }
+
+        // 2b. Spotify Web Player audio ad `$media` redirect -> 0.1s silent MP3
+        //     (Real music streams use DRM XHR/MSE, while audio ads use plain `<audio>` `$media`.)
+        if is_spotify_audio_ad_media(req_host, after_host, &page_lower, res_type) {
+            return BlockAction::SilentAudio;
         }
 
         let is_3p = !page_lower.is_empty()
@@ -3076,6 +3114,81 @@ pub const COSMETIC_ADBLOCK_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Early document_start Spotify Web Player (`open.spotify.com`) Audio Ad Blocker:
+/// 1. Replaces `spotify:ad:` internal media URLs with a 0.1s silent MP3 via Promise.then proxy.
+/// 2. Rewrites unencrypted ad audio URLs in `-spclient.spotify.com/storage-resolve/files/audio/interactive`
+///    fetch responses (never touching v2 DRM music streams).
+pub const SPOTIFY_ADBLOCK_EARLY_JS: &str = r#"
+(function() {
+  const h = (location.hostname || '').toLowerCase();
+  if (!(h === 'spotify.com' || h.endsWith('.spotify.com'))) return;
+  if (window.__crSpotifyAdblock) return;
+  window.__crSpotifyAdblock = true;
+
+  const SILENT_MP3 = 'data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU2LjQwLjEwMQAAAAAAAAAAAAAA//tUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAAGAAADAABgYGBgYGBgYGBgYGBgYGBggICAgICAgICAgICAgICAgICgoKCgoKCgoKCgoKCgoKCgwMDAwMDAwMDAwMDAwMDAwMDg4ODg4ODg4ODg4ODg4ODg4P////////////////////8AAAAATGF2YzU2LjYwAAAAAAAAAAAAAAAAJAAAAAAAAAAAAwDNZKlY//sUZAAP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAETEFNRTMuOTkuNVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZB4P8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZDwP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZFoP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZHgP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZJYP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV';
+
+  // 1. Intercept internal Spotify Web Player ad track promise resolution (`spotify:ad:*`)
+  try {
+    const innerProxy = {
+      apply(target, thisArg, args) {
+        try {
+          const item = args && args[0];
+          if (item && typeof item._uri === 'string' && item._uri.startsWith('spotify:ad:') && item._url) {
+            item._url = SILENT_MP3;
+          }
+        } catch {}
+        return Reflect.apply(target, thisArg, args);
+      },
+    };
+    const thenProxy = {
+      apply(target, thisArg, args) {
+        try {
+          const cb = args && args[0];
+          if (typeof cb === 'function') {
+            const src = Function.prototype.toString.call(cb);
+            if (src.includes('this._getCacheKey')) {
+              args[0] = new Proxy(cb, innerProxy);
+            }
+          }
+        } catch {}
+        return Reflect.apply(target, thisArg, args);
+      },
+    };
+    window.Promise.prototype.then = new Proxy(window.Promise.prototype.then, thenProxy);
+  } catch {}
+
+  // 2. Rewrite unencrypted ad audio URLs in `-spclient.spotify.com/storage-resolve/files/audio/interactive`
+  const AD_AUDIO_RE = /https:\/\/[a-zA-Z0-9\-]+\.?(?:spotifycdn\.com|scdn\.co)\/audio\/[0-9a-f]{40}(?:\?[^\s"]*)?/g;
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = async function(input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const res = await origFetch.apply(this, arguments);
+      if (!url || !url.includes('spclient') || !url.includes('.spotify.com/storage-resolve/files/audio/interactive')) {
+        return res;
+      }
+      if (!res || !res.ok) return res;
+      try {
+        const clone = res.clone();
+        const text = await clone.text();
+        if (!AD_AUDIO_RE.test(text)) return res;
+        AD_AUDIO_RE.lastIndex = 0;
+        const replaced = text.replace(AD_AUDIO_RE, SILENT_MP3);
+        const headers = new Headers(res.headers);
+        headers.delete('content-length');
+        return new Response(replaced, {
+          status: res.status,
+          statusText: res.statusText,
+          headers,
+        });
+      } catch {
+        return res;
+      }
+    };
+  }
+})();
+"#;
+
 /// Interactive Element Picker (uBlock-style element hider).
 /// Hover to highlight, Wheel or ↑/↓ to expand/narrow parent, Click to lock & save permanent per-host CSS rule.
 pub const ELEMENT_PICKER_JS: &str = r##"
@@ -3442,7 +3555,24 @@ news.kr##.sponsored-card:has-text(광고):upward(2)
                 "open.spotify.com",
                 TYPE_MEDIA
             ),
+            BlockAction::SilentAudio
+        );
+        // Real DRM music stream uses XHR/Fetch, NOT `$media` -> must remain allowed!
+        assert_eq!(
+            eng2.evaluate_request(
+                "https://audio-fa.scdn.co/audio/abc123",
+                "open.spotify.com",
+                TYPE_XHR
+            ),
             BlockAction::Allow
+        );
+        assert_eq!(
+            eng2.evaluate_request(
+                "https://adstudio-assets.scdn.co/ad123.mp3",
+                "open.spotify.com",
+                TYPE_MEDIA
+            ),
+            BlockAction::SilentAudio
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -18,6 +18,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment6, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NavigationCompletedEventArgs2, ICoreWebView2NewWindowRequestedEventArgs,
     ICoreWebView2Profile2, ICoreWebView2Profile7, ICoreWebView2Settings2, ICoreWebView2Settings4,
+    ICoreWebView2Settings8,
     ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_2,
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8,
     COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
@@ -27,7 +28,18 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU,
-    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
@@ -320,8 +332,9 @@ fn sync_tab_early_scripts(
 
     if add_ad {
         let early_css_js = format!(
-            "if ((location.protocol === 'http:' || location.protocol === 'https:') && location.hostname !== 'cbrowser.example') {{ {} }}",
-            adblock::COSMETIC_ADBLOCK_SCRIPT
+            "if ((location.protocol === 'http:' || location.protocol === 'https:') && location.hostname !== 'cbrowser.example') {{ {}\n{} }}",
+            adblock::COSMETIC_ADBLOCK_SCRIPT,
+            adblock::SPOTIFY_ADBLOCK_EARLY_JS
         );
         let early_w = to_wide(&early_css_js);
         let app_c = Rc::clone(app);
@@ -731,7 +744,9 @@ pub fn init_environment(app: Rc<BrowserApp>) {
     let options = CoreWebView2EnvironmentOptions::default();
     if attempt < 2 || use_recovery_dir {
         unsafe {
-            options.set_additional_browser_arguments("--process-per-site".to_string());
+            options.set_additional_browser_arguments(
+                "--process-per-site --disable-features=msSmartScreenProtection --safebrowsing-disable-download-protection".to_string(),
+            );
             options.set_are_browser_extensions_enabled(true);
         }
     }
@@ -1478,6 +1493,12 @@ fn configure_content_webview(
                 let _ = s4.SetIsGeneralAutofillEnabled(autofill_en);
                 let _ = s4.SetIsPasswordAutosaveEnabled(pw_save_en);
             }
+            // Custom download manager (`args.SetHandled(true)`) hides Edge's built-in "Keep/Delete"
+            // SmartScreen prompt; disable hidden WebView2 reputation prompts so `.exe`/installer
+            // downloads never stall silently (OS Windows Defender real-time scan still protects files).
+            if let Ok(s8) = settings.cast::<ICoreWebView2Settings8>() {
+                let _ = s8.SetIsReputationCheckingRequired(false);
+            }
             if mobile {
                 if let Ok(s2) = settings.cast::<ICoreWebView2Settings2>() {
                     let ua_w = to_wide(MOBILE_USER_AGENT);
@@ -1584,6 +1605,15 @@ fn configure_content_webview(
                         continue_req();
                         return Ok(());
                     }
+                    // Never block explicit file download URLs (e.g., GitHub release assets, Google Drive export=download)
+                    let url_l_dl = req_url.to_ascii_lowercase();
+                    if url_l_dl.contains("response-content-disposition=attachment")
+                        || url_l_dl.contains("export=download")
+                        || url_l_dl.contains("download=1")
+                    {
+                        continue_req();
+                        return Ok(());
+                    }
 
                     // Never block top-level document navigation!
                     let res_type: u16 = match paused.resource_type.as_str() {
@@ -1638,23 +1668,40 @@ fn configure_content_webview(
                         return Ok(());
                     }
 
-                    if adblock::should_block_request(req_url, &page_host, res_type)
-                        == adblock::BlockAction::Allow
-                    {
-                        continue_req();
-                        return Ok(());
-                    }
-
-                    // Genuine network-layer `net::ERR_BLOCKED_BY_CLIENT`
-                    let fail_json =
-                        format!(r#"{{"requestId":{rid_json},"errorReason":"BlockedByClient"}}"#);
-                    let fail_w = to_wide(&fail_json);
-                    unsafe {
-                        let _ = wv_c.CallDevToolsProtocolMethod(
-                            w!("Fetch.failRequest"),
-                            PCWSTR(fail_w.as_ptr()),
-                            None,
-                        );
+                    let action = adblock::should_block_request(req_url, &page_host, res_type);
+                    match action {
+                        adblock::BlockAction::Allow => {
+                            continue_req();
+                            return Ok(());
+                        }
+                        adblock::BlockAction::SilentAudio => {
+                            let fulfill_json = format!(
+                                r#"{{"requestId":{rid_json},"responseCode":200,"responseHeaders":[{{"name":"Content-Type","value":"audio/mpeg"}},{{"name":"Access-Control-Allow-Origin","value":"*"}},{{"name":"Cache-Control","value":"no-store"}}],"body":"{}"}}"#,
+                                adblock::SILENT_MP3_BASE64
+                            );
+                            let fulfill_w = to_wide(&fulfill_json);
+                            unsafe {
+                                let _ = wv_c.CallDevToolsProtocolMethod(
+                                    w!("Fetch.fulfillRequest"),
+                                    PCWSTR(fulfill_w.as_ptr()),
+                                    None,
+                                );
+                            }
+                        }
+                        adblock::BlockAction::Block => {
+                            // Genuine network-layer `net::ERR_BLOCKED_BY_CLIENT`
+                            let fail_json = format!(
+                                r#"{{"requestId":{rid_json},"errorReason":"BlockedByClient"}}"#
+                            );
+                            let fail_w = to_wide(&fail_json);
+                            unsafe {
+                                let _ = wv_c.CallDevToolsProtocolMethod(
+                                    w!("Fetch.failRequest"),
+                                    PCWSTR(fail_w.as_ptr()),
+                                    None,
+                                );
+                            }
+                        }
                     }
 
                     let should_push = {
@@ -4111,6 +4158,155 @@ fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::Pat
     candidate
 }
 
+fn sync_dl_operation_state(
+    app_s: &Rc<BrowserApp>,
+    id_s: &str,
+    op: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+) {
+    let mut state_val = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+    let mut rec: i64 = 0;
+    let mut tot: i64 = 0;
+    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON(0);
+    let mut can_resume = windows::Win32::Foundation::BOOL(0);
+    let mut path_raw = PWSTR::null();
+    unsafe {
+        let _ = op.State(&mut state_val);
+        let _ = op.BytesReceived(&mut rec);
+        let _ = op.TotalBytesToReceive(&mut tot);
+        let _ = op.InterruptReason(&mut reason);
+        let _ = op.CanResume(&mut can_resume);
+        let _ = op.ResultFilePath(&mut path_raw);
+    }
+    let op_path = take_pwstr(path_raw);
+    let is_paused = state_val == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+        && reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED;
+    let new_state = if state_val == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+        "completed"
+    } else if is_paused || state_val == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+        "in_progress"
+    } else {
+        "interrupted"
+    };
+    let reason_label = if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+    {
+        "네트워크 연결 끊김"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT {
+        "네트워크 시간 초과"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN
+    {
+        "서버 오류"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED {
+        "저장 폴더 권한 오류"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
+        "디스크 공간 부족"
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
+    {
+        "보안 검사 차단"
+    } else {
+        "중단됨"
+    };
+    let mut completed_info: Option<(String, String, u64)> = None;
+    let mut changed = false;
+    let has_active;
+    {
+        let mut st = app_s.state.borrow_mut();
+        let mut fname = String::new();
+        let mut spath = String::new();
+        let mut tbytes = 0u64;
+        if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id_s) {
+            let prev_state = d.state.clone();
+            let prev_paused = d.paused;
+            d.received_bytes = rec.max(0) as u64;
+            if tot > 0 {
+                d.total_bytes = tot as u64;
+            }
+            if !op_path.is_empty() && d.save_path != op_path {
+                d.save_path = op_path;
+            }
+            if d.state != "cancelled" {
+                d.state = new_state.to_string();
+            }
+            d.paused = is_paused && d.state == "in_progress";
+            if d.paused || new_state != "in_progress" {
+                d.speed_bps = 0;
+            }
+            changed = d.state != prev_state || d.paused != prev_paused;
+            fname = d.filename.clone();
+            spath = d.save_path.clone();
+            tbytes = d.total_bytes.max(d.received_bytes);
+        }
+        if changed && new_state != "in_progress" {
+            if new_state == "completed" || !can_resume.as_bool() {
+                st.active_downloads.remove(id_s);
+            }
+            if new_state == "completed" {
+                st.set_toast(format!("다운로드 완료: {fname}"), "success");
+                if !spath.is_empty() {
+                    completed_info = Some((fname, spath, tbytes));
+                }
+            } else {
+                st.set_toast(
+                    format!("다운로드 실패 ({reason_label}): {fname}"),
+                    "warn",
+                );
+            }
+            st.storage.save_downloads();
+        }
+        has_active = !st.active_downloads.is_empty();
+    }
+    if !has_active {
+        let hwnd = app_s.hwnd.get();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    hwnd,
+                    crate::window::TIMER_DL_POLL,
+                );
+            }
+        }
+    }
+    if changed {
+        push_ui_state(app_s);
+        broadcast_internal_pages(app_s);
+        refresh_downloads_popup_if_open(app_s);
+        if let Some((fname, spath, tbytes)) = completed_info {
+            open_download_complete_banner(app_s, &fname, &spath, tbytes);
+        }
+    }
+}
+
+pub fn poll_active_downloads(app: &Rc<BrowserApp>) {
+    let entries: Vec<(
+        String,
+        webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+    )> = app
+        .state
+        .borrow()
+        .active_downloads
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if entries.is_empty() {
+        let hwnd = app.hwnd.get();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    hwnd,
+                    crate::window::TIMER_DL_POLL,
+                );
+            }
+        }
+        return;
+    }
+    for (id, op) in entries {
+        sync_dl_operation_state(app, &id, &op);
+    }
+}
+
 fn register_download_operation(
     app: &Rc<BrowserApp>,
     args: &ICoreWebView2DownloadStartingEventArgs,
@@ -4216,71 +4412,14 @@ fn register_download_operation(
         }
     }
 
-    // Completion/cancel state listener
+    // Completion/cancel/error state listener
     {
         let app_s = Rc::clone(app);
         let id_s = dl_id.clone();
         let mut tok_s = EventRegistrationToken::default();
         let h_state = StateChangedEventHandler::create(Box::new(move |op_opt, _| {
             if let Some(op) = op_opt {
-                let mut state_val = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
-                let mut rec: i64 = 0;
-                let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON(0);
-                let mut can_resume = windows::Win32::Foundation::BOOL(0);
-                unsafe {
-                    let _ = op.State(&mut state_val);
-                    let _ = op.BytesReceived(&mut rec);
-                    let _ = op.InterruptReason(&mut reason);
-                    let _ = op.CanResume(&mut can_resume);
-                }
-                let is_paused = state_val == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
-                    && (reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
-                        || can_resume.as_bool());
-                let new_state = if state_val == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                    "completed"
-                } else if is_paused || state_val == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-                    "in_progress"
-                } else {
-                    "interrupted"
-                };
-                let mut completed_info: Option<(String, String, u64)> = None;
-                {
-                    let mut st = app_s.state.borrow_mut();
-                    let mut fname = String::new();
-                    let mut spath = String::new();
-                    let mut tbytes = 0u64;
-                    if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id_s) {
-                        d.received_bytes = rec.max(0) as u64;
-                        if d.state != "cancelled" {
-                            d.state = new_state.to_string();
-                        }
-                        d.paused = is_paused && d.state == "in_progress";
-                        if d.paused || new_state != "in_progress" {
-                            d.speed_bps = 0;
-                        }
-                        fname = d.filename.clone();
-                        spath = d.save_path.clone();
-                        tbytes = d.total_bytes.max(d.received_bytes);
-                    }
-                    if new_state != "in_progress" {
-                        st.active_downloads.remove(&id_s);
-                        if new_state == "completed" {
-                            st.set_toast(format!("다운로드 완료: {fname}"), "success");
-                            if !spath.is_empty() {
-                                completed_info = Some((fname, spath, tbytes));
-                            }
-                        } else {
-                            st.set_toast(format!("다운로드 중단됨: {fname}"), "warn");
-                        }
-                        st.storage.save_downloads();
-                    }
-                }
-                push_ui_state(&app_s);
-                broadcast_internal_pages(&app_s);
-                refresh_downloads_popup_if_open(&app_s);
-                if let Some((fname, spath, tbytes)) = completed_info {
-                    open_download_complete_banner(&app_s, &fname, &spath, tbytes);
-                }
+                sync_dl_operation_state(&app_s, &id_s, &op);
             }
             Ok(())
         }));
@@ -4288,6 +4427,20 @@ fn register_download_operation(
             let _ = op.add_StateChanged(&h_state, &mut tok_s);
         }
     }
+    // Start periodic watchdog poll while active downloads exist (safety net if an event is missed)
+    let hwnd = app.hwnd.get();
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                hwnd,
+                crate::window::TIMER_DL_POLL,
+                1000,
+                None,
+            );
+        }
+    }
+    // Sync immediately in case the download already completed/interrupted before add_StateChanged attached!
+    sync_dl_operation_state(app, &dl_id, &op);
 }
 
 pub fn reload_active(app: &Rc<BrowserApp>) {
@@ -9519,6 +9672,7 @@ fn resume_download(app: &Rc<BrowserApp>, id: &str) {
         if unsafe { op.Resume() }.is_ok() {
             let mut st = app.state.borrow_mut();
             if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
+                d.state = "in_progress".to_string();
                 d.paused = false;
             }
             st.set_toast("다운로드를 재개했습니다", "success");
@@ -9526,6 +9680,20 @@ fn resume_download(app: &Rc<BrowserApp>, id: &str) {
         push_ui_state(app);
         broadcast_internal_pages(app);
         refresh_downloads_popup_if_open(app);
+    } else {
+        let retry_url = app
+            .state
+            .borrow()
+            .storage
+            .downloads
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.url.clone())
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        if let Some(url) = retry_url {
+            app.hide_popup();
+            create_tab(app, &url, "다운로드", false, false, false);
+        }
     }
 }
 

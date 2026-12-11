@@ -542,6 +542,7 @@ pub const TIMER_UI_PUSH: usize = 1002;
 pub const TIMER_CLOSE_FINISH: usize = 1003;
 pub const TIMER_DL_BANNER: usize = 1004;
 pub const TIMER_ENV_RETRY: usize = 1005;
+pub const TIMER_DL_POLL: usize = 1006;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
 pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 2;
 pub const WM_APP_TRANSLATE_RESULT: u32 = WM_APP + 3;
@@ -1622,6 +1623,7 @@ impl BrowserApp {
                 let _ = KillTimer(main_hwnd, TIMER_UI_PUSH);
                 let _ = KillTimer(main_hwnd, TIMER_DL_BANNER);
                 let _ = KillTimer(main_hwnd, TIMER_ENV_RETRY);
+                let _ = KillTimer(main_hwnd, TIMER_DL_POLL);
                 let _ = ShowWindow(main_hwnd, SW_HIDE);
             }
         }
@@ -2538,6 +2540,8 @@ unsafe extern "system" fn main_wnd_proc(
                 if !app.closing.get() && app.env.borrow().is_none() {
                     webview::init_environment(Rc::clone(&app));
                 }
+            } else if wparam.0 == TIMER_DL_POLL {
+                webview::poll_active_downloads(&app);
             }
             LRESULT(0)
         }

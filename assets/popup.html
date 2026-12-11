@@ -1054,6 +1054,11 @@ function renderDownloads(dls) {
       b1.className = 'mini-btn'; b1.textContent = '취소';
       b1.onclick = () => send('download_cancel', { id: d.id });
       acts.append(bp, b1);
+    } else if (d.state === 'interrupted') {
+      const br = document.createElement('button');
+      br.className = 'mini-btn'; br.textContent = '다시 시도';
+      br.onclick = () => send('download_resume', { id: d.id });
+      acts.append(br);
     }
     root.appendChild(c);
   }
