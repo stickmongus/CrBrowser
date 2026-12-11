@@ -2312,7 +2312,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.9.2 (최신 · 6중 필터 확장 — Fanboy CookieList · 제3자 교차 추적 차단 · 텔레메트리/CMP 강화)</h2>
+        <h2>v2.9.3 (최신 · $generichide 네트워크 해제 버그 수정 &amp; Spotify 웹 광고 차단 지원)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b><code>$generichide</code>·<code>$elemhide</code> 파싱 버그 수정 (157개 주요 사이트)</b>: EasyList의 <code>@@||site^$generichide</code> 규칙이 <code>$document</code>(네트워크 전체 예외)로 처리되어 <code>open.spotify.com</code>·<code>amazon.com</code>·<code>bing.com</code> 등 157개 사이트에서 네트워크 광고 차단이 꺼지던 문제를 수정해 범용 CSS만 정확히 분리 예외 처리<br>
+          • <b>Spotify 웹 플레이어(<code>open.spotify.com</code>) 전용 광고 차단 보강</b>: <code>spclient</code>의 <code>/ads/</code>·<code>/ad-logic/</code> 광고 API 및 배너 슬롯만 정밀 차단하면서 음악 스트리밍·로그인·Widevine DRM 재생은 완벽 보존
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.9.2 (6중 필터 확장 — Fanboy CookieList · 제3자 교차 추적 차단 · 텔레메트리/CMP 강화)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>6번째 필터 리스트(Fanboy's Cookie Monster / 폴백 AdGuard Cookie Notices) 추가</b>: 쿠키 동의 팝업(CMP) 스크립트·트래커를 네트워크 및 코스메틱 단계에서 함께 차단<br>
           • <b>제3자 전용(<code>$third-party</code>) 교차 사이트 추적 차단 규칙 추가</b>: YouTube·Instagram·Facebook·Pinterest 본 사이트 동작은 100% 보존하면서 타 사이트에 삽입된 교차 추적 요청만 정밀 차단<br>

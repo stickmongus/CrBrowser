@@ -642,6 +642,9 @@ const PROTECTED_ROOT_DOMAINS: &[&str] = &[
     "notion.so",
     "chzzk.naver.com",
     "sooplive.co.kr",
+    "spotify.com",
+    "scdn.co",
+    "spotifycdn.com",
     "localhost",
 ];
 
@@ -823,6 +826,16 @@ const BUILTIN_SITE_COSMETIC: &[(&str, &[&str])] = &[
         "twitter.com",
         &[
             "[data-testid=\"placementTracking\"]",
+        ],
+    ),
+    (
+        "spotify.com",
+        &[
+            "[data-testid=\"ad-slot\"]",
+            "[data-testid=\"leaderboard-ad\"]",
+            "[data-testid=\"billboard-ad\"]",
+            "[data-testid=\"hpto-parent-container\"]",
+            "[data-testid=\"audio-ad-container\"]",
         ],
     ),
     (
@@ -1018,6 +1031,10 @@ struct AdblockEngine {
     pattern_allow_index: HashMap<String, Vec<u32>>,
     /// Global `$document` exceptions (`@@||site.com^$document`).
     document_exceptions: HashSet<String>,
+    /// Hosts where only generic `##` cosmetic rules are skipped (`@@||site.com^$generichide`).
+    generichide_hosts: HashSet<String>,
+    /// Hosts where all cosmetic hiding is skipped (`@@||site.com^$elemhide`).
+    elemhide_hosts: HashSet<String>,
 
     /// Generic cosmetic selectors (`##selector`), pre-filtered & prioritized.
     generic_cosmetic: Vec<String>,
@@ -1402,12 +1419,31 @@ impl AdblockEngine {
                 });
             }
         }
+        // Built-in Spotify Web Player ad API path rules (blocks audio/banner ads on all regional spclient subdomains
+        // without touching music streams, DRM, or login)
+        for sp_path in ["/ads/", "/ad-logic/"] {
+            domain_block_rules
+                .entry("spotify.com".to_string())
+                .or_default()
+                .push(NetRule {
+                    pattern: sp_path.to_string(),
+                    anchor_start: true,
+                    anchor_end: false,
+                    types: TYPE_ALL,
+                    third_party: None,
+                    include_domains: Vec::new(),
+                    exclude_domains: Vec::new(),
+                    important: false,
+                });
+        }
         let mut domain_allow_rules: HashMap<String, Vec<NetRule>> = HashMap::new();
         let mut pattern_block_pool: Vec<NetRule> = Vec::new();
         let mut pattern_block_index: HashMap<String, Vec<u32>> = HashMap::new();
         let mut pattern_allow_pool: Vec<NetRule> = Vec::new();
         let mut pattern_allow_index: HashMap<String, Vec<u32>> = HashMap::new();
         let mut document_exceptions: HashSet<String> = HashSet::new();
+        let mut generichide_hosts: HashSet<String> = HashSet::new();
+        let mut elemhide_hosts: HashSet<String> = HashSet::new();
 
         // Seed built-in URL fragments into pattern index
         for &frag in BLOCKED_URL_FRAGMENTS {
@@ -1485,6 +1521,12 @@ impl AdblockEngine {
             }
             for d in parsed.document_exceptions {
                 document_exceptions.insert(d);
+            }
+            for d in parsed.generichide_hosts {
+                generichide_hosts.insert(d);
+            }
+            for d in parsed.elemhide_hosts {
+                elemhide_hosts.insert(d);
             }
             if let Some(gvec) = target_generic {
                 gvec.extend(parsed.generic_cosmetic);
@@ -1656,6 +1698,8 @@ impl AdblockEngine {
             pattern_allow_pool,
             pattern_allow_index,
             document_exceptions,
+            generichide_hosts,
+            elemhide_hosts,
             generic_cosmetic,
             cosmetic_exceptions_by_host,
             cosmetic_by_host,
@@ -1915,6 +1959,8 @@ struct ParsedFilterList {
     pattern_block_rules: Vec<NetRule>,
     pattern_allow_rules: Vec<NetRule>,
     document_exceptions: Vec<String>,
+    generichide_hosts: Vec<String>,
+    elemhide_hosts: Vec<String>,
     generic_cosmetic: Vec<String>,
     cosmetic_by_host: HashMap<String, Vec<String>>,
     cosmetic_exceptions: HashMap<String, Vec<String>>,
@@ -2040,6 +2086,8 @@ struct ParsedModifiers {
     exclude_domains: Vec<String>,
     important: bool,
     is_document_only: bool,
+    is_generichide: bool,
+    is_elemhide: bool,
 }
 
 fn parse_modifiers(opts_str: &str, is_exception: bool) -> Option<ParsedModifiers> {
@@ -2050,6 +2098,8 @@ fn parse_modifiers(opts_str: &str, is_exception: bool) -> Option<ParsedModifiers
     let mut exclude_domains: Vec<String> = Vec::new();
     let mut important = false;
     let mut has_document = false;
+    let mut has_generichide = false;
+    let mut has_elemhide = false;
 
     for raw in opts_str.split(',') {
         let opt = raw.trim();
@@ -2088,13 +2138,22 @@ fn parse_modifiers(opts_str: &str, is_exception: bool) -> Option<ParsedModifiers
                     return None;
                 }
             }
-            "elemhide" | "ehide" | "generichide" | "ghide" | "specifichide" | "shide"
-            | "genericblock" => {
+            "generichide" | "ghide" => {
                 if is_exception {
-                    has_document = true;
+                    has_generichide = true;
                 } else {
                     return None;
                 }
+            }
+            "elemhide" | "ehide" => {
+                if is_exception {
+                    has_elemhide = true;
+                } else {
+                    return None;
+                }
+            }
+            "specifichide" | "shide" | "genericblock" => {
+                return None;
             }
             "badfilter" | "popup" | "popunder" | "strict1p" | "strict3p" | "inline-script"
             | "inline-font" | "webrtc" | "empty" | "mp4" | "noop" => {
@@ -2138,7 +2197,9 @@ fn parse_modifiers(opts_str: &str, is_exception: bool) -> Option<ParsedModifiers
         TYPE_ALL & !neg_types
     };
     let is_document_only = has_document && pos_types == 0 && neg_types == 0;
-    if types == 0 && !is_document_only {
+    let is_generichide = has_generichide && !has_document && pos_types == 0 && neg_types == 0;
+    let is_elemhide = has_elemhide && !has_document && pos_types == 0 && neg_types == 0;
+    if types == 0 && !is_document_only && !is_generichide && !is_elemhide {
         return None;
     }
 
@@ -2149,6 +2210,8 @@ fn parse_modifiers(opts_str: &str, is_exception: bool) -> Option<ParsedModifiers
         exclude_domains,
         important,
         is_document_only,
+        is_generichide,
+        is_elemhide,
     })
 }
 
@@ -2172,6 +2235,8 @@ fn parse_abp_filter_list(text: &str) -> ParsedFilterList {
         pattern_block_rules: Vec::new(),
         pattern_allow_rules: Vec::new(),
         document_exceptions: Vec::new(),
+        generichide_hosts: Vec::new(),
+        elemhide_hosts: Vec::new(),
         generic_cosmetic: Vec::new(),
         cosmetic_by_host: HashMap::new(),
         cosmetic_exceptions: HashMap::new(),
@@ -2327,6 +2392,8 @@ fn parse_abp_filter_list(text: &str) -> ParsedFilterList {
                 exclude_domains: Vec::new(),
                 important: false,
                 is_document_only: false,
+                is_generichide: false,
+                is_elemhide: false,
             },
         };
 
@@ -2343,10 +2410,23 @@ fn parse_abp_filter_list(text: &str) -> ParsedFilterList {
             }
             let rest = &after_anchor[split_idx..];
 
-            // Handle `@@||site.com^$document`
-            if is_exception && mods.is_document_only && (rest.is_empty() || rest == "^") {
-                out.document_exceptions.push(dom);
-                out.accepted_count += 1;
+            // Handle `@@||site.com^$document`, `$generichide`, and `$elemhide` properly
+            if is_exception && (rest.is_empty() || rest == "^") {
+                if mods.is_document_only {
+                    out.document_exceptions.push(dom);
+                    out.accepted_count += 1;
+                    continue;
+                }
+                if mods.is_generichide {
+                    out.generichide_hosts.push(dom);
+                    continue;
+                }
+                if mods.is_elemhide {
+                    out.elemhide_hosts.push(dom);
+                    continue;
+                }
+            }
+            if mods.is_generichide || mods.is_elemhide {
                 continue;
             }
 
@@ -2411,7 +2491,7 @@ fn parse_abp_filter_list(text: &str) -> ParsedFilterList {
         }
 
         // 3b. Generic URL pattern rule (`/pagead/*`, `_ad_300x250.`, `|https://...`)
-        if mods.is_document_only {
+        if mods.is_document_only || mods.is_generichide || mods.is_elemhide {
             continue;
         }
         let mut p = pat_raw.to_ascii_lowercase();
@@ -2785,6 +2865,14 @@ pub fn cosmetic_script_for_host(host: &str, custom_cosmetic: &[String]) -> Strin
     }
 
     if let Ok(guard) = engine_lock().read() {
+        let skip_all_cosmetic = !h.is_empty()
+            && !guard.elemhide_hosts.is_empty()
+            && is_domain_allowed(&h, &guard.elemhide_hosts);
+        let skip_generic_cosmetic = skip_all_cosmetic
+            || (!h.is_empty()
+                && !guard.generichide_hosts.is_empty()
+                && is_domain_allowed(&h, &guard.generichide_hosts));
+
         // Collect per-host cosmetic exceptions across host suffixes
         let mut host_ex: HashSet<&str> = HashSet::new();
         for cand in &candidates {
@@ -2795,26 +2883,30 @@ pub fn cosmetic_script_for_host(host: &str, custom_cosmetic: &[String]) -> Strin
             }
         }
 
-        // 1. Generic cosmetic selectors (minus host exceptions)
-        for s in &guard.generic_cosmetic {
-            if !host_ex.contains(s.as_str()) && seen.insert(s.clone()) {
-                selectors.push(s.clone());
+        // 1. Generic cosmetic selectors (skipped on `$generichide` / `$elemhide` hosts)
+        if !skip_generic_cosmetic {
+            for s in &guard.generic_cosmetic {
+                if !host_ex.contains(s.as_str()) && seen.insert(s.clone()) {
+                    selectors.push(s.clone());
+                }
             }
         }
 
-        // 2. Host-specific cosmetic & procedural rules
-        for cand in &candidates {
-            if let Some(sels) = guard.cosmetic_by_host.get(*cand) {
-                for s in sels {
-                    if !host_ex.contains(s.as_str()) && seen.insert(s.clone()) {
-                        selectors.push(s.clone());
+        // 2. Host-specific cosmetic & procedural rules (skipped only on `$elemhide` hosts)
+        if !skip_all_cosmetic {
+            for cand in &candidates {
+                if let Some(sels) = guard.cosmetic_by_host.get(*cand) {
+                    for s in sels {
+                        if !host_ex.contains(s.as_str()) && seen.insert(s.clone()) {
+                            selectors.push(s.clone());
+                        }
                     }
                 }
-            }
-            if let Some(prs) = guard.procedural_by_host.get(*cand) {
-                for p in prs {
-                    if procedural.len() < MAX_HOST_PROCEDURAL {
-                        procedural.push(p.clone());
+                if let Some(prs) = guard.procedural_by_host.get(*cand) {
+                    for p in prs {
+                        if procedural.len() < MAX_HOST_PROCEDURAL {
+                            procedural.push(p.clone());
+                        }
                     }
                 }
             }
@@ -3310,6 +3402,48 @@ news.kr##.sponsored-card:has-text(광고):upward(2)
             .get("whitelist.kr")
             .is_some_and(|s| s.contains(".promo-strip")));
         assert_eq!(eng.procedural_by_host.get("news.kr").map(Vec::len), Some(1));
+
+        // 10. `$generichide` must NOT disable network blocking (e.g. open.spotify.com)
+        fs::write(
+            dir.join("easylist.txt"),
+            format!("{rules}\n@@||open.spotify.com^$generichide\n"),
+        )
+        .unwrap();
+        let eng2 = AdblockEngine::build(Some(&dir), &[], &[]);
+        assert!(eng2.generichide_hosts.contains("open.spotify.com"));
+        assert!(!eng2.document_exceptions.contains("open.spotify.com"));
+        assert_eq!(
+            eng2.evaluate_request(
+                "https://spclient.wg.spotify.com/ads/v2/config",
+                "open.spotify.com",
+                TYPE_XHR
+            ),
+            BlockAction::Block
+        );
+        assert_eq!(
+            eng2.evaluate_request(
+                "https://gae2-spclient.spotify.com/ad-logic/state/config",
+                "open.spotify.com",
+                TYPE_XHR
+            ),
+            BlockAction::Block
+        );
+        assert_eq!(
+            eng2.evaluate_request(
+                "https://spclient.wg.spotify.com/metadata/4/track/123",
+                "open.spotify.com",
+                TYPE_XHR
+            ),
+            BlockAction::Allow
+        );
+        assert_eq!(
+            eng2.evaluate_request(
+                "https://audio-fa.scdn.co/audio/abc123",
+                "open.spotify.com",
+                TYPE_MEDIA
+            ),
+            BlockAction::Allow
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
