@@ -220,6 +220,8 @@ pub struct DownloadRecord {
     pub speed_bps: u64,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default)]
+    pub needs_confirm: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,7 +419,11 @@ impl Storage {
             if d.state == "in_progress" {
                 d.state = "interrupted".to_string();
                 d.paused = false;
+                d.needs_confirm = false;
                 d.speed_bps = 0;
+                fixed_stale_downloads = true;
+            } else if d.needs_confirm {
+                d.needs_confirm = false;
                 fixed_stale_downloads = true;
             }
         }

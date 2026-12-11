@@ -230,9 +230,20 @@
     background: rgba(255,255,255,0.04); border: 1px solid var(--border);
   }
   .dl-name { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .dl-meta { font-size: 11px; color: var(--muted); margin: 3px 0 6px; display: flex; justify-content: space-between; }
-  .bar-bg { height: 4px; border-radius: 99px; background: rgba(255,255,255,0.1); overflow: hidden; margin-bottom: 6px; }
-  .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; }
+  .dl-meta { font-size: 11px; color: var(--muted); margin: 3px 0 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .dl-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .dl-size { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .bar-bg { height: 4px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; margin-bottom: 6px; }
+  [data-theme="light"] .bar-bg { background: rgba(15,23,42,0.12); }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width .24s linear; }
+  .bar-fill.warn { background: #f59e0b; }
+  .bar-fill.indeterminate { width: 38% !important; transition: none; animation: dl-indet 1.2s ease-in-out infinite; }
+  @keyframes dl-indet {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(270%); }
+  }
+  .mini-btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+  .mini-btn.primary:hover { filter: brightness(1.08); }
   .dl-actions { display: flex; gap: 6px; }
   .empty { padding: 26px 12px; text-align: center; color: var(--muted); font-size: 12.5px; }
 
@@ -997,7 +1008,77 @@ function renderShield(s) {
   }
 }
 
+function fmtDlEta(rem, bps) {
+  if (!bps || bps < 1024 || !rem || rem <= 0) return '';
+  const sec = Math.max(1, Math.round(rem / bps));
+  if (sec < 60) return `약 ${sec}초 남음`;
+  const m = Math.floor(sec / 60), s = sec % 60;
+  if (m < 60) return s > 0 ? `약 ${m}분 ${s}초 남음` : `약 ${m}분 남음`;
+  const h = Math.floor(m / 60), rm = m % 60;
+  return rm > 0 ? `약 ${h}시간 ${rm}분 남음` : `약 ${h}시간 남음`;
+}
+
+function formatDownloadMeta(d) {
+  const hasTot = d.total_bytes > 0;
+  const isFull = hasTot && d.received_bytes >= d.total_bytes;
+  const pct = hasTot
+    ? (d.state === 'completed' || isFull ? 100 : Math.min(99, Math.floor((d.received_bytes / d.total_bytes) * 100)))
+    : null;
+  const spd = d.speed_bps > 0 ? `${fmtBytes(d.speed_bps)}/s` : '';
+  const eta = hasTot && !isFull ? fmtDlEta(d.total_bytes - d.received_bytes, d.speed_bps) : '';
+  let statusText;
+  if (d.state === 'completed') {
+    statusText = '완료됨';
+  } else if (d.state === 'cancelled') {
+    statusText = '취소됨';
+  } else if (d.state === 'in_progress') {
+    if (d.needs_confirm) {
+      statusText = '보안 확인 필요';
+    } else if (d.paused) {
+      statusText = pct !== null ? `${pct}% · 일시정지됨` : '일시정지됨';
+    } else if (isFull) {
+      statusText = '마무리 중...';
+    } else if (pct !== null) {
+      const extra = [spd, eta].filter(Boolean).join(' · ');
+      statusText = `${pct}%${extra ? ' · ' + extra : ''}`;
+    } else {
+      statusText = spd ? `다운로드 중 · ${spd}` : '다운로드 중...';
+    }
+  } else {
+    statusText = '중단됨';
+  }
+  const sizeText = hasTot
+    ? `${fmtBytes(Math.min(d.received_bytes, d.total_bytes))} / ${fmtBytes(d.total_bytes)}`
+    : fmtBytes(d.received_bytes);
+  return { pct, isIndet: d.state === 'in_progress' && !d.paused && !d.needs_confirm && pct === null, statusText, sizeText };
+}
+
 function renderDownloads(dls) {
+  const list = dls || [];
+  const sig = list.map(d => `${d.id}:${d.state}:${d.paused ? 1 : 0}:${d.needs_confirm ? 1 : 0}`).join('|');
+
+  // Patch live progress/speed/bar in place without rebuilding DOM (prevents flicker & dropped clicks!)
+  if (root.dataset.dlSig === sig && root.dataset.dlMode === 'downloads') {
+    for (const d of list) {
+      const card = root.querySelector(`.dl-card[data-dl-id="${CSS.escape(d.id)}"]`);
+      if (!card) continue;
+      const m = formatDownloadMeta(d);
+      const stEl = card.querySelector('.dl-status');
+      const szEl = card.querySelector('.dl-size');
+      if (stEl) stEl.textContent = m.statusText;
+      if (szEl) szEl.textContent = m.sizeText;
+      const fill = card.querySelector('.bar-fill');
+      if (fill) {
+        fill.classList.toggle('indeterminate', m.isIndet);
+        fill.classList.toggle('warn', !!d.needs_confirm);
+        fill.style.width = m.isIndet ? '' : `${m.pct ?? 0}%`;
+      }
+    }
+    return;
+  }
+
+  root.dataset.dlMode = 'downloads';
+  root.dataset.dlSig = sig;
   root.innerHTML = '';
   const head = document.createElement('div');
   head.className = 'card-head';
@@ -1005,7 +1086,7 @@ function renderDownloads(dls) {
   root.appendChild(head);
   head.querySelector('#all-dl').onclick = () => send('open_downloads');
 
-  if (!dls || dls.length === 0) {
+  if (list.length === 0) {
     const em = document.createElement('div');
     em.className = 'empty';
     em.textContent = '아직 다운로드 기록이 없습니다.';
@@ -1013,27 +1094,17 @@ function renderDownloads(dls) {
     return;
   }
 
-  for (const d of dls) {
-    const pct = d.total_bytes > 0 ? Math.min(100, Math.round((d.received_bytes / d.total_bytes) * 100)) : 0;
-    const fmtEta = (rem, bps) => {
-      if (!bps || bps < 1024 || !rem) return '';
-      const sec = Math.max(1, Math.round(rem / bps));
-      if (sec < 60) return `약 ${sec}초 남음`;
-      const m = Math.floor(sec / 60), s = sec % 60;
-      return `약 ${m}분 ${s}초 남음`;
-    };
-    const spd = d.speed_bps > 0 ? `${fmtBytes(d.speed_bps)}/s` : '';
-    const eta = d.total_bytes > d.received_bytes ? fmtEta(d.total_bytes - d.received_bytes, d.speed_bps) : '';
-    const progExtra = d.paused ? '일시정지됨' : [spd, eta].filter(Boolean).join(' · ');
-    const statusText = d.state === 'completed' ? '완료됨'
-      : d.state === 'in_progress' ? `${pct}%${progExtra ? ' · ' + progExtra : ''}`
-      : d.state === 'cancelled' ? '취소됨' : '중단됨';
+  for (const d of list) {
+    const m = formatDownloadMeta(d);
     const c = document.createElement('div');
     c.className = 'dl-card';
+    c.dataset.dlId = d.id;
+    const barCls = `bar-fill${m.isIndet ? ' indeterminate' : ''}${d.needs_confirm ? ' warn' : ''}`;
+    const barStyle = m.isIndet ? '' : ` style="width:${m.pct ?? 0}%"`;
     c.innerHTML = `
       <div class="dl-name" title="${esc(d.filename)}">${esc(d.filename)}</div>
-      <div class="dl-meta"><span>${esc(statusText)}</span><span>${fmtBytes(d.received_bytes)}${d.total_bytes ? ' / ' + fmtBytes(d.total_bytes) : ''}</span></div>
-      ${d.state === 'in_progress' ? `<div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div>` : ''}
+      <div class="dl-meta"><span class="dl-status">${esc(m.statusText)}</span><span class="dl-size">${esc(m.sizeText)}</span></div>
+      ${d.state === 'in_progress' ? `<div class="bar-bg"><div class="${barCls}"${barStyle}></div></div>` : ''}
       <div class="dl-actions"></div>
     `;
     const acts = c.querySelector('.dl-actions');
@@ -1046,14 +1117,24 @@ function renderDownloads(dls) {
       b2.onclick = () => send('download_reveal', { path: d.save_path });
       acts.append(b1, b2);
     } else if (d.state === 'in_progress') {
-      const bp = document.createElement('button');
-      bp.className = 'mini-btn';
-      bp.textContent = d.paused ? '재개' : '일시정지';
-      bp.onclick = () => send(d.paused ? 'download_resume' : 'download_pause', { id: d.id });
-      const b1 = document.createElement('button');
-      b1.className = 'mini-btn'; b1.textContent = '취소';
-      b1.onclick = () => send('download_cancel', { id: d.id });
-      acts.append(bp, b1);
+      if (d.needs_confirm) {
+        const bc = document.createElement('button');
+        bc.className = 'mini-btn primary'; bc.textContent = '보안 확인';
+        bc.onclick = () => send('download_confirm_dialog', { id: d.id });
+        const b1 = document.createElement('button');
+        b1.className = 'mini-btn'; b1.textContent = '취소';
+        b1.onclick = () => send('download_cancel', { id: d.id });
+        acts.append(bc, b1);
+      } else {
+        const bp = document.createElement('button');
+        bp.className = 'mini-btn';
+        bp.textContent = d.paused ? '재개' : '일시정지';
+        bp.onclick = () => send(d.paused ? 'download_resume' : 'download_pause', { id: d.id });
+        const b1 = document.createElement('button');
+        b1.className = 'mini-btn'; b1.textContent = '취소';
+        b1.onclick = () => send('download_cancel', { id: d.id });
+        acts.append(bp, b1);
+      }
     } else if (d.state === 'interrupted') {
       const br = document.createElement('button');
       br.className = 'mini-btn'; br.textContent = '다시 시도';
@@ -1101,13 +1182,29 @@ function renderMarkdown(md) {
 }
 
 function renderUpdate(d) {
-  root.innerHTML = '';
-  const wrap = document.createElement('div');
-  wrap.className = 'upd-wrap';
   const pct = Number(d.progress_pct || 0);
   const sizeText = d.total_bytes > 0
     ? `${fmtBytes(d.received_bytes)} / ${fmtBytes(d.total_bytes)}`
     : (d.received_bytes > 0 ? fmtBytes(d.received_bytes) : '연결 중...');
+  const updSig = `${d.latest_version}:${d.downloading ? 1 : 0}:${d.error || ''}`;
+  if (root.dataset.dlMode === 'update' && root.dataset.dlSig === updSig && d.downloading) {
+    const lbl = root.querySelector('#upd-prog-lbl');
+    const sz = root.querySelector('#upd-prog-sz');
+    const fill = root.querySelector('#upd-prog-fill');
+    if (lbl) lbl.textContent = d.total_bytes > 0 ? `업데이트 다운로드 중... (${pct}%)` : '업데이트 다운로드 중...';
+    if (sz) sz.textContent = sizeText;
+    if (fill) {
+      const indet = !(d.total_bytes > 0);
+      fill.classList.toggle('indeterminate', indet);
+      fill.style.width = indet ? '' : `${pct}%`;
+    }
+    return;
+  }
+  root.dataset.dlMode = 'update';
+  root.dataset.dlSig = updSig;
+  root.innerHTML = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'upd-wrap';
 
   wrap.innerHTML = `
     <div class="upd-head">
@@ -1125,10 +1222,10 @@ function renderUpdate(d) {
     ${d.downloading ? `
       <div class="upd-prog-box">
         <div class="upd-prog-meta">
-          <span>업데이트 다운로드 중... (${pct}%)</span>
-          <span style="color:var(--muted)">${esc(sizeText)}</span>
+          <span id="upd-prog-lbl">${d.total_bytes > 0 ? `업데이트 다운로드 중... (${pct}%)` : '업데이트 다운로드 중...'}</span>
+          <span id="upd-prog-sz" style="color:var(--muted);font-variant-numeric:tabular-nums">${esc(sizeText)}</span>
         </div>
-        <div class="bar-bg" style="margin:0"><div class="bar-fill" style="width:${pct}%"></div></div>
+        <div class="bar-bg" style="margin:0"><div id="upd-prog-fill" class="bar-fill${d.total_bytes > 0 ? '' : ' indeterminate'}"${d.total_bytes > 0 ? ` style="width:${pct}%"` : ''}></div></div>
       </div>
     ` : d.error ? `
       <div class="upd-err">다운로드 실패: ${esc(d.error)}</div>
@@ -2198,6 +2295,10 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
     mainMenuSub = null;
     subPointerInside = false;
     isSubmenuWindow = false;
+  }
+  if (data.kind !== 'downloads' && data.kind !== 'update') {
+    root.dataset.dlMode = '';
+    root.dataset.dlSig = '';
   }
   if (data.kind === 'omnibox') renderOmnibox(data);
   else if (data.kind === 'omnibox_select') {

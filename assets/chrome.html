@@ -296,9 +296,18 @@
     height: 2.5px; border-radius: 99px; background: rgba(255,255,255,0.16);
     overflow: hidden; display: none;
   }
+  [data-theme="light"] .dl-prog { background: rgba(15,23,42,0.16); }
   .dl-prog-fill {
     height: 100%; width: 0%; background: var(--accent);
-    border-radius: 99px; transition: width .18s;
+    border-radius: 99px; transition: width .22s linear;
+  }
+  .dl-prog-fill.indeterminate {
+    width: 42% !important;
+    animation: dl-indet 1.15s ease-in-out infinite;
+  }
+  @keyframes dl-indet {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(250%); }
   }
 
   #omnibox-wrap {
@@ -1075,10 +1084,18 @@ function renderState(s) {
     dlBadge.style.display = 'flex';
     dlBadge.textContent = String(s.active_downloads_count);
     dlProg.style.display = 'block';
-    dlProgFill.style.width = `${Math.max(8, s.download_progress_pct ?? 20)}%`;
+    if (s.download_progress_pct == null) {
+      dlProgFill.classList.add('indeterminate');
+      dlProgFill.style.width = '';
+    } else {
+      dlProgFill.classList.remove('indeterminate');
+      dlProgFill.style.width = `${Math.max(4, Math.min(100, s.download_progress_pct))}%`;
+    }
   } else {
     dlBadge.style.display = 'none';
     dlProg.style.display = 'none';
+    dlProgFill.classList.remove('indeterminate');
+    dlProgFill.style.width = '0%';
   }
 
   const extBadge = $('ext-badge');

@@ -227,8 +227,15 @@
   }
   .swatch.active { border-color: #fff; transform: scale(1.12); }
 
-  .bar-bg { height: 6px; border-radius: 99px; background: rgba(255,255,255,0.1); overflow: hidden; margin-top: 6px; }
-  .bar-fill { height: 100%; background: var(--accent); }
+  .bar-bg { height: 6px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; margin-top: 6px; }
+  [data-theme="light"] .bar-bg { background: rgba(15,23,42,0.12); }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width .24s linear; }
+  .bar-fill.warn { background: #f59e0b; }
+  .bar-fill.indeterminate { width: 32% !important; transition: none; animation: dl-indet 1.2s ease-in-out infinite; }
+  @keyframes dl-indet {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(330%); }
+  }
 
   .modal-backdrop {
     position: fixed; inset: 0; background: rgba(0,0,0,0.55);
@@ -1024,44 +1031,100 @@ function renderHistory() {
   renderList();
 }
 
+function fmtDlEtaPage(rem, bps) {
+  if (!bps || bps < 1024 || !rem || rem <= 0) return '';
+  const sec = Math.max(1, Math.round(rem / bps));
+  if (sec < 60) return `약 ${sec}초 남음`;
+  const m = Math.floor(sec / 60), s = sec % 60;
+  if (m < 60) return s > 0 ? `약 ${m}분 ${s}초 남음` : `약 ${m}분 남음`;
+  const h = Math.floor(m / 60), rm = m % 60;
+  return rm > 0 ? `약 ${h}시간 ${rm}분 남음` : `약 ${h}시간 남음`;
+}
+
+function fmtDlPageMeta(d) {
+  const hasTot = d.total_bytes > 0;
+  const isFull = hasTot && d.received_bytes >= d.total_bytes;
+  const pct = hasTot
+    ? (d.state === 'completed' || isFull ? 100 : Math.min(99, Math.floor((d.received_bytes / d.total_bytes) * 100)))
+    : null;
+  const spd = d.speed_bps > 0 ? `${fmtBytes(d.speed_bps)}/s` : '';
+  const eta = hasTot && !isFull ? fmtDlEtaPage(d.total_bytes - d.received_bytes, d.speed_bps) : '';
+  let stText;
+  if (d.state === 'completed') stText = '완료됨';
+  else if (d.state === 'cancelled') stText = '취소됨';
+  else if (d.state === 'in_progress') {
+    if (d.needs_confirm) stText = '보안 확인 필요';
+    else if (d.paused) stText = pct !== null ? `${pct}% · 일시정지됨` : '일시정지됨';
+    else if (isFull) stText = '마무리 중...';
+    else if (pct !== null) {
+      const extra = [spd, eta].filter(Boolean).join(' · ');
+      stText = `${pct}%${extra ? ' · ' + extra : ''}`;
+    } else {
+      stText = spd ? `다운로드 중 · ${spd}` : '다운로드 중...';
+    }
+  } else stText = '중단됨';
+  const sizePart = hasTot
+    ? `${fmtBytes(Math.min(d.received_bytes, d.total_bytes))} / ${fmtBytes(d.total_bytes)}`
+    : fmtBytes(d.received_bytes);
+  return {
+    pct,
+    isIndet: d.state === 'in_progress' && !d.paused && !d.needs_confirm && pct === null,
+    subText: `${stText} · ${sizePart} · ${fmtTime(d.started_at)}`,
+  };
+}
+
 function renderDownloads() {
   document.title = '다운로드';
+  const list = data.downloads || [];
+  const sig = list.map(d => `${d.id}:${d.state}:${d.paused ? 1 : 0}:${d.needs_confirm ? 1 : 0}`).join('|');
+  const existing = document.getElementById('d-list');
+
+  // Patch live progress in place so scroll position & button clicks are never disrupted
+  if (existing && existing.dataset.dlSig === sig) {
+    for (const d of list) {
+      const row = existing.querySelector(`.row[data-dl-id="${CSS.escape(d.id)}"]`);
+      if (!row) continue;
+      const m = fmtDlPageMeta(d);
+      const sub = row.querySelector('.row-sub');
+      if (sub) sub.textContent = m.subText;
+      const fill = row.querySelector('.bar-fill');
+      if (fill) {
+        fill.classList.toggle('indeterminate', m.isIndet);
+        fill.classList.toggle('warn', !!d.needs_confirm);
+        fill.style.width = m.isIndet ? '' : `${m.pct ?? 0}%`;
+      }
+    }
+    return;
+  }
+
   document.getElementById('app').innerHTML = `
     <div class="page">
       ${navBar('downloads')}
       <div class="page-header">
-        <h1 class="page-title">${ic('download', 'ic-lg')}<span>다운로드 (${data.downloads.length})</span></h1>
+        <h1 class="page-title">${ic('download', 'ic-lg')}<span>다운로드 (${list.length})</span></h1>
         <button class="btn btn-ghost" onclick="post('clear_downloads')">완료 항목 정리</button>
       </div>
       <div class="panel" id="d-list"></div>
     </div>
   `;
   const cont = document.getElementById('d-list');
-  if (!data.downloads.length) {
+  cont.dataset.dlSig = sig;
+  if (!list.length) {
     cont.innerHTML = '<div style="text-align:center;color:var(--muted);padding:24px;">다운로드 내역이 없습니다.</div>';
     return;
   }
-  for (const d of data.downloads) {
-    const pct = d.total_bytes > 0 ? Math.min(100, Math.round((d.received_bytes / d.total_bytes) * 100)) : 0;
-    const fmtEta = (rem, bps) => {
-      if (!bps || bps < 1024 || !rem) return '';
-      const sec = Math.max(1, Math.round(rem / bps));
-      if (sec < 60) return `약 ${sec}초 남음`;
-      return `약 ${Math.floor(sec / 60)}분 ${sec % 60}초 남음`;
-    };
-    const spd = d.speed_bps > 0 ? `${fmtBytes(d.speed_bps)}/s` : '';
-    const eta = d.total_bytes > d.received_bytes ? fmtEta(d.total_bytes - d.received_bytes, d.speed_bps) : '';
-    const extra = d.paused ? '일시정지됨' : [spd, eta].filter(Boolean).join(' · ');
-    const stText = d.state === 'completed' ? '완료됨'
-      : d.state === 'in_progress' ? `${pct}%${extra ? ' · ' + extra : ' 진행 중'}`
-      : d.state === 'cancelled' ? '취소됨' : '중단됨';
+  for (const d of list) {
+    const m = fmtDlPageMeta(d);
     const r = document.createElement('div');
     r.className = 'row';
+    r.dataset.dlId = d.id;
+    const barCls = `bar-fill${m.isIndet ? ' indeterminate' : ''}${d.needs_confirm ? ' warn' : ''}`;
+    const barStyle = m.isIndet ? '' : ` style="width:${m.pct ?? 0}%"`;
     r.innerHTML = `
       <div class="row-info">
         <div class="row-title">${esc(d.filename)}</div>
-        <div class="row-sub">${stText} · ${fmtBytes(d.received_bytes)}${d.total_bytes ? ' / ' + fmtBytes(d.total_bytes) : ''} · ${fmtTime(d.started_at)}</div>
-        ${d.state === 'in_progress' ? `<div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div>` : ''}
+        <div class="row-sub" style="font-variant-numeric:tabular-nums">${esc(m.subText)}</div>
+        ${d.state === 'in_progress' ? `<div class="bar-bg"><div class="${barCls}"${barStyle}></div></div>` : ''}
       </div>
       <div class="row-actions"></div>
     `;
@@ -1075,13 +1138,23 @@ function renderDownloads() {
       b2.onclick = () => post('download_reveal', { path: d.save_path });
       acts.append(b1, b2);
     } else if (d.state === 'in_progress') {
-      const bp = document.createElement('button');
-      bp.className = 'btn btn-ghost'; bp.textContent = d.paused ? '재개' : '일시정지';
-      bp.onclick = () => post(d.paused ? 'download_resume' : 'download_pause', { id: d.id });
-      const b1 = document.createElement('button');
-      b1.className = 'btn btn-danger'; b1.textContent = '취소';
-      b1.onclick = () => post('download_cancel', { id: d.id });
-      acts.append(bp, b1);
+      if (d.needs_confirm) {
+        const bc = document.createElement('button');
+        bc.className = 'btn btn-primary'; bc.textContent = '보안 확인';
+        bc.onclick = () => post('download_confirm_dialog', { id: d.id });
+        const b1 = document.createElement('button');
+        b1.className = 'btn btn-danger'; b1.textContent = '취소';
+        b1.onclick = () => post('download_cancel', { id: d.id });
+        acts.append(bc, b1);
+      } else {
+        const bp = document.createElement('button');
+        bp.className = 'btn btn-ghost'; bp.textContent = d.paused ? '재개' : '일시정지';
+        bp.onclick = () => post(d.paused ? 'download_resume' : 'download_pause', { id: d.id });
+        const b1 = document.createElement('button');
+        b1.className = 'btn btn-danger'; b1.textContent = '취소';
+        b1.onclick = () => post('download_cancel', { id: d.id });
+        acts.append(bp, b1);
+      }
     } else if (d.state === 'interrupted') {
       const br = document.createElement('button');
       br.className = 'btn btn-primary'; br.textContent = '다시 시도';
@@ -2317,7 +2390,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.9.4 (최신 · Spotify 오디오 광고 무음 자동 스킵 &amp; .exe/설치 파일 다운로드 오류 수정)</h2>
+        <h2>v2.9.5 (최신 · 다운로드 진행률·속도·보안 확인 UI 전면 개선)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b><code>blob:</code>·미확인 실행 파일(<code>DANGEROUS_FILE</code>) 100% 고착 해결</b>: Microsoft Store 웹 등 <code>blob:</code> 경로 <code>.exe</code>가 100% 수신 후 Chromium 보안 확인 대기로 멈추는 경우 1.5초 후 자동 감지해 네이티브 확인 창(유지/삭제)을 띄우고, 팝업·<code>crbrowser://downloads</code>에 <b>보안 확인</b> 버튼 표시<br>
+          • <b>실시간 진행률·속도·ETA 정확도 개선</b>: 전체 크기를 알 수 없는 다운로드에서 가짜 <code>0%</code>/<code>35%</code> 대신 슬라이딩 진행 애니메이션 표시, 다중 다운로드 합산 퍼센트 왜곡 및 멈춤 시 잔류 속도(MB/s) 고정 버그 수정, <code>99%</code>→<code>마무리 중...</code>→<code>완료됨</code> 단계 분리<br>
+          • <b>깜빡임 없는 인플레이스(In-place) UI 갱신</b>: 다운로드 팝업·<code>crbrowser://downloads</code>·업데이트 팝업이 0.25초마다 전체 DOM을 재생성하던 문제를 제거해 진행률 바가 부드럽게 이어지고 진행 중 버튼 클릭이 씹히지 않도록 개선 (팝업 크기 및 라이트 테마 대비 포함)
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.9.4 (Spotify 오디오 광고 무음 자동 스킵 &amp; .exe/설치 파일 다운로드 오류 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>Spotify 오디오 광고 0.1초 무음 MP3 치환(<code>Fetch.fulfillRequest</code>)</b>: 일반 DRM 음악(<code>XHR</code>)은 건드리지 않고 <code>&lt;audio&gt;</code>(<code>$media</code>) 광고 오디오 요청을 0.1초 무음 MP3로 즉시 응답해 끊김 없이 다음 곡으로 자동 스킵<br>
           • <b><code>document_start</code> Spotify 사전 차단 스크립틀릿</b>: AdGuard/uBlock 방식의 <code>spotify:ad:</code> 내부 트랙 URL 치환 및 <code>spclient/storage-resolve/files/audio/interactive</code> 응답 치환 + Spotify 배너 코스메틱 추가<br>

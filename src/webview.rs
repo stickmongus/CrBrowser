@@ -3,7 +3,7 @@ use crate::code_runner;
 use crate::ext_store::{self, BrowserExtensionMeta};
 use crate::extensions;
 use crate::pages;
-use crate::state::{ActivePane, ClosedTab, PopupKind};
+use crate::state::{ActiveDownloadTracker, ActivePane, ClosedTab, PopupKind};
 use crate::storage::{
     new_id, now_millis, Bookmark, DownloadRecord, SavedTab, ScrapItem, SpeedDialItem, TabGroup,
     WorkspacePreset,
@@ -20,7 +20,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Profile2, ICoreWebView2Profile7, ICoreWebView2Settings2, ICoreWebView2Settings4,
     ICoreWebView2Settings8,
     ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_2,
-    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8,
+    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8, ICoreWebView2_9,
     COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
     COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY,
     COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
@@ -4158,6 +4158,23 @@ fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::Pat
     candidate
 }
 
+fn open_native_download_dialog(app: &BrowserApp) {
+    let wv_opt = {
+        let st = app.state.borrow();
+        st.focused_tab_id()
+            .and_then(|id| st.tab_by_id(id))
+            .and_then(|t| t.webview.clone())
+    }
+    .or_else(|| any_content_webview(app));
+    if let Some(wv) = wv_opt {
+        if let Ok(wv9) = wv.cast::<ICoreWebView2_9>() {
+            unsafe {
+                let _ = wv9.OpenDefaultDownloadDialog();
+            }
+        }
+    }
+}
+
 fn sync_dl_operation_state(
     app_s: &Rc<BrowserApp>,
     id_s: &str,
@@ -4177,7 +4194,11 @@ fn sync_dl_operation_state(
         let _ = op.CanResume(&mut can_resume);
         let _ = op.ResultFilePath(&mut path_raw);
     }
+    let rec_u = rec.max(0) as u64;
+    let tot_u = tot.max(0) as u64;
     let op_path = take_pwstr(path_raw);
+    let now = now_millis();
+
     let is_paused = state_val == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
         && reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED;
     let new_state = if state_val == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
@@ -4209,20 +4230,80 @@ fn sync_dl_operation_state(
     } else {
         "중단됨"
     };
+
     let mut completed_info: Option<(String, String, u64)> = None;
-    let mut changed = false;
+    let mut state_changed = false;
+    let mut progress_changed = false;
+    let mut should_bcast_progress = false;
+    let mut open_confirm_dialog = false;
     let has_active;
     {
         let mut st = app_s.state.borrow_mut();
+
+        // Update tracker speed sample, stall decay, and dangerous-file confirmation detection
+        let mut computed_speed: Option<u64> = None;
+        let mut mark_needs_confirm = false;
+        let mut clear_needs_confirm = false;
+        if let Some(tr) = st.active_downloads.get_mut(id_s) {
+            if new_state == "in_progress" && !is_paused {
+                if rec_u > tr.last_sample_bytes {
+                    tr.last_progress_at = now;
+                    let dt_ms = now.saturating_sub(tr.last_sample_at);
+                    if dt_ms >= 350 {
+                        let spd = rec_u
+                            .saturating_sub(tr.last_sample_bytes)
+                            .saturating_mul(1000)
+                            / dt_ms;
+                        computed_speed = Some(spd);
+                        tr.last_sample_bytes = rec_u;
+                        tr.last_sample_at = now;
+                    }
+                } else if now.saturating_sub(tr.last_progress_at) >= 1500 {
+                    // Decay speed to 0 when stalled or finalizing so UI never freezes on stale MB/s
+                    computed_speed = Some(0);
+                    tr.last_sample_bytes = rec_u;
+                    tr.last_sample_at = now;
+                }
+
+                // Chromium marks `blob:` / unverified executables as `DANGEROUS_FILE` and holds
+                // them at 100% `IN_PROGRESS` awaiting native "Keep" validation. Detect that stall
+                // after 1.5s and surface WebView2's native confirm dialog automatically once.
+                if tot_u > 0 && rec_u >= tot_u {
+                    let since = *tr.full_since.get_or_insert(now);
+                    if now.saturating_sub(since) >= 1500 {
+                        mark_needs_confirm = true;
+                        if !tr.confirm_prompted {
+                            tr.confirm_prompted = true;
+                            open_confirm_dialog = true;
+                        }
+                    }
+                } else {
+                    tr.full_since = None;
+                    clear_needs_confirm = true;
+                }
+            } else {
+                tr.full_since = None;
+                clear_needs_confirm = true;
+                computed_speed = Some(0);
+                tr.last_sample_bytes = rec_u;
+                tr.last_sample_at = now;
+            }
+        }
+
         let mut fname = String::new();
         let mut spath = String::new();
         let mut tbytes = 0u64;
         if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id_s) {
             let prev_state = d.state.clone();
             let prev_paused = d.paused;
-            d.received_bytes = rec.max(0) as u64;
-            if tot > 0 {
-                d.total_bytes = tot as u64;
+            let prev_confirm = d.needs_confirm;
+            let prev_rec = d.received_bytes;
+            let prev_tot = d.total_bytes;
+            let prev_spd = d.speed_bps;
+
+            d.received_bytes = rec_u;
+            if tot_u > 0 {
+                d.total_bytes = tot_u;
             }
             if !op_path.is_empty() && d.save_path != op_path {
                 d.save_path = op_path;
@@ -4231,15 +4312,39 @@ fn sync_dl_operation_state(
                 d.state = new_state.to_string();
             }
             d.paused = is_paused && d.state == "in_progress";
-            if d.paused || new_state != "in_progress" {
-                d.speed_bps = 0;
+            if mark_needs_confirm && d.state == "in_progress" {
+                d.needs_confirm = true;
+            } else if clear_needs_confirm || d.state != "in_progress" {
+                d.needs_confirm = false;
             }
-            changed = d.state != prev_state || d.paused != prev_paused;
+            if d.paused || d.state != "in_progress" || d.needs_confirm {
+                d.speed_bps = 0;
+            } else if let Some(spd) = computed_speed {
+                d.speed_bps = if spd == 0 || d.speed_bps == 0 {
+                    spd
+                } else {
+                    (d.speed_bps * 2 + spd) / 3
+                };
+            }
+
+            state_changed = d.state != prev_state
+                || d.paused != prev_paused
+                || d.needs_confirm != prev_confirm;
+            progress_changed =
+                d.received_bytes != prev_rec || d.total_bytes != prev_tot || d.speed_bps != prev_spd;
             fname = d.filename.clone();
             spath = d.save_path.clone();
             tbytes = d.total_bytes.max(d.received_bytes);
         }
-        if changed && new_state != "in_progress" {
+
+        if open_confirm_dialog {
+            st.set_toast(
+                format!("보안 확인 필요: 다운로드 창에서 '{fname}' 유지를 선택하세요"),
+                "warn",
+            );
+        }
+
+        if state_changed && new_state != "in_progress" {
             if new_state == "completed" || !can_resume.as_bool() {
                 st.active_downloads.remove(id_s);
             }
@@ -4255,6 +4360,15 @@ fn sync_dl_operation_state(
                 );
             }
             st.storage.save_downloads();
+        } else if progress_changed {
+            if let Some(tr) = st.active_downloads.get_mut(id_s) {
+                if now.saturating_sub(tr.last_bcast_at) >= 250 {
+                    tr.last_bcast_at = now;
+                    should_bcast_progress = true;
+                }
+            } else {
+                should_bcast_progress = true;
+            }
         }
         has_active = !st.active_downloads.is_empty();
     }
@@ -4269,13 +4383,18 @@ fn sync_dl_operation_state(
             }
         }
     }
-    if changed {
+    if state_changed || progress_changed {
         push_ui_state(app_s);
+    }
+    if state_changed || should_bcast_progress {
         broadcast_internal_pages(app_s);
         refresh_downloads_popup_if_open(app_s);
-        if let Some((fname, spath, tbytes)) = completed_info {
-            open_download_complete_banner(app_s, &fname, &spath, tbytes);
-        }
+    }
+    if open_confirm_dialog {
+        open_native_download_dialog(app_s);
+    }
+    if let Some((fname, spath, tbytes)) = completed_info {
+        open_download_complete_banner(app_s, &fname, &spath, tbytes);
     }
 }
 
@@ -4288,7 +4407,7 @@ pub fn poll_active_downloads(app: &Rc<BrowserApp>) {
         .borrow()
         .active_downloads
         .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|(k, v)| (k.clone(), v.op.clone()))
         .collect();
     if entries.is_empty() {
         let hwnd = app.hwnd.get();
@@ -4317,10 +4436,12 @@ fn register_download_operation(
     let mut uri_raw = PWSTR::null();
     let mut path_raw = PWSTR::null();
     let mut total_bytes: i64 = 0;
+    let mut init_received: i64 = 0;
     unsafe {
         let _ = op.Uri(&mut uri_raw);
         let _ = args.ResultFilePath(&mut path_raw);
         let _ = op.TotalBytesToReceive(&mut total_bytes);
+        let _ = op.BytesReceived(&mut init_received);
     }
     let dl_url = take_pwstr(uri_raw);
     let save_path = take_pwstr(path_raw);
@@ -4329,6 +4450,9 @@ fn register_download_operation(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "알 수 없는 파일".to_string());
     let dl_id = new_id();
+    let init_rec_u = init_received.max(0) as u64;
+    let init_tot_u = total_bytes.max(0) as u64;
+    let now = now_millis();
 
     {
         let mut st = app.state.borrow_mut();
@@ -4339,71 +4463,49 @@ fn register_download_operation(
                 filename: filename.clone(),
                 url: dl_url,
                 save_path,
-                total_bytes: total_bytes.max(0) as u64,
-                received_bytes: 0,
+                total_bytes: init_tot_u,
+                received_bytes: init_rec_u,
                 state: "in_progress".to_string(),
-                started_at: now_millis(),
+                started_at: now,
                 speed_bps: 0,
                 paused: false,
+                needs_confirm: false,
             },
         );
         if st.storage.downloads.len() > 200 {
             st.storage.downloads.truncate(200);
         }
-        st.active_downloads.insert(dl_id.clone(), op.clone());
+        st.active_downloads.insert(
+            dl_id.clone(),
+            ActiveDownloadTracker {
+                op: op.clone(),
+                last_sample_bytes: init_rec_u,
+                last_sample_at: now,
+                last_progress_at: now,
+                last_bcast_at: 0,
+                full_since: if init_tot_u > 0 && init_rec_u >= init_tot_u {
+                    Some(now)
+                } else {
+                    None
+                },
+                confirm_prompted: false,
+            },
+        );
         st.set_toast(format!("다운로드 시작: {filename}"), "info");
         st.storage.save_downloads();
     }
     push_ui_state(app);
     broadcast_internal_pages(app);
+    refresh_downloads_popup_if_open(app);
 
-    // Progress listener with smoothed real-time speed (bytes/sec)
+    // Unified progress listener (bytes + smoothed speed + live UI refresh)
     {
         let app_p = Rc::clone(app);
         let id_p = dl_id.clone();
         let mut tok_p = EventRegistrationToken::default();
-        let last_bcast = std::cell::Cell::new(0u64);
-        let prev_sample = std::cell::Cell::new((0u64, now_millis()));
         let h_bytes = BytesReceivedChangedEventHandler::create(Box::new(move |op_opt, _| {
             if let Some(op) = op_opt {
-                let mut rec: i64 = 0;
-                let mut tot: i64 = 0;
-                unsafe {
-                    let _ = op.BytesReceived(&mut rec);
-                    let _ = op.TotalBytesToReceive(&mut tot);
-                }
-                let rec_u = rec.max(0) as u64;
-                let now = now_millis();
-                let (prev_b, prev_t) = prev_sample.get();
-                let dt_ms = now.saturating_sub(prev_t);
-                let new_speed = if dt_ms >= 300 && rec_u >= prev_b {
-                    prev_sample.set((rec_u, now));
-                    Some(rec_u.saturating_sub(prev_b).saturating_mul(1000) / dt_ms)
-                } else {
-                    None
-                };
-                {
-                    let mut st = app_p.state.borrow_mut();
-                    if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id_p) {
-                        d.received_bytes = rec_u;
-                        if tot > 0 {
-                            d.total_bytes = tot as u64;
-                        }
-                        if let Some(spd) = new_speed {
-                            d.speed_bps = if d.speed_bps == 0 {
-                                spd
-                            } else {
-                                (d.speed_bps * 2 + spd) / 3
-                            };
-                        }
-                    }
-                }
-                push_ui_state(&app_p);
-                if now.saturating_sub(last_bcast.get()) >= 250 {
-                    last_bcast.set(now);
-                    broadcast_internal_pages(&app_p);
-                    refresh_downloads_popup_if_open(&app_p);
-                }
+                sync_dl_operation_state(&app_p, &id_p, &op);
             }
             Ok(())
         }));
@@ -4427,14 +4529,14 @@ fn register_download_operation(
             let _ = op.add_StateChanged(&h_state, &mut tok_s);
         }
     }
-    // Start periodic watchdog poll while active downloads exist (safety net if an event is missed)
+    // 500ms watchdog poll while active downloads exist (keeps speed decay, missed events, & dangerous-file confirm responsive)
     let hwnd = app.hwnd.get();
     if !hwnd.0.is_null() {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
                 hwnd,
                 crate::window::TIMER_DL_POLL,
-                1000,
+                500,
                 None,
             );
         }
@@ -5909,11 +6011,11 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             let h = if dls.is_empty() {
                 170
             } else {
-                (110 + dls.len() * 58).min(440) as i32
+                (82 + dls.len() * 90).min(480) as i32
             };
             let payload = json!({ "kind": "downloads", "downloads": dls, "theme": theme, "accent": accent });
             if let Ok(s) = serde_json::to_string(&payload) {
-                app.show_popup(PopupKind::Downloads, x - 310, y, 340, h, false, &s);
+                app.show_popup(PopupKind::Downloads, x - 330, y, 360, h, false, &s);
             }
         }
         "open_update_popup" => {
@@ -6772,6 +6874,9 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 cancel_download(app, id);
             }
         }
+        "download_confirm_dialog" => {
+            open_native_download_dialog(app);
+        }
         "ext_toggle" => {
             if let Some(id) = v["id"].as_str() {
                 let enable = v["enable"].as_bool().unwrap_or(true);
@@ -6846,9 +6951,12 @@ fn cancel_download(app: &Rc<BrowserApp>, id: &str) {
         let mut st = app.state.borrow_mut();
         if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
             d.state = "cancelled".to_string();
+            d.paused = false;
+            d.needs_confirm = false;
+            d.speed_bps = 0;
         }
         st.storage.save_downloads();
-        st.active_downloads.remove(id)
+        st.active_downloads.remove(id).map(|t| t.op)
     };
     if let Some(op) = op {
         unsafe {
@@ -7140,6 +7248,9 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             if let Some(id) = v["id"].as_str() {
                 cancel_download(app, id);
             }
+        }
+        "download_confirm_dialog" => {
+            open_native_download_dialog(app);
         }
         "clear_downloads" => {
             {
@@ -7644,6 +7755,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                                 started_at: now_millis(),
                                 speed_bps: 0,
                                 paused: false,
+                                needs_confirm: false,
                             },
                         );
                         st.storage.save_downloads();
@@ -8132,6 +8244,7 @@ fn capture_tab_screenshot(app: &Rc<BrowserApp>, tab_id: u64, full_page: bool) {
                         started_at: ts,
                         speed_bps: 0,
                         paused: false,
+                        needs_confirm: false,
                     },
                 );
                 st.storage.save_downloads();
@@ -8923,6 +9036,7 @@ fn save_page_pdf_to_path(app: &Rc<BrowserApp>, tab_id: u64, path: std::path::Pat
                         started_at: now_millis(),
                         speed_bps: 0,
                         paused: false,
+                        needs_confirm: false,
                     },
                 );
                 st.storage.save_downloads();
@@ -9650,7 +9764,7 @@ fn refresh_downloads_popup_if_open(app: &BrowserApp) {
 }
 
 fn pause_download(app: &Rc<BrowserApp>, id: &str) {
-    let op_opt = app.state.borrow().active_downloads.get(id).cloned();
+    let op_opt = app.state.borrow().active_downloads.get(id).map(|t| t.op.clone());
     if let Some(op) = op_opt {
         if unsafe { op.Pause() }.is_ok() {
             let mut st = app.state.borrow_mut();
@@ -9667,13 +9781,18 @@ fn pause_download(app: &Rc<BrowserApp>, id: &str) {
 }
 
 fn resume_download(app: &Rc<BrowserApp>, id: &str) {
-    let op_opt = app.state.borrow().active_downloads.get(id).cloned();
+    let op_opt = app.state.borrow().active_downloads.get(id).map(|t| t.op.clone());
     if let Some(op) = op_opt {
         if unsafe { op.Resume() }.is_ok() {
             let mut st = app.state.borrow_mut();
             if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
                 d.state = "in_progress".to_string();
                 d.paused = false;
+            }
+            if let Some(tr) = st.active_downloads.get_mut(id) {
+                let now = now_millis();
+                tr.last_sample_at = now;
+                tr.last_progress_at = now;
             }
             st.set_toast("다운로드를 재개했습니다", "success");
         }

@@ -178,6 +178,16 @@ pub struct ToastDto {
     pub kind: String, // "info" | "success" | "warn"
 }
 
+pub struct ActiveDownloadTracker {
+    pub op: ICoreWebView2DownloadOperation,
+    pub last_sample_bytes: u64,
+    pub last_sample_at: u64,
+    pub last_progress_at: u64,
+    pub last_bcast_at: u64,
+    pub full_since: Option<u64>,
+    pub confirm_prompted: bool,
+}
+
 pub struct BrowserState {
     pub storage: Storage,
     pub app_mode: bool,
@@ -207,7 +217,7 @@ pub struct BrowserState {
     pub newtab_suggest_query: String,
     pub toast: Option<ToastDto>,
     pub next_toast_id: u64,
-    pub active_downloads: HashMap<String, ICoreWebView2DownloadOperation>,
+    pub active_downloads: HashMap<String, ActiveDownloadTracker>,
     pub available_update: Option<crate::updater::UpdateInfo>,
     pub update_downloading: bool,
     pub update_progress_pct: u8,
@@ -550,15 +560,18 @@ impl BrowserState {
                 .storage
                 .downloads
                 .iter()
-                .filter(|d| d.state == "in_progress")
+                .filter(|d| d.state == "in_progress" && d.total_bytes > 0)
                 .fold((0u64, 0u64), |(r, t), d| {
-                    (r.saturating_add(d.received_bytes), t.saturating_add(d.total_bytes))
+                    (
+                        r.saturating_add(d.received_bytes.min(d.total_bytes)),
+                        t.saturating_add(d.total_bytes),
+                    )
                 });
-            Some(
-                rec.saturating_mul(100)
-                    .checked_div(tot)
-                    .map_or(35, |p| p.min(100) as u8),
-            )
+            if tot > 0 {
+                Some(rec.saturating_mul(100).checked_div(tot).unwrap_or(0).min(100) as u8)
+            } else {
+                None
+            }
         } else {
             None
         };
