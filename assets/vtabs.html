@@ -135,6 +135,41 @@
   .vtab.in-group { border-left: 2px solid var(--grp-color, var(--accent)); }
   .vtab.suspended { opacity: 0.6; }
   .vtab.dragging { opacity: 0.42; transform: scale(0.98); }
+  .vtab.vtab-live-drag {
+    z-index: 60;
+    background: var(--active);
+    border-color: var(--accent);
+    box-shadow: 0 6px 18px rgba(0,0,0,0.34);
+    will-change: transform;
+    transition: none !important;
+    cursor: grabbing;
+  }
+  .vtab.vtab-live-drag.torn-off {
+    opacity: 0.22;
+    box-shadow: none;
+  }
+  .vtab.vtab-slide-anim, .vgrp.vtab-slide-anim {
+    transition: transform 150ms cubic-bezier(0.2, 0.9, 0.2, 1);
+    will-change: transform;
+  }
+  .vgrp.vgrp-live-drag {
+    z-index: 65;
+    box-shadow: 0 6px 16px rgba(0,0,0,0.38);
+    transition: none !important;
+    cursor: grabbing;
+  }
+  #vt-merge-line {
+    position: fixed;
+    left: 10px;
+    right: 10px;
+    height: 3px;
+    border-radius: 3px;
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent);
+    pointer-events: none;
+    z-index: 1001;
+    display: none;
+  }
   .vtab.drag-before { box-shadow: inset 0 2.5px 0 var(--accent); }
   .vtab.drag-after { box-shadow: inset 0 -2.5px 0 var(--accent); }
   .vtab-ic {
@@ -211,6 +246,7 @@
 </style>
 </head>
 <body>
+  <div id="vt-merge-line"></div>
   <div class="shell">
     <div class="head">
       <span class="head-title" id="vt-count">열린 탭</span>
@@ -253,18 +289,205 @@ let lastState = null;
 let pendingRenderState = null;
 let lastFocusedId = null;
 let filterText = '';
-let dragId = null;
-let dropInside = false;
-let lastPingMs = 0;
+let vPtrDrag = null;
+let vGrpDrag = null;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+function stopVAutoScroll(d) {
+  if (d && d.scrollRaf) {
+    cancelAnimationFrame(d.scrollRaf);
+    d.scrollRaf = 0;
+  }
+}
+
+function resetVDragTransforms() {
+  const list = document.getElementById('vt-list');
+  if (!list) return;
+  list.querySelectorAll('.vtab, .vgrp').forEach((n) => {
+    n.classList.remove('vtab-live-drag', 'torn-off', 'vtab-slide-anim', 'vgrp-live-drag', 'dragging', 'drag-before', 'drag-after');
+    n.style.transform = '';
+  });
+}
+
+function flushVPendingRender() {
+  if (pendingRenderState) {
+    const next = pendingRenderState;
+    pendingRenderState = null;
+    render(next);
+  }
+}
+
+function finishVTabDrag(cancelled) {
+  const d = vPtrDrag;
+  if (!d) return;
+  vPtrDrag = null;
+  stopVAutoScroll(d);
+  try {
+    if (d.captured && d.el.hasPointerCapture && d.el.hasPointerCapture(d.pointerId)) {
+      d.el.releasePointerCapture(d.pointerId);
+    }
+  } catch {}
+  const wasActive = d.active;
+  const wasTornOff = d.tornOff;
+  const tid = d.id;
+  const items = d.items || [];
+  const origIdx = d.origIdx;
+  const targetIdx = d.targetIdx;
+
+  resetVDragTransforms();
+
+  if (!wasActive) {
+    flushVPendingRender();
+    return;
+  }
+  if (cancelled) {
+    post({ type: 'tab_drag_cancel' });
+    flushVPendingRender();
+    return;
+  }
+  if (wasTornOff) {
+    post({ type: 'tab_drag_end', id: tid, dropped_inside: false, cancelled: false });
+    flushVPendingRender();
+    return;
+  }
+  if (targetIdx !== origIdx && items.length > 1) {
+    const targetItem = items[targetIdx];
+    if (targetItem && targetItem.id !== tid) {
+      post({ type: 'reorder_tab', from: tid, to: targetItem.id, after: targetIdx > origIdx });
+    }
+  }
+  post({ type: 'tab_drag_end', id: tid, dropped_inside: true, cancelled: false });
+  flushVPendingRender();
+}
+
+function updateVTabDragVisuals(d, clientX, clientY) {
+  const shellR = document.querySelector('.shell').getBoundingClientRect();
+  const isOutside =
+    clientX > shellR.right + 26 ||
+    clientX < shellR.left - 18 ||
+    clientY < shellR.top - 18 ||
+    clientY > shellR.bottom + 24;
+
+  if (isOutside !== d.tornOff) {
+    d.tornOff = isOutside;
+    d.el.classList.toggle('torn-off', isOutside);
+    post({ type: 'tab_drag_detach_preview', id: d.id, active: isOutside });
+    if (isOutside) {
+      for (const it of d.items) {
+        if (it.id !== d.id) it.el.style.transform = '';
+      }
+    }
+  }
+
+  const now = performance.now();
+  if (isOutside && now - d.lastMovePing >= 24) {
+    d.lastMovePing = now;
+    post({ type: 'tab_drag_move', id: d.id });
+  }
+  if (isOutside) {
+    d.el.style.transform = '';
+    return;
+  }
+
+  const list = document.getElementById('vt-list');
+  const scrollDelta = list.scrollTop - d.startScrollTop;
+  const rawDy = (clientY - d.startY) + scrollDelta;
+  const minDy = d.minTop - d.origTop;
+  const maxDy = d.maxBottom - d.origBottom;
+  const dy = Math.max(minDy, Math.min(maxDy, rawDy));
+  d.el.style.transform = `translate3d(0, ${dy}px, 0)`;
+
+  const draggedCenter = d.origCenter + dy;
+  let newTarget = d.origIdx;
+  if (dy > 0) {
+    for (let i = d.origIdx + 1; i < d.items.length; i++) {
+      if (draggedCenter > d.items[i].center) newTarget = i;
+      else break;
+    }
+  } else if (dy < 0) {
+    for (let i = d.origIdx - 1; i >= 0; i--) {
+      if (draggedCenter < d.items[i].center) newTarget = i;
+      else break;
+    }
+  }
+  d.targetIdx = newTarget;
+
+  const shift = d.origHeight + 2;
+  for (let i = 0; i < d.items.length; i++) {
+    if (i === d.origIdx) continue;
+    let ty = 0;
+    if (newTarget > d.origIdx && i > d.origIdx && i <= newTarget) {
+      ty = -shift;
+    } else if (newTarget < d.origIdx && i < d.origIdx && i >= newTarget) {
+      ty = shift;
+    }
+    d.items[i].el.style.transform = ty ? `translate3d(0, ${ty}px, 0)` : '';
+  }
+}
+
+function tickVAutoScroll() {
+  const d = vPtrDrag;
+  if (!d || !d.active || d.tornOff) {
+    if (d) d.scrollRaf = 0;
+    return;
+  }
+  const list = document.getElementById('vt-list');
+  const lr = list.getBoundingClientRect();
+  let speed = 0;
+  if (d.lastClientY < lr.top + 32 && list.scrollTop > 0) {
+    speed = -Math.max(4, Math.round((lr.top + 32 - d.lastClientY) * 0.35));
+  } else if (d.lastClientY > lr.bottom - 32 && list.scrollTop + list.clientHeight < list.scrollHeight) {
+    speed = Math.max(4, Math.round((d.lastClientY - (lr.bottom - 32)) * 0.35));
+  }
+  if (speed !== 0) {
+    list.scrollTop += speed;
+    updateVTabDragVisuals(d, d.lastClientX, d.lastClientY);
+    d.scrollRaf = requestAnimationFrame(tickVAutoScroll);
+  } else {
+    d.scrollRaf = 0;
+  }
+}
+
+function finishVGrpDrag(cancelled) {
+  const g = vGrpDrag;
+  if (!g) return;
+  vGrpDrag = null;
+  try {
+    if (g.captured && g.el.hasPointerCapture && g.el.hasPointerCapture(g.pointerId)) {
+      g.el.releasePointerCapture(g.pointerId);
+    }
+  } catch {}
+  resetVDragTransforms();
+  if (!g.active) {
+    if (!cancelled) post({ type: 'toggle_group_collapse', group_id: g.groupId });
+    flushVPendingRender();
+    return;
+  }
+  if (!cancelled && typeof g.targetIdx === 'number') {
+    post({ type: 'reorder_group', group_id: g.groupId, to_index: g.targetIdx });
+  }
+  flushVPendingRender();
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (vPtrDrag && vPtrDrag.active) {
+      e.preventDefault();
+      finishVTabDrag(true);
+    } else if (vGrpDrag && vGrpDrag.active) {
+      e.preventDefault();
+      finishVGrpDrag(true);
+    }
+  }
+}, true);
+
 function render(s) {
   if (!s) return;
   lastState = s;
-  if (dragId !== null) {
+  if ((vPtrDrag && vPtrDrag.active) || (vGrpDrag && vGrpDrag.active)) {
     pendingRenderState = s;
     return;
   }
@@ -302,7 +525,48 @@ function render(s) {
       gbtn.style.background = grp.color || '#4f8cff';
       gbtn.title = `${grp.name} (${grp.collapsed ? '클릭하여 펼치기' : '클릭하여 접기'})`;
       gbtn.innerHTML = `<span>${esc(grp.name)}</span><span>${grp.collapsed ? '+' : '−'}</span>`;
-      gbtn.onclick = () => post({ type: 'toggle_group_collapse', group_id: grp.id });
+      gbtn.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        vGrpDrag = {
+          groupId: grp.id,
+          el: gbtn,
+          pointerId: e.pointerId,
+          startY: e.clientY,
+          active: false,
+          captured: false,
+          targetIdx: null,
+        };
+      });
+      gbtn.addEventListener('pointermove', (e) => {
+        if (!vGrpDrag || vGrpDrag.groupId !== grp.id || vGrpDrag.pointerId !== e.pointerId) return;
+        const dy = e.clientY - vGrpDrag.startY;
+        if (!vGrpDrag.active) {
+          if (Math.abs(dy) < 6) return;
+          vGrpDrag.active = true;
+          try {
+            gbtn.setPointerCapture(e.pointerId);
+            vGrpDrag.captured = true;
+          } catch {}
+          gbtn.classList.add('vgrp-live-drag');
+        }
+        gbtn.style.transform = `translate3d(0, ${dy}px, 0)`;
+        const rows = Array.from(list.querySelectorAll('.vtab'));
+        let idx = 0;
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i].getBoundingClientRect();
+          if (e.clientY >= r.top + r.height / 2) idx = i + 1;
+        }
+        vGrpDrag.targetIdx = idx;
+      });
+      gbtn.addEventListener('pointerup', (e) => {
+        if (!vGrpDrag || vGrpDrag.groupId !== grp.id || vGrpDrag.pointerId !== e.pointerId) return;
+        finishVGrpDrag(false);
+      });
+      gbtn.addEventListener('pointercancel', (e) => {
+        if (!vGrpDrag || vGrpDrag.groupId !== grp.id || vGrpDrag.pointerId !== e.pointerId) return;
+        finishVGrpDrag(true);
+      });
       list.appendChild(gbtn);
     }
     prevGid = grp ? t.group_id : null;
@@ -316,7 +580,9 @@ function render(s) {
       + (t.suspended ? ' suspended' : '')
       + (grp ? ' in-group' : '');
     if (grp) row.style.setProperty('--grp-color', grp.color || '#4f8cff');
-    row.draggable = true;
+    row.draggable = false;
+    row.dataset.id = String(t.id);
+    row.dataset.pinned = t.pinned ? '1' : '0';
     row.title = `${t.title || '새 탭'}\n${t.url || ''}${t.suspended ? '\n(절전됨)' : ''}`;
 
     const ic = document.createElement('div');
@@ -357,6 +623,7 @@ function render(s) {
       a.draggable = false;
       a.innerHTML = t.muted ? VOL_OFF_SVG : VOL_ON_SVG;
       a.title = t.muted ? '음소거 해제' : '음소거';
+      a.onpointerdown = (e) => { e.stopPropagation(); };
       a.onmousedown = (e) => { e.stopPropagation(); e.preventDefault(); };
       a.onclick = (e) => { e.stopPropagation(); post({ type: 'toggle_tab_mute', id: t.id }); };
       row.appendChild(a);
@@ -368,6 +635,7 @@ function render(s) {
       x.draggable = false;
       x.innerHTML = CLOSE_SVG;
       x.title = '탭 닫기';
+      x.onpointerdown = (e) => { e.stopPropagation(); };
       x.onmousedown = (e) => { e.stopPropagation(); e.preventDefault(); };
       x.onclick = (e) => { e.stopPropagation(); post({ type: 'close_tab', id: t.id }); };
       row.appendChild(x);
@@ -377,70 +645,108 @@ function render(s) {
       if (e.button === 1) {
         e.preventDefault();
         post({ type: 'close_tab', id: t.id });
-      } else if (e.button === 0 && !e.target.closest('button')) {
-        post({ type: 'activate_tab', id: t.id });
+      } else if (e.button === 2 && vPtrDrag && vPtrDrag.active) {
+        e.preventDefault();
+        finishVTabDrag(true);
       }
     };
     row.oncontextmenu = (e) => {
       e.preventDefault();
-      post({ type: 'open_tab_menu', id: t.id, x: Math.round(e.clientX + 6), y: Math.round(e.clientY), from_vtabs: true });
-    };
-    row.ondragstart = (e) => {
-      if (e.target && e.target.closest && e.target.closest('button')) {
-        e.preventDefault();
+      if (vPtrDrag && vPtrDrag.active) {
+        finishVTabDrag(true);
         return;
       }
-      dragId = t.id;
-      dropInside = false;
-      lastPingMs = 0;
-      row.classList.add('dragging');
-      e.dataTransfer.effectAllowed = 'move';
-      try { e.dataTransfer.setData('text/plain', String(t.id)); } catch {}
+      post({ type: 'open_tab_menu', id: t.id, x: Math.round(e.clientX + 6), y: Math.round(e.clientY), from_vtabs: true });
     };
-    row.ondrag = () => {
-      const now = Date.now();
-      if (dragId && now - lastPingMs >= 75) {
-        lastPingMs = now;
-        post({ type: 'tab_drag_move', id: dragId });
+    row.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || (e.target && e.target.closest && e.target.closest('button'))) return;
+      post({ type: 'activate_tab', id: t.id });
+      vPtrDrag = {
+        id: t.id,
+        el: row,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        active: false,
+        captured: false,
+        tornOff: false,
+        items: [],
+        origIdx: 0,
+        targetIdx: 0,
+        origTop: 0,
+        origBottom: 0,
+        origHeight: 0,
+        origCenter: 0,
+        minTop: 0,
+        maxBottom: 0,
+        startScrollTop: list.scrollTop,
+        lastMovePing: 0,
+        scrollRaf: 0,
+      };
+    });
+    row.addEventListener('pointermove', (e) => {
+      const d = vPtrDrag;
+      if (!d || d.id !== t.id || d.pointerId !== e.pointerId) return;
+      d.lastClientX = e.clientX;
+      d.lastClientY = e.clientY;
+      if (!d.active) {
+        if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) < 5) return;
+        d.active = true;
+        try {
+          row.setPointerCapture(e.pointerId);
+          d.captured = true;
+        } catch {}
+        const isPinned = row.dataset.pinned === '1';
+        const sectionRows = Array.from(list.querySelectorAll('.vtab')).filter(
+          (n) => (n.dataset.pinned === '1') === isPinned
+        );
+        d.items = sectionRows.map((n) => {
+          const r = n.getBoundingClientRect();
+          return {
+            id: Number(n.dataset.id),
+            el: n,
+            top: r.top,
+            bottom: r.bottom,
+            height: r.height,
+            center: r.top + r.height / 2,
+          };
+        });
+        d.origIdx = d.items.findIndex((it) => it.id === t.id);
+        if (d.origIdx < 0) d.origIdx = 0;
+        d.targetIdx = d.origIdx;
+        const cur = d.items[d.origIdx];
+        d.origTop = cur ? cur.top : row.getBoundingClientRect().top;
+        d.origBottom = cur ? cur.bottom : row.getBoundingClientRect().bottom;
+        d.origHeight = cur ? cur.height : row.getBoundingClientRect().height;
+        d.origCenter = d.origTop + d.origHeight / 2;
+        d.minTop = d.items.length ? d.items[0].top : d.origTop;
+        d.maxBottom = d.items.length ? d.items[d.items.length - 1].bottom : d.origBottom;
+        d.startScrollTop = list.scrollTop;
+
+        for (const it of d.items) {
+          if (it.id !== t.id) it.el.classList.add('vtab-slide-anim');
+        }
+        row.classList.add('vtab-live-drag');
+        post({ type: 'tab_drag_start', id: t.id });
       }
-    };
-    row.ondragover = (e) => {
-      if (!dragId || dragId === t.id) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      const r = row.getBoundingClientRect();
-      const after = e.clientY >= r.top + r.height / 2;
-      row.classList.toggle('drag-before', !after);
-      row.classList.toggle('drag-after', after);
-    };
-    row.ondragleave = () => row.classList.remove('drag-before', 'drag-after');
-    row.ondrop = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const r = row.getBoundingClientRect();
-      const after = e.clientY >= r.top + r.height / 2;
-      row.classList.remove('drag-before', 'drag-after');
-      dropInside = true;
-      if (dragId && dragId !== t.id) {
-        post({ type: 'reorder_tab', from: dragId, to: t.id, after });
+      updateVTabDragVisuals(d, e.clientX, e.clientY);
+      if (!d.tornOff && !d.scrollRaf) {
+        const lr = list.getBoundingClientRect();
+        if (e.clientY < lr.top + 32 || e.clientY > lr.bottom - 32) {
+          d.scrollRaf = requestAnimationFrame(tickVAutoScroll);
+        }
       }
-    };
-    row.ondragend = () => {
-      const tid = dragId;
-      const wasInside = dropInside;
-      dragId = null;
-      dropInside = false;
-      list.classList.remove('drop-end');
-      list.querySelectorAll('.vtab').forEach(el => el.classList.remove('dragging', 'drag-before', 'drag-after'));
-      if (tid) {
-        post({ type: 'tab_drag_end', id: tid, dropped_inside: wasInside });
-      }
-      if (pendingRenderState) {
-        const next = pendingRenderState;
-        pendingRenderState = null;
-        render(next);
-      }
-    };
+    });
+    row.addEventListener('pointerup', (e) => {
+      if (!vPtrDrag || vPtrDrag.id !== t.id || vPtrDrag.pointerId !== e.pointerId) return;
+      finishVTabDrag(false);
+    });
+    row.addEventListener('pointercancel', (e) => {
+      if (!vPtrDrag || vPtrDrag.id !== t.id || vPtrDrag.pointerId !== e.pointerId) return;
+      finishVTabDrag(true);
+    });
     if (t.is_focused_active) {
       activeRowEl = row;
       focusedId = t.id;
@@ -457,30 +763,6 @@ function render(s) {
     lastFocusedId = null;
   }
 }
-
-const vtList = document.getElementById('vt-list');
-vtList.addEventListener('dragover', (e) => {
-  if (dragId) {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    const rows = vtList.querySelectorAll('.vtab');
-    const last = rows[rows.length - 1];
-    vtList.classList.toggle('drop-end', !last || e.clientY > last.getBoundingClientRect().bottom);
-  }
-});
-vtList.addEventListener('dragleave', () => vtList.classList.remove('drop-end'));
-vtList.addEventListener('drop', (e) => {
-  if (dragId) {
-    e.preventDefault();
-    vtList.classList.remove('drop-end');
-    dropInside = true;
-    const rows = vtList.querySelectorAll('.vtab');
-    const last = rows[rows.length - 1];
-    if (last && e.clientY >= last.getBoundingClientRect().bottom) {
-      post({ type: 'move_tab_edge', id: dragId, to_end: true });
-    }
-  }
-});
 
 const vtq = document.getElementById('vt-q');
 const vtClear = document.getElementById('vt-clear');
@@ -512,8 +794,38 @@ document.getElementById('btn-dedupe').onclick = () => post({ type: 'dedupe_tabs'
 window.chrome?.webview?.addEventListener('message', (ev) => {
   const msg = ev.data;
   if (msg && msg.type === 'state') render(msg.data);
-  else if (msg && msg.type === 'merge_preview') {
-    document.body.classList.toggle('merge-target', !!msg.active);
+  else if (msg && msg.type === 'tab_drag_force_cancel') {
+    if (vPtrDrag) finishVTabDrag(true);
+    if (vGrpDrag) finishVGrpDrag(true);
+  } else if (msg && msg.type === 'merge_preview') {
+    const active = !!msg.active;
+    document.body.classList.toggle('merge-target', active);
+    const line = document.getElementById('vt-merge-line');
+    if (active && typeof msg.y === 'number') {
+      const list = document.getElementById('vt-list');
+      // Convert window client y into vtabs viewport y (chrome topbar sits above vtabs!)
+      const topOffset = lastState?.settings?.show_bookmark_bar ? 114 : 82;
+      const localY = msg.y - topOffset;
+      const rows = Array.from(list.querySelectorAll('.vtab'));
+      let insertIdx = rows.length;
+      let lineY = list.getBoundingClientRect().top + 4;
+      if (rows.length) {
+        lineY = rows[rows.length - 1].getBoundingClientRect().bottom + 1;
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i].getBoundingClientRect();
+          if (localY < r.top + r.height / 2) {
+            insertIdx = i;
+            lineY = r.top - 2;
+            break;
+          }
+        }
+      }
+      line.style.top = `${Math.max(4, Math.round(lineY))}px`;
+      line.style.display = 'block';
+      post({ type: 'merge_preview_index', index: insertIdx });
+    } else {
+      line.style.display = 'none';
+    }
   }
 });
 post({ type: 'vtabs_ready' });

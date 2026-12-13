@@ -18,9 +18,11 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
-    InvalidateRect, MonitorFromRect, MonitorFromWindow, ScreenToClient, HBRUSH, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, RoundRect,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{
@@ -37,7 +39,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON,
+};
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, FOLDERID_Desktop, IFileOpenDialog,
     ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteW,
@@ -47,20 +51,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
     GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow,
-    IsWindowVisible,
-    IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageTimeoutW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST, IDC_ARROW, IDC_SIZEWE, IDYES, MB_ICONWARNING, MB_YESNO, NCCALCSIZE_PARAMS,
-    SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
-    WM_ACTIVATE, WM_APP, WM_APPCOMMAND, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageTimeoutW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongW, SetWindowPlacement,
+    SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZEWE, IDYES, LWA_ALPHA,
+    MB_ICONWARNING, MB_YESNO, NCCALCSIZE_PARAMS, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_APPCOMMAND,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SIZE, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW,
+    WS_POPUP,
 };
 
 const COPYDATA_OPEN_URL_MAGIC: usize = 0x4352_4252;
@@ -663,19 +668,79 @@ pub fn cursor_screen_pos() -> Option<POINT> {
     }
 }
 
-pub fn send_merge_preview(sender: HWND, target: HWND, active: bool) {
+thread_local! {
+    static OPEN_WINDOWS: RefCell<Vec<Rc<BrowserApp>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn register_window(app: &Rc<BrowserApp>) {
+    let hwnd = app.hwnd.get();
+    OPEN_WINDOWS.with(|list| {
+        let mut v = list.borrow_mut();
+        if !v.iter().any(|w| w.hwnd.get() == hwnd) {
+            v.push(Rc::clone(app));
+        }
+    });
+}
+
+pub fn unregister_window(hwnd: HWND) -> usize {
+    OPEN_WINDOWS.with(|list| {
+        let mut v = list.borrow_mut();
+        v.retain(|w| w.hwnd.get() != hwnd);
+        v.len()
+    })
+}
+
+pub fn find_in_process_window(hwnd: HWND) -> Option<Rc<BrowserApp>> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    OPEN_WINDOWS.with(|list| {
+        list.borrow()
+            .iter()
+            .find(|w| w.hwnd.get() == hwnd && !w.closing.get())
+            .cloned()
+    })
+}
+
+pub fn open_window_count() -> usize {
+    OPEN_WINDOWS.with(|list| list.borrow().len())
+}
+
+pub fn clear_all_windows() {
+    OPEN_WINDOWS.with(|list| {
+        list.borrow_mut().clear();
+    });
+}
+
+pub fn is_left_mouse_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+pub fn is_escape_pressed() -> bool {
+    unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+pub fn send_merge_preview_at(sender: HWND, target: HWND, active: bool, screen_pos: Option<(i32, i32)>) {
     if target.0.is_null() {
+        return;
+    }
+    if let Some(target_app) = find_in_process_window(target) {
+        webview::set_merge_preview_at(&target_app, active, screen_pos);
         return;
     }
     unsafe {
         if !IsWindow(target).as_bool() {
             return;
         }
-        let flag: u8 = u8::from(active);
+        let json = match screen_pos {
+            Some((sx, sy)) => format!(r#"{{"active":{},"sx":{sx},"sy":{sy}}}"#, active),
+            None => format!(r#"{{"active":{}}}"#, active),
+        };
+        let bytes = json.as_bytes();
         let cds = CopyDataStruct {
             dw_data: COPYDATA_MERGE_PREVIEW_MAGIC,
-            cb_data: 1,
-            lp_data: &flag as *const u8 as *const std::ffi::c_void,
+            cb_data: bytes.len() as u32,
+            lp_data: bytes.as_ptr() as *const std::ffi::c_void,
         };
         let mut result: usize = 0;
         let _ = SendMessageTimeoutW(
@@ -729,6 +794,7 @@ pub const TIMER_CLOSE_FINISH: usize = 1003;
 pub const TIMER_DL_BANNER: usize = 1004;
 pub const TIMER_ENV_RETRY: usize = 1005;
 pub const TIMER_DL_POLL: usize = 1006;
+pub const TIMER_TAB_DRAG: usize = 1007;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
 pub const WM_APP_ASYNC_EVENT: u32 = WM_APP + 2;
 pub const WM_APP_DEFERRED_ACTION: u32 = WM_APP + 4;
@@ -853,6 +919,13 @@ pub struct BrowserApp {
     pub initial_url: RefCell<Option<String>>,
     pub initial_pos: Cell<Option<(i32, i32)>>,
     pub merge_hover_hwnd: Cell<HWND>,
+    pub drag_ghost_hwnd: Cell<HWND>,
+    pub dock_overlay_hwnd: Cell<HWND>,
+    pub drag_ghost_text: RefCell<(String, String)>,
+    pub drag_active_tab: Cell<Option<u64>>,
+    pub drag_dock_side: Cell<Option<ActivePane>>,
+    pub drag_insert_index: Cell<Option<usize>>,
+    pub drag_single_win_offset: Cell<Option<(i32, i32)>>,
     pub env: RefCell<Option<ICoreWebView2Environment>>,
     pub chrome_ctrl: RefCell<Option<ICoreWebView2Controller>>,
     pub chrome_wv: RefCell<Option<ICoreWebView2>>,
@@ -901,6 +974,13 @@ impl BrowserApp {
             initial_url: RefCell::new(initial_url),
             initial_pos: Cell::new(initial_pos),
             merge_hover_hwnd: Cell::new(HWND::default()),
+            drag_ghost_hwnd: Cell::new(HWND::default()),
+            dock_overlay_hwnd: Cell::new(HWND::default()),
+            drag_ghost_text: RefCell::new((String::new(), String::new())),
+            drag_active_tab: Cell::new(None),
+            drag_dock_side: Cell::new(None),
+            drag_insert_index: Cell::new(None),
+            drag_single_win_offset: Cell::new(None),
             env: RefCell::new(None),
             chrome_ctrl: RefCell::new(None),
             chrome_wv: RefCell::new(None),
@@ -1981,6 +2061,264 @@ impl BrowserApp {
         }
     }
 
+    pub fn start_tab_drag_timer(&self) {
+        let hwnd = self.hwnd.get();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_TAB_DRAG, 16, None);
+            }
+        }
+    }
+
+    pub fn stop_tab_drag_timer(&self) {
+        let hwnd = self.hwnd.get();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_TAB_DRAG);
+            }
+        }
+    }
+
+    /// Returns the screen-space bounding rectangle of this window's content area
+    /// (below chrome topbar and to the right of any vertical tab sidebar).
+    pub fn content_screen_rect(&self) -> Option<RECT> {
+        let hwnd = self.hwnd.get();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        unsafe {
+            if GetWindowRect(hwnd, &mut wr).is_err() || GetClientRect(hwnd, &mut cr).is_err() {
+                return None;
+            }
+        }
+        let (top_px, left_px) = {
+            let st = self.state.borrow();
+            (
+                self.scale(st.chrome_height_logical()),
+                self.scale(st.vertical_tabs_width_logical()),
+            )
+        };
+        // Map client (left_px, top_px) to screen coordinates cleanly
+        let mut origin = POINT {
+            x: left_px,
+            y: top_px,
+        };
+        let mut br = POINT {
+            x: cr.right,
+            y: cr.bottom,
+        };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin);
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut br);
+        }
+        if br.x <= origin.x || br.y <= origin.y {
+            return None;
+        }
+        Some(RECT {
+            left: origin.x,
+            top: origin.y,
+            right: br.x,
+            bottom: br.y,
+        })
+    }
+
+    pub fn show_drag_ghost(self: &Rc<Self>, screen_x: i32, screen_y: i32, title: &str, subtitle: &str) {
+        let changed = {
+            let mut txt = self.drag_ghost_text.borrow_mut();
+            if txt.0 != title || txt.1 != subtitle {
+                txt.0 = title.to_string();
+                txt.1 = subtitle.to_string();
+                true
+            } else {
+                false
+            }
+        };
+        let w = self.scale(252);
+        let h = self.scale(56);
+        let x = screen_x + self.scale(14);
+        let y = screen_y + self.scale(14);
+
+        let mut ghwnd = self.drag_ghost_hwnd.get();
+        if ghwnd.0.is_null() || !unsafe { IsWindow(ghwnd).as_bool() } {
+            let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
+                return;
+            };
+            let raw_ptr = Rc::into_raw(Rc::clone(self));
+            let created = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_TOPMOST
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOOLWINDOW,
+                    w!("CBrowserDragGhost"),
+                    w!(""),
+                    WS_POPUP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    self.hwnd.get(),
+                    None,
+                    hinstance,
+                    Some(raw_ptr as *const std::ffi::c_void),
+                )
+            };
+            match created {
+                Ok(h) => {
+                    unsafe {
+                        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 236, LWA_ALPHA);
+                        let corner = DWMWCP_ROUND;
+                        let _ = DwmSetWindowAttribute(
+                            h,
+                            DWMWA_WINDOW_CORNER_PREFERENCE,
+                            &corner as *const _ as *const std::ffi::c_void,
+                            std::mem::size_of_val(&corner) as u32,
+                        );
+                    }
+                    self.drag_ghost_hwnd.set(h);
+                    ghwnd = h;
+                }
+                Err(_) => {
+                    unsafe {
+                        drop(Rc::from_raw(raw_ptr));
+                    }
+                    return;
+                }
+            }
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                ghwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE,
+            );
+            if !IsWindowVisible(ghwnd).as_bool() {
+                let _ = ShowWindow(ghwnd, SW_SHOWNOACTIVATE);
+                let _ = InvalidateRect(ghwnd, None, true);
+            } else if changed {
+                let _ = InvalidateRect(ghwnd, None, true);
+            }
+        }
+    }
+
+    pub fn hide_drag_ghost(&self) {
+        let ghwnd = self.drag_ghost_hwnd.get();
+        if !ghwnd.0.is_null() && unsafe { IsWindow(ghwnd).as_bool() } {
+            unsafe {
+                let _ = ShowWindow(ghwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn show_dock_overlay(self: &Rc<Self>, side: Option<ActivePane>) {
+        let prev = self.drag_dock_side.get();
+        self.drag_dock_side.set(side);
+        let Some(pane) = side else {
+            let dhwnd = self.dock_overlay_hwnd.get();
+            if !dhwnd.0.is_null() && unsafe { IsWindow(dhwnd).as_bool() } {
+                unsafe {
+                    let _ = ShowWindow(dhwnd, SW_HIDE);
+                }
+            }
+            return;
+        };
+        let Some(rc) = self.content_screen_rect() else {
+            return;
+        };
+        let pad = self.scale(8);
+        let total_w = (rc.right - rc.left).max(120);
+        let half_w = total_w / 2;
+        let (x, w) = match pane {
+            ActivePane::Left => (rc.left + pad, (half_w - pad * 2).max(60)),
+            ActivePane::Right => (rc.left + half_w + pad, (total_w - half_w - pad * 2).max(60)),
+        };
+        let y = rc.top + pad;
+        let h = (rc.bottom - rc.top - pad * 2).max(60);
+
+        let mut dhwnd = self.dock_overlay_hwnd.get();
+        if dhwnd.0.is_null() || !unsafe { IsWindow(dhwnd).as_bool() } {
+            let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
+                return;
+            };
+            let raw_ptr = Rc::into_raw(Rc::clone(self));
+            let created = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_TOPMOST
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOOLWINDOW,
+                    w!("CBrowserDockOverlay"),
+                    w!(""),
+                    WS_POPUP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    self.hwnd.get(),
+                    None,
+                    hinstance,
+                    Some(raw_ptr as *const std::ffi::c_void),
+                )
+            };
+            match created {
+                Ok(h) => {
+                    unsafe {
+                        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 108, LWA_ALPHA);
+                        let corner = DWMWCP_ROUND;
+                        let _ = DwmSetWindowAttribute(
+                            h,
+                            DWMWA_WINDOW_CORNER_PREFERENCE,
+                            &corner as *const _ as *const std::ffi::c_void,
+                            std::mem::size_of_val(&corner) as u32,
+                        );
+                    }
+                    self.dock_overlay_hwnd.set(h);
+                    dhwnd = h;
+                }
+                Err(_) => {
+                    unsafe {
+                        drop(Rc::from_raw(raw_ptr));
+                    }
+                    return;
+                }
+            }
+        }
+        unsafe {
+            let _ = SetWindowPos(dhwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            if !IsWindowVisible(dhwnd).as_bool() || prev != side {
+                let _ = ShowWindow(dhwnd, SW_SHOWNOACTIVATE);
+                let _ = InvalidateRect(dhwnd, None, true);
+            }
+        }
+    }
+
+    pub fn destroy_drag_overlays(&self) {
+        let ghwnd = self.drag_ghost_hwnd.replace(HWND::default());
+        if !ghwnd.0.is_null() && unsafe { IsWindow(ghwnd).as_bool() } {
+            unsafe {
+                let _ = DestroyWindow(ghwnd);
+            }
+        }
+        let dhwnd = self.dock_overlay_hwnd.replace(HWND::default());
+        if !dhwnd.0.is_null() && unsafe { IsWindow(dhwnd).as_bool() } {
+            unsafe {
+                let _ = DestroyWindow(dhwnd);
+            }
+        }
+        self.drag_dock_side.set(None);
+        self.drag_active_tab.set(None);
+        self.drag_insert_index.set(None);
+        self.drag_single_win_offset.set(None);
+    }
+
     pub fn request_close(self: &Rc<Self>) {
         if self.closing.get() || self.confirming_close.get() {
             return;
@@ -2075,6 +2413,8 @@ impl BrowserApp {
         let popup_hwnd = self.popup_hwnd.get();
         let submenu_hwnd = self.submenu_hwnd.get();
         let main_hwnd = self.hwnd.get();
+        self.stop_tab_drag_timer();
+        self.destroy_drag_overlays();
         if !main_hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(main_hwnd, TIMER_CLOSE_FINISH);
@@ -2451,10 +2791,38 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
             );
         }
 
+        let ghost_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(drag_ghost_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH::default(),
+            lpszClassName: w!("CBrowserDragGhost"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&ghost_wc);
+
+        let dock_wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(dock_overlay_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH::default(),
+            lpszClassName: w!("CBrowserDockOverlay"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&dock_wc);
+
         let _ = SetTimer(hwnd, TIMER_SLEEP_CHECK, 60_000, None);
 
-        // Background GitHub Releases update check (delayed 2.5s -> zero startup impact!)
-        crate::updater::spawn_update_check(hwnd, WM_APP_UPDATE_EVENT, false, 2500);
+        register_window(app);
+
+        // Background GitHub Releases update check only on the first window
+        if open_window_count() == 1 {
+            crate::updater::spawn_update_check(hwnd, WM_APP_UPDATE_EVENT, false, 2500);
+        }
 
         // Show immediately so perceived launch delay is virtually zero!
         let _ = ShowWindow(hwnd, if start_max { SW_MAXIMIZE } else { SW_SHOW });
@@ -2897,12 +3265,29 @@ unsafe extern "system" fn main_wnd_proc(
                     if !is_sender_same_crbrowser_exe(sender) {
                         return LRESULT(0);
                     }
-                    let active = if cds.cb_data > 0 && !cds.lp_data.is_null() {
-                        *(cds.lp_data as *const u8) != 0
-                    } else {
-                        false
-                    };
-                    webview::set_merge_preview(&app, active);
+                    let mut active = false;
+                    let mut screen_pos: Option<(i32, i32)> = None;
+                    if cds.cb_data > 0 && !cds.lp_data.is_null() {
+                        if cds.cb_data == 1 {
+                            active = *(cds.lp_data as *const u8) != 0;
+                        } else {
+                            let slice = std::slice::from_raw_parts(
+                                cds.lp_data as *const u8,
+                                cds.cb_data as usize,
+                            );
+                            if let Ok(s) = std::str::from_utf8(slice) {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+                                    active = v["active"].as_bool().unwrap_or(false);
+                                    if let (Some(sx), Some(sy)) =
+                                        (v["sx"].as_i64(), v["sy"].as_i64())
+                                    {
+                                        screen_pos = Some((sx as i32, sy as i32));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    webview::set_merge_preview_at(&app, active, screen_pos);
                     return LRESULT(1);
                 } else if cds.dw_data == COPYDATA_MERGE_TAB_MAGIC
                     && cds.cb_data > 0
@@ -2925,7 +3310,7 @@ unsafe extern "system" fn main_wnd_proc(
                                 (st.storage.incognito, st.storage.profile_id.clone())
                             };
                             if src_incog == my_incog && src_profile == my_profile {
-                                webview::set_merge_preview(&app, false);
+                                webview::set_merge_preview_at(&app, false, None);
                                 if IsIconic(hwnd).as_bool() {
                                     let _ = ShowWindow(hwnd, SW_RESTORE);
                                 }
@@ -2933,7 +3318,11 @@ unsafe extern "system" fn main_wnd_proc(
                                 let url = v["url"].as_str().unwrap_or("crbrowser://newtab");
                                 let title = v["title"].as_str().unwrap_or("");
                                 let pinned = v["pinned"].as_bool().unwrap_or(false);
-                                webview::accept_merged_tab(&app, url, title, pinned);
+                                let insert_index = v["insert_index"]
+                                    .as_u64()
+                                    .map(|n| n as usize)
+                                    .or_else(|| app.drag_insert_index.get());
+                                webview::accept_merged_tab_at(&app, url, title, pinned, insert_index);
                                 return LRESULT(1);
                             }
                         }
@@ -3042,6 +3431,8 @@ unsafe extern "system" fn main_wnd_proc(
                 }
             } else if wparam.0 == TIMER_DL_POLL {
                 webview::poll_active_downloads(&app);
+            } else if wparam.0 == TIMER_TAB_DRAG {
+                webview::poll_active_tab_drag(&app);
             }
             LRESULT(0)
         }
@@ -3055,13 +3446,18 @@ unsafe extern "system" fn main_wnd_proc(
             if !app.closing.get() {
                 crate::storage::flush_disk_writes();
             }
+            app.stop_tab_drag_timer();
+            app.destroy_drag_overlays();
             clear_async_events_for_hwnd(hwnd);
-            let extra_dirs: Vec<std::path::PathBuf> =
-                std::mem::take(&mut app.state.borrow_mut().extra_incognito_dirs);
-            for d in extra_dirs {
-                crate::storage::cleanup_incognito_dir(&d);
+            let remaining = unregister_window(hwnd);
+            if remaining == 0 {
+                let extra_dirs: Vec<std::path::PathBuf> =
+                    std::mem::take(&mut app.state.borrow_mut().extra_incognito_dirs);
+                for d in extra_dirs {
+                    crate::storage::cleanup_incognito_dir(&d);
+                }
+                app.state.borrow().storage.cleanup_incognito();
             }
-            app.state.borrow().storage.cleanup_incognito();
             // Drop the Rc stored in GWLP_USERDATA
             let ptr = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
                 hwnd,
@@ -3071,7 +3467,9 @@ unsafe extern "system" fn main_wnd_proc(
             if !ptr.is_null() {
                 drop(Rc::from_raw(ptr));
             }
-            PostQuitMessage(0);
+            if remaining == 0 {
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
 
@@ -3220,6 +3618,214 @@ unsafe extern "system" fn submenu_wnd_proc(
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DESTROY => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                0,
+            ) as *const BrowserApp;
+            if !ptr.is_null() {
+                drop(Rc::from_raw(ptr));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn drag_ghost_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
+        if lparam.0 != 0 {
+            let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            if !cs.lpCreateParams.is_null() {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                    cs.lpCreateParams as isize,
+                );
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let Some(app) = get_app(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let is_light = app.state.borrow().storage.settings.theme == "light";
+            let (bg_col, border_col, title_col, sub_col) = if is_light {
+                (
+                    COLORREF(0x00FF_FFFF),
+                    COLORREF(0x00FF_8C4F),
+                    COLORREF(0x0022_1C1A),
+                    COLORREF(0x00D4_6A2E),
+                )
+            } else {
+                (
+                    COLORREF(0x0024_1B18),
+                    COLORREF(0x00FF_8C4F),
+                    COLORREF(0x00F5_F2F0),
+                    COLORREF(0x00FF_A86B),
+                )
+            };
+            let bg = CreateSolidBrush(bg_col);
+            let pen = CreatePen(PS_SOLID, 2, border_col);
+            let old_brush = SelectObject(hdc, bg);
+            let old_pen = SelectObject(hdc, pen);
+            let r = app.scale(12);
+            let _ = RoundRect(hdc, 1, 1, rc.right - 1, rc.bottom - 1, r, r);
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            let _ = DeleteObject(bg);
+            let _ = DeleteObject(pen);
+
+            let (title, sub) = {
+                let g = app.drag_ghost_text.borrow();
+                (g.0.clone(), g.1.clone())
+            };
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let pad_x = app.scale(12);
+
+            // Title row
+            let font_t = CreateFontW(
+                -app.scale(13),
+                0,
+                0,
+                0,
+                600,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                w!("Segoe UI"),
+            );
+            let old_font = SelectObject(hdc, font_t);
+            SetTextColor(hdc, title_col);
+            let mut trc = RECT {
+                left: pad_x,
+                top: app.scale(7),
+                right: rc.right - pad_x,
+                bottom: app.scale(28),
+            };
+            let mut title_w: Vec<u16> = title.encode_utf16().collect();
+            let _ = DrawTextW(
+                hdc,
+                &mut title_w,
+                &mut trc,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(font_t);
+
+            // Subtitle / action hint row
+            let font_s = CreateFontW(
+                -app.scale(11),
+                0,
+                0,
+                0,
+                500,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                w!("Segoe UI"),
+            );
+            let old_font2 = SelectObject(hdc, font_s);
+            SetTextColor(hdc, sub_col);
+            let mut src_rc = RECT {
+                left: pad_x,
+                top: app.scale(28),
+                right: rc.right - pad_x,
+                bottom: rc.bottom - app.scale(6),
+            };
+            let mut sub_w: Vec<u16> = sub.encode_utf16().collect();
+            let _ = DrawTextW(
+                hdc,
+                &mut sub_w,
+                &mut src_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old_font2);
+            let _ = DeleteObject(font_s);
+
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ptr = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                0,
+            ) as *const BrowserApp;
+            if !ptr.is_null() {
+                drop(Rc::from_raw(ptr));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn dock_overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NCCREATE {
+        if lparam.0 != 0 {
+            let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            if !cs.lpCreateParams.is_null() {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                    cs.lpCreateParams as isize,
+                );
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let Some(app) = get_app(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let fill = CreateSolidBrush(COLORREF(0x00FF_8C4F)); // BGR for #4F8CFF accent
+            let border = CreatePen(PS_SOLID, 3, COLORREF(0x00FF_B878));
+            let old_b = SelectObject(hdc, fill);
+            let old_p = SelectObject(hdc, border);
+            let r = app.scale(14);
+            let _ = RoundRect(hdc, 2, 2, rc.right - 2, rc.bottom - 2, r, r);
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            let _ = DeleteObject(fill);
+            let _ = DeleteObject(border);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
         }
         WM_DESTROY => {
             let ptr = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(

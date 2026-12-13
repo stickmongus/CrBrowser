@@ -3,7 +3,7 @@ use crate::code_runner;
 use crate::ext_store::{self, BrowserExtensionMeta};
 use crate::extensions;
 use crate::pages;
-use crate::state::{ActiveDownloadTracker, ActivePane, ClosedTab, PopupKind};
+use crate::state::{ActiveDownloadTracker, ActivePane, ClosedTab, PopupKind, Tab, TabHostRef};
 use crate::storage::{
     new_id, now_millis, Bookmark, DownloadRecord, SavedTab, ScrapItem, SpeedDialItem, TabGroup,
     WorkspacePreset,
@@ -1528,11 +1528,13 @@ fn ensure_tab_webview_with_popup(
                 }
             };
 
+            let host_ref = TabHostRef::new(&app_clone, tab_id);
             let tab_init = {
                 let mut st = app_clone.state.borrow_mut();
                 if let Some(tab) = st.tab_by_id_mut(tab_id) {
                     tab.controller = Some(ctrl.clone());
                     tab.webview = Some(wv.clone());
+                    tab.host_ref = Some(Rc::clone(&host_ref));
                     tab.webview_creating = false;
                     tab.last_active_ms = now_millis();
                     Some((tab.url.clone(), tab.muted, tab.mobile_view))
@@ -1551,7 +1553,7 @@ fn ensure_tab_webview_with_popup(
 
             let is_init_internal = pages::is_internal_url(&initial_url);
             apply_content_color_scheme(&app_clone, &ctrl, &wv, is_init_internal);
-            configure_content_webview(&app_clone, tab_id, &ctrl, &wv, muted, mobile);
+            configure_content_webview(&app_clone, tab_id, host_ref, &ctrl, &wv, muted, mobile);
 
             if let Some((nw_args, deferral)) = popup_opt {
                 // Attach new WebView directly so OAuth / payment / auth popups keep window.opener & postMessage!
@@ -1582,6 +1584,7 @@ fn ensure_tab_webview_with_popup(
 fn configure_content_webview(
     app: &Rc<BrowserApp>,
     tab_id: u64,
+    host: Rc<TabHostRef>,
     ctrl: &ICoreWebView2Controller,
     wv: &ICoreWebView2,
     muted: bool,
@@ -1656,11 +1659,12 @@ fn configure_content_webview(
         };
 
         if let Ok(recv) = unsafe { wv.GetDevToolsProtocolEventReceiver(w!("Fetch.requestPaused")) } {
-            let app_c = Rc::clone(app);
+            let host_c = Rc::clone(&host);
             let wv_c = wv.clone();
             let mut token = EventRegistrationToken::default();
             let handler =
                 DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
                     let Some(args) = args else { return Ok(()) };
                     let mut json_raw = PWSTR::null();
                     unsafe {
@@ -1867,11 +1871,12 @@ fn configure_content_webview(
 
     // 2. NavigationStarting
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let ctrl_c = ctrl.clone();
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let Some(args) = args else { return Ok(()) };
             let mut uri_raw = PWSTR::null();
             let uri = unsafe {
@@ -2047,10 +2052,11 @@ fn configure_content_webview(
 
     // 3. DOMContentLoaded -> Cosmetic adblock + Built-in extensions + UserScripts + internal page bootstrap
     if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let (
                 is_internal,
                 apply_adblock,
@@ -2162,10 +2168,11 @@ fn configure_content_webview(
 
     // 4. NavigationCompleted (history recording + custom dark error page!)
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let Some(args) = args else { return Ok(()) };
             let mut is_success = windows::Win32::Foundation::BOOL(1);
             let mut err_status = COREWEBVIEW2_WEB_ERROR_STATUS(0);
@@ -2323,10 +2330,11 @@ fn configure_content_webview(
 
     // 5. SourceChanged & HistoryChanged
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = SourceChangedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let mut s_raw = PWSTR::null();
             let src = unsafe {
                 if wv_c.Source(&mut s_raw).is_ok() {
@@ -2374,10 +2382,11 @@ fn configure_content_webview(
     }
 
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = HistoryChangedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let (b, f) = unsafe {
                 let mut cb = windows::Win32::Foundation::BOOL(0);
                 let mut cf = windows::Win32::Foundation::BOOL(0);
@@ -2402,10 +2411,11 @@ fn configure_content_webview(
 
     // 6. DocumentTitleChanged
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = DocumentTitleChangedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let mut t_raw = PWSTR::null();
             let title = unsafe {
                 if wv_c.DocumentTitle(&mut t_raw).is_ok() {
@@ -2439,10 +2449,11 @@ fn configure_content_webview(
 
     // 7. FaviconChanged (real site favicons on Chrome tabs!)
     if let Ok(wv15) = wv.cast::<ICoreWebView2_15>() {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let wv15_c = wv15.clone();
         let mut token = EventRegistrationToken::default();
         let handler = FaviconChangedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let mut f_raw = PWSTR::null();
             let fav = unsafe {
                 if wv15_c.FaviconUri(&mut f_raw).is_ok() {
@@ -2467,10 +2478,11 @@ fn configure_content_webview(
 
     // 8. Audio / Mute status changed
     if let Ok(wv8) = wv.cast::<ICoreWebView2_8>() {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let wv8_c = wv8.clone();
         let mut token = EventRegistrationToken::default();
         let h_audio = IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let mut playing = windows::Win32::Foundation::BOOL(0);
             unsafe {
                 let _ = wv8_c.IsDocumentPlayingAudio(&mut playing);
@@ -2485,10 +2497,11 @@ fn configure_content_webview(
             let _ = wv8.add_IsDocumentPlayingAudioChanged(&h_audio, &mut token);
         }
 
-        let app_m = Rc::clone(app);
+        let host_m = Rc::clone(&host);
         let wv8_m = wv8.clone();
         let mut token2 = EventRegistrationToken::default();
         let h_mute = IsMutedChangedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_m, tab_id)) = host_m.resolve() else { return Ok(()); };
             let mut muted = windows::Win32::Foundation::BOOL(0);
             unsafe {
                 let _ = wv8_m.IsMuted(&mut muted);
@@ -2506,9 +2519,10 @@ fn configure_content_webview(
 
     // 9. GotFocus -> track active pane in Split View + hide transient popups!
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let mut token = EventRegistrationToken::default();
         let handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             app_c.hide_popup();
             let (pane_changed, was_suspended) = {
                 let mut st = app_c.state.borrow_mut();
@@ -2545,10 +2559,11 @@ fn configure_content_webview(
 
     // 10. ZoomFactorChanged (also persists Ctrl+Wheel / pinch zoom per-host!)
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let ctrl_c = ctrl.clone();
         let mut token = EventRegistrationToken::default();
         let handler = ZoomFactorChangedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let mut z = 1.0f64;
             unsafe {
                 let _ = ctrl_c.ZoomFactor(&mut z);
@@ -2585,10 +2600,11 @@ fn configure_content_webview(
 
     // 11. HTML5 Video Fullscreen support (e.g. YouTube fullscreen; only for visible tabs!)
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let (is_visible, currently_fs) = {
                 let st = app_c.state.borrow();
                 (
@@ -2615,9 +2631,10 @@ fn configure_content_webview(
 
     // 12. Smart Popup Blocker + New Window -> New Tab!
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let mut token = EventRegistrationToken::default();
         let handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let Some(args) = args else { return Ok(()) };
             let mut uri_raw = PWSTR::null();
             let mut user_init = windows::Win32::Foundation::BOOL(0);
@@ -2717,9 +2734,10 @@ fn configure_content_webview(
 
             // 13. Custom Download Manager (supports custom download folder + ask-where-to-save deferral)
     if let Ok(wv4) = wv.cast::<ICoreWebView2_4>() {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let mut token = EventRegistrationToken::default();
         let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+            let Some((app_c, _tab_id)) = host_c.resolve() else { return Ok(()); };
             let Some(args) = args else { return Ok(()) };
             unsafe {
                 let _ = args.SetHandled(true);
@@ -2777,9 +2795,10 @@ fn configure_content_webview(
     // 14. Clean Chrome-style Context Menu (strips Edge clutter, eliminates duplicates,
     //     places Link/Search at natural top positions, groups CrBrowser tools in a neat submenu!)
     if let Ok(wv11) = wv.cast::<ICoreWebView2_11>() {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let mut token = EventRegistrationToken::default();
         let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let Some(args) = args else { return Ok(()) };
             let Some(env) = app_c.env.borrow().clone() else {
                 return Ok(());
@@ -3079,9 +3098,10 @@ fn configure_content_webview(
 
     // 15. Internal page WebMessage bridge + safe inline-translate bridge for content pages
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let mut token = EventRegistrationToken::default();
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let Some(args) = args else { return Ok(()) };
             let mut src_raw = PWSTR::null();
             let src = unsafe {
@@ -3233,9 +3253,10 @@ fn configure_content_webview(
 
     // 15a. Site Permission Manager (Notification auto-block + per-site allow/deny rules!)
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let mut token = EventRegistrationToken::default();
         let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some((app_c, _tab_id)) = host_c.resolve() else { return Ok(()); };
             let Some(args) = args else { return Ok(()) };
             let mut uri_raw = PWSTR::null();
             let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
@@ -3311,9 +3332,10 @@ fn configure_content_webview(
     // 15b. WindowCloseRequested (allows website window.close() to close unpinned tabs cleanly,
     //      but NEVER lets a site close the very last tab and terminate the whole browser window!)
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let mut token = EventRegistrationToken::default();
         let handler = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let can_close = {
                 let st = app_c.state.borrow();
                 let is_pinned = st.tab_by_id(tab_id).map(|t| t.pinned).unwrap_or(false);
@@ -3331,10 +3353,11 @@ fn configure_content_webview(
 
     // 15c. ProcessFailed (distinguish browser-process exit vs renderer crash vs transient GPU/subframe exits!)
     {
-        let app_c = Rc::clone(app);
+        let host_c = Rc::clone(&host);
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
             let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
             if let Some(a) = args {
                 unsafe {
@@ -3388,7 +3411,7 @@ fn configure_content_webview(
     }
 
     // 16. Global keyboard shortcuts inside content webviews!
-    attach_accelerator_handler(ctrl, Rc::clone(app), false);
+    attach_accelerator_handler_for_tab(ctrl, Rc::clone(&host));
 }
 
 fn attach_accelerator_handler(
@@ -3420,6 +3443,46 @@ fn attach_accelerator_handler(
         };
 
         let handled = handle_shortcut(&app, vk, ctrl_down, shift_down, alt_down, is_chrome_ui, is_repeat);
+        if handled {
+            unsafe {
+                let _ = args.SetHandled(true);
+            }
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = ctrl.add_AcceleratorKeyPressed(&handler, &mut token);
+    }
+}
+
+fn attach_accelerator_handler_for_tab(ctrl: &ICoreWebView2Controller, host: Rc<TabHostRef>) {
+    let mut token = EventRegistrationToken::default();
+    let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+        let Some((app, _tab_id)) = host.resolve() else {
+            return Ok(());
+        };
+        let Some(args) = args else { return Ok(()) };
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+        let mut vk: u32 = 0;
+        unsafe {
+            let _ = args.KeyEventKind(&mut kind);
+            let _ = args.VirtualKey(&mut vk);
+        }
+        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+            && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        {
+            return Ok(());
+        }
+
+        let ctrl_down = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        let shift_down = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+        let alt_down = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+        let mut phys = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        let is_repeat = unsafe {
+            args.PhysicalKeyStatus(&mut phys).is_ok() && phys.WasKeyDown.as_bool()
+        };
+
+        let handled = handle_shortcut(&app, vk, ctrl_down, shift_down, alt_down, false, is_repeat);
         if handled {
             unsafe {
                 let _ = args.SetHandled(true);
@@ -5993,6 +6056,18 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 }
             }
         }
+        "reorder_group" => {
+            if let (Some(gid), Some(to_idx)) = (v["group_id"].as_str(), v["to_index"].as_u64()) {
+                if app.state.borrow_mut().reorder_group(gid, to_idx as usize) {
+                    app.state.borrow().save_session();
+                    push_ui_state(app);
+                }
+            }
+        }
+        "merge_preview_index" => {
+            let idx = v["index"].as_u64().map(|n| n as usize);
+            app.drag_insert_index.set(idx);
+        }
         "move_tab_edge" => {
             if let Some(id) = v["id"].as_u64() {
                 let to_end = v["to_end"].as_bool().unwrap_or(true);
@@ -6459,15 +6534,32 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                 toggle_reader_mode(app, id);
             }
         }
+        "tab_drag_start" => {
+            if let Some(id) = v["id"].as_u64() {
+                app.drag_active_tab.set(Some(id));
+                app.drag_dock_side.set(None);
+                app.drag_single_win_offset.set(None);
+            }
+        }
+        "tab_drag_detach_preview" => {
+            if let Some(id) = v["id"].as_u64() {
+                let active = v["active"].as_bool().unwrap_or(false);
+                handle_tab_drag_detach_preview(app, id, active);
+            }
+        }
         "tab_drag_move" => {
             if let Some(id) = v["id"].as_u64() {
                 handle_tab_drag_move(app, id);
             }
         }
+        "tab_drag_cancel" => {
+            cancel_active_tab_drag(app);
+        }
         "tab_drag_end" => {
             if let Some(id) = v["id"].as_u64() {
                 let dropped_inside = v["dropped_inside"].as_bool().unwrap_or(false);
-                handle_tab_drag_end(app, id, dropped_inside);
+                let cancelled = v["cancelled"].as_bool().unwrap_or(false);
+                handle_tab_drag_end(app, id, dropped_inside, cancelled);
             }
         }
         "open_qr_popup" => {
@@ -10040,8 +10132,29 @@ fn start_clip_current_page(app: &Rc<BrowserApp>, tab_id: u64, tag: String) {
     }
 }
 
-pub fn set_merge_preview(app: &BrowserApp, active: bool) {
-    let msg = json!({ "type": "merge_preview", "active": active });
+pub fn set_merge_preview_at(app: &BrowserApp, active: bool, screen_pos: Option<(i32, i32)>) {
+    if !active {
+        app.drag_insert_index.set(None);
+    }
+    let client_logical = screen_pos.and_then(|(sx, sy)| {
+        let hwnd = app.hwnd.get();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pt = windows::Win32::Foundation::POINT { x: sx, y: sy };
+        let ok = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt).as_bool() };
+        if !ok {
+            return None;
+        }
+        let dpi = (app.dpi.get().max(96)) as f64;
+        let lx = ((pt.x as f64) * 96.0 / dpi).round() as i32;
+        let ly = ((pt.y as f64) * 96.0 / dpi).round() as i32;
+        Some((lx, ly))
+    });
+    let msg = match client_logical {
+        Some((x, y)) => json!({ "type": "merge_preview", "active": active, "x": x, "y": y }),
+        None => json!({ "type": "merge_preview", "active": active }),
+    };
     let Ok(s) = serde_json::to_string(&msg) else {
         return;
     };
@@ -10056,7 +10169,13 @@ pub fn set_merge_preview(app: &BrowserApp, active: bool) {
     }
 }
 
-pub fn accept_merged_tab(app: &Rc<BrowserApp>, url: &str, title: &str, pinned: bool) {
+pub fn accept_merged_tab_at(
+    app: &Rc<BrowserApp>,
+    url: &str,
+    title: &str,
+    pinned: bool,
+    insert_index: Option<usize>,
+) {
     let hwnd = app.hwnd.get();
     unsafe {
         if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
@@ -10067,20 +10186,163 @@ pub fn accept_merged_tab(app: &Rc<BrowserApp>, url: &str, title: &str, pinned: b
         }
         let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
     }
-    create_tab(app, url, title, pinned, true, false);
+    let new_id = create_tab(app, url, title, pinned, true, false);
+    if let Some(idx) = insert_index {
+        let mut st = app.state.borrow_mut();
+        if let Some(cur_pos) = st.tabs.iter().position(|t| t.id == new_id) {
+            let tab = st.tabs.remove(cur_pos);
+            let pinned_count = st.tabs.iter().take_while(|t| t.pinned).count();
+            let clamped = if tab.pinned {
+                idx.min(pinned_count)
+            } else {
+                idx.clamp(pinned_count, st.tabs.len())
+            };
+            st.tabs.insert(clamped, tab);
+            st.save_session();
+        }
+    }
+    app.drag_insert_index.set(None);
     app.state
         .borrow_mut()
         .set_toast("다른 창의 탭을 합쳤습니다", "success");
     push_ui_state(app);
 }
 
+fn init_window_with_existing_env(
+    new_app: Rc<BrowserApp>,
+    env: ICoreWebView2Environment,
+    transferred_tab: Tab,
+) {
+    *new_app.env.borrow_mut() = Some(env.clone());
+    let new_id = {
+        let mut st = new_app.state.borrow_mut();
+        st.insert_transferred_tab(transferred_tab, Some(0))
+    };
+    let (ctrl_opt, host_opt) = {
+        let st = new_app.state.borrow();
+        st.tab_by_id(new_id)
+            .map(|t| (t.controller.clone(), t.host_ref.clone()))
+            .unwrap_or((None, None))
+    };
+    if let Some(hr) = host_opt {
+        hr.rebind(&new_app, new_id);
+    }
+    if let Some(ctrl) = ctrl_opt {
+        unsafe {
+            let _ = ctrl.SetParentWindow(new_app.hwnd.get());
+            let _ = ctrl.NotifyParentWindowPositionChanged();
+        }
+    } else {
+        ensure_tab_webview(&new_app, new_id);
+    }
+    init_chrome_webview(Rc::clone(&new_app), env.clone());
+    init_popup_webview(Rc::clone(&new_app), env);
+    if new_app.state.borrow().storage.settings.vertical_tabs && !new_app.state.borrow().app_mode {
+        ensure_vtabs_webview(&new_app);
+    }
+    new_app.layout_webviews();
+    new_app.update_window_title();
+    new_app.state.borrow().save_session();
+    push_ui_state(&new_app);
+}
+
+fn transfer_live_tab_to_window(
+    src: &Rc<BrowserApp>,
+    tab_id: u64,
+    dst: &Rc<BrowserApp>,
+    insert_index: Option<usize>,
+) -> bool {
+    let (src_incog, src_profile) = {
+        let st = src.state.borrow();
+        (st.storage.incognito, st.storage.profile_id.clone())
+    };
+    let (dst_incog, dst_profile) = {
+        let st = dst.state.borrow();
+        (st.storage.incognito, st.storage.profile_id.clone())
+    };
+    if src_incog != dst_incog || src_profile != dst_profile {
+        src.state.borrow_mut().set_toast(
+            "대상 창과 프로필/모드가 달라 합칠 수 없습니다",
+            "warn",
+        );
+        push_ui_state(src);
+        return false;
+    }
+
+    let Some(tab) = src.state.borrow_mut().extract_tab_for_transfer(tab_id) else {
+        return false;
+    };
+    let src_empty = src.state.borrow().tabs.is_empty();
+
+    let new_id = dst
+        .state
+        .borrow_mut()
+        .insert_transferred_tab(tab, insert_index);
+    let (ctrl_opt, host_opt) = {
+        let st = dst.state.borrow();
+        st.tab_by_id(new_id)
+            .map(|t| (t.controller.clone(), t.host_ref.clone()))
+            .unwrap_or((None, None))
+    };
+    if let Some(hr) = host_opt {
+        hr.rebind(dst, new_id);
+    }
+    if let Some(ctrl) = ctrl_opt {
+        unsafe {
+            let _ = ctrl.SetParentWindow(dst.hwnd.get());
+            let _ = ctrl.NotifyParentWindowPositionChanged();
+        }
+    } else {
+        ensure_tab_webview(dst, new_id);
+    }
+
+    set_merge_preview_at(dst, false, None);
+    let dst_hwnd = dst.hwnd.get();
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::IsIconic(dst_hwnd).as_bool() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                dst_hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            );
+        }
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(dst_hwnd);
+    }
+    dst.layout_webviews();
+    dst.update_window_title();
+    {
+        let mut st = dst.state.borrow_mut();
+        st.set_toast("다른 창의 탭을 합쳤습니다", "success");
+        st.save_session();
+    }
+    push_ui_state(dst);
+
+    if src_empty {
+        src.post_deferred(DeferredAction::CloseWindow);
+    } else {
+        src.layout_webviews();
+        src.update_window_title();
+        {
+            let mut st = src.state.borrow_mut();
+            st.set_toast("탭을 다른 창으로 합쳤습니다", "success");
+            st.save_session();
+        }
+        push_ui_state(src);
+    }
+    true
+}
+
 fn detach_tab_to_new_window(app: &Rc<BrowserApp>, tab_id: u64, pos: Option<(i32, i32)>) {
-    let (tab_count, tab_url, incognito) = {
+    let (tab_count, tab_url, incognito, profile_id) = {
         let st = app.state.borrow();
         let Some(t) = st.tab_by_id(tab_id) else {
             return;
         };
-        (st.tabs.len(), t.url.clone(), st.storage.incognito)
+        (
+            st.tabs.len(),
+            t.url.clone(),
+            st.storage.incognito,
+            st.storage.profile_id.clone(),
+        )
     };
     if tab_count <= 1 {
         if let Some((px, py)) = pos {
@@ -10097,8 +10359,9 @@ fn detach_tab_to_new_window(app: &Rc<BrowserApp>, tab_id: u64, pos: Option<(i32,
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc);
                 let w = (rc.right - rc.left).max(520);
                 let h = (rc.bottom - rc.top).max(380);
-                let mut nx = px - 160;
-                let mut ny = py - 24;
+                let (ox, oy) = app.drag_single_win_offset.get().unwrap_or((160, 24));
+                let mut nx = px - ox;
+                let mut ny = py - oy;
                 let probe = windows::Win32::Foundation::RECT {
                     left: nx,
                     top: ny,
@@ -10138,10 +10401,36 @@ fn detach_tab_to_new_window(app: &Rc<BrowserApp>, tab_id: u64, pos: Option<(i32,
         }
         return;
     }
+
+    // Phase 4: True zero-reload live in-process window creation + SetParentWindow!
+    let env_opt = app.env.borrow().clone();
+    if let Some(env) = env_opt {
+        let new_app = BrowserApp::new(incognito, &profile_id, false, None, pos);
+        if crate::window::create_windows(&new_app).is_ok() {
+            if let Some(moved_tab) = app.state.borrow_mut().extract_tab_for_transfer(tab_id) {
+                init_window_with_existing_env(Rc::clone(&new_app), env, moved_tab);
+                app.layout_webviews();
+                app.update_window_title();
+                {
+                    let mut st = app.state.borrow_mut();
+                    st.set_toast("탭을 새 창으로 분리했습니다", "info");
+                    st.save_session();
+                }
+                push_ui_state(app);
+                let nh = new_app.hwnd.get();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(nh);
+                }
+                return;
+            }
+            new_app.finish_close();
+        }
+    }
+
+    // Fallback: separate process spawn
     app.spawn_new_window_at(incognito, Some(&tab_url), pos);
     let prev_closed = app.state.borrow().closed_tabs.len();
     close_tab(app, tab_id);
-    // Moved tab is NOT closed — don't pollute Ctrl+Shift+T reopen stack!
     {
         let mut st = app.state.borrow_mut();
         if st.closed_tabs.len() > prev_closed {
@@ -10157,6 +10446,13 @@ fn merge_tab_into_window(
     tab_id: u64,
     target_hwnd: windows::Win32::Foundation::HWND,
 ) -> bool {
+    // Prefer zero-reload live in-process SetParentWindow transfer!
+    if let Some(dst_app) = crate::window::find_in_process_window(target_hwnd) {
+        let insert_idx = dst_app.drag_insert_index.get();
+        return transfer_live_tab_to_window(app, tab_id, &dst_app, insert_idx);
+    }
+
+    // Cross-process WM_COPYDATA fallback
     let payload_opt = {
         let st = app.state.borrow();
         st.tab_by_id(tab_id).map(|t| {
@@ -10185,7 +10481,6 @@ fn merge_tab_into_window(
     }
     let remaining_tabs = app.state.borrow().tabs.len();
     if remaining_tabs <= 1 {
-        // Last tab moved into target window -> close this window cleanly to finish merge!
         app.post_deferred(DeferredAction::CloseWindow);
     } else {
         let prev_closed = app.state.borrow().closed_tabs.len();
@@ -10202,45 +10497,219 @@ fn merge_tab_into_window(
     true
 }
 
-fn handle_tab_drag_move(app: &BrowserApp, _tab_id: u64) {
-    let Some(pt) = crate::window::cursor_screen_pos() else {
-        return;
-    };
-    let hover = crate::window::find_crbrowser_window_at_point(app.hwnd.get(), pt)
-        .unwrap_or_default();
-    let prev = app.merge_hover_hwnd.get();
-    if prev != hover {
-        let sender = app.hwnd.get();
-        if !prev.0.is_null() {
-            crate::window::send_merge_preview(sender, prev, false);
-        }
-        if !hover.0.is_null() {
-            crate::window::send_merge_preview(sender, hover, true);
-        }
-        app.merge_hover_hwnd.set(hover);
+fn detect_split_dock_zone(
+    app: &BrowserApp,
+    pt: windows::Win32::Foundation::POINT,
+) -> Option<ActivePane> {
+    if app.state.borrow().tabs.len() < 2 {
+        return None;
+    }
+    let rc = app.content_screen_rect()?;
+    if pt.x < rc.left || pt.x > rc.right || pt.y < rc.top || pt.y > rc.bottom {
+        return None;
+    }
+    let w = (rc.right - rc.left).max(1);
+    let edge = ((w as f64) * 0.18).clamp(80.0, 260.0) as i32;
+    if pt.x <= rc.left + edge {
+        Some(ActivePane::Left)
+    } else if pt.x >= rc.right - edge {
+        Some(ActivePane::Right)
+    } else {
+        None
     }
 }
 
-fn handle_tab_drag_end(app: &Rc<BrowserApp>, tab_id: u64, dropped_inside: bool) {
-    // Always clear any merge highlight on other windows
-    let prev_hover = app.merge_hover_hwnd.replace(windows::Win32::Foundation::HWND::default());
-    if !prev_hover.0.is_null() {
-        crate::window::send_merge_preview(app.hwnd.get(), prev_hover, false);
+fn notify_ui_drag_force_cancel(app: &BrowserApp) {
+    let msg = r#"{"type":"tab_drag_force_cancel"}"#;
+    let w = to_wide(msg);
+    for wv in [app.chrome_wv.borrow().clone(), app.vtabs_wv.borrow().clone()]
+        .into_iter()
+        .flatten()
+    {
+        unsafe {
+            let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+        }
     }
-    if dropped_inside {
+}
+
+fn clear_tab_drag_visuals(app: &Rc<BrowserApp>) {
+    app.stop_tab_drag_timer();
+    app.hide_drag_ghost();
+    app.show_dock_overlay(None);
+    app.drag_active_tab.set(None);
+    app.drag_single_win_offset.set(None);
+    let prev_hover = app
+        .merge_hover_hwnd
+        .replace(windows::Win32::Foundation::HWND::default());
+    if !prev_hover.0.is_null() {
+        crate::window::send_merge_preview_at(app.hwnd.get(), prev_hover, false, None);
+    }
+}
+
+fn cancel_active_tab_drag(app: &Rc<BrowserApp>) {
+    clear_tab_drag_visuals(app);
+}
+
+fn handle_tab_drag_detach_preview(app: &Rc<BrowserApp>, tab_id: u64, active: bool) {
+    if !active {
+        app.hide_drag_ghost();
+        app.show_dock_overlay(None);
+        app.stop_tab_drag_timer();
+        let prev_hover = app
+            .merge_hover_hwnd
+            .replace(windows::Win32::Foundation::HWND::default());
+        if !prev_hover.0.is_null() {
+            crate::window::send_merge_preview_at(app.hwnd.get(), prev_hover, false, None);
+        }
         return;
     }
+    app.drag_active_tab.set(Some(tab_id));
+    if app.state.borrow().tabs.len() <= 1 && app.drag_single_win_offset.get().is_none() {
+        if let Some(pt) = crate::window::cursor_screen_pos() {
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            if unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetWindowRect(app.hwnd.get(), &mut rc)
+                    .is_ok()
+            } {
+                app.drag_single_win_offset
+                    .set(Some((pt.x - rc.left, pt.y - rc.top)));
+            }
+        }
+    }
+    app.start_tab_drag_timer();
+    handle_tab_drag_move(app, tab_id);
+}
+
+fn handle_tab_drag_move(app: &Rc<BrowserApp>, tab_id: u64) {
+    let Some(pt) = crate::window::cursor_screen_pos() else {
+        return;
+    };
+    let (tab_title, tab_count) = {
+        let st = app.state.borrow();
+        let title = st
+            .tab_by_id(tab_id)
+            .map(|t| {
+                if t.title.is_empty() {
+                    t.url.clone()
+                } else {
+                    t.title.clone()
+                }
+            })
+            .unwrap_or_else(|| "탭".to_string());
+        (title, st.tabs.len())
+    };
+
+    // 1. Check sibling CrBrowser windows first (with exact cursor position for slot indicator!)
+    let hover = crate::window::find_crbrowser_window_at_point(app.hwnd.get(), pt)
+        .unwrap_or_default();
+    let prev = app.merge_hover_hwnd.get();
+    let sender = app.hwnd.get();
+    if prev != hover && !prev.0.is_null() {
+        crate::window::send_merge_preview_at(sender, prev, false, None);
+    }
+    if !hover.0.is_null() {
+        crate::window::send_merge_preview_at(sender, hover, true, Some((pt.x, pt.y)));
+    }
+    app.merge_hover_hwnd.set(hover);
+
+    // 2. Check Split View dock edge zone on own window (only when not hovering another window)
+    let dock_side = if hover.0.is_null() {
+        detect_split_dock_zone(app, pt)
+    } else {
+        None
+    };
+    app.show_dock_overlay(dock_side);
+
+    // 3. Update Win32 floating tab preview card
+    let subtitle = if !hover.0.is_null() {
+        "여기에 탭 합치기"
+    } else if dock_side == Some(ActivePane::Left) {
+        "좌측 분할 화면에 배치"
+    } else if dock_side == Some(ActivePane::Right) {
+        "우측 분할 화면에 배치"
+    } else if tab_count <= 1 {
+        "창 위치 이동"
+    } else {
+        "새 창으로 분리"
+    };
+    app.show_drag_ghost(pt.x, pt.y, &tab_title, subtitle);
+}
+
+pub fn poll_active_tab_drag(app: &Rc<BrowserApp>) {
+    let Some(tab_id) = app.drag_active_tab.get() else {
+        app.stop_tab_drag_timer();
+        return;
+    };
+    if crate::window::is_escape_pressed() {
+        cancel_active_tab_drag(app);
+        notify_ui_drag_force_cancel(app);
+        return;
+    }
+    if !crate::window::is_left_mouse_down() {
+        handle_tab_drag_end(app, tab_id, false, false);
+        notify_ui_drag_force_cancel(app);
+        return;
+    }
+    handle_tab_drag_move(app, tab_id);
+}
+
+fn handle_tab_drag_end(
+    app: &Rc<BrowserApp>,
+    tab_id: u64,
+    dropped_inside: bool,
+    cancelled: bool,
+) {
+    let dock_side = app.drag_dock_side.get();
+    let prev_hover = app.merge_hover_hwnd.get();
+    clear_tab_drag_visuals(app);
+
+    if cancelled || dropped_inside {
+        return;
+    }
+
+    // 1. Dropped in Split View left/right dock zone on self window -> SPLIT!
+    if let Some(pane) = dock_side {
+        let docked = app.state.borrow_mut().dock_tab_to_split_pane(tab_id, pane);
+        if docked {
+            let visible_ids: Vec<u64> = {
+                let st = app.state.borrow();
+                [st.left_tab_id, st.right_tab_id]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            };
+            for vid in visible_ids {
+                ensure_tab_webview(app, vid);
+            }
+            app.layout_webviews();
+            app.update_window_title();
+            let msg = match pane {
+                ActivePane::Left => "탭을 좌측 분할 화면에 배치했습니다",
+                ActivePane::Right => "탭을 우측 분할 화면에 배치했습니다",
+            };
+            {
+                let mut st = app.state.borrow_mut();
+                st.set_toast(msg, "success");
+                st.save_session();
+            }
+            push_ui_state(app);
+            return;
+        }
+    }
+
     let Some(pt) = crate::window::cursor_screen_pos() else {
         return;
     };
 
-    // 1. Dropped onto another live CrBrowser window -> MERGE!
-    if let Some(other_hwnd) = crate::window::find_crbrowser_window_at_point(app.hwnd.get(), pt) {
+    // 2. Dropped onto another live CrBrowser window -> LIVE MERGE at exact index!
+    let target_hwnd = crate::window::find_crbrowser_window_at_point(app.hwnd.get(), pt)
+        .or_else(|| if !prev_hover.0.is_null() { Some(prev_hover) } else { None });
+    if let Some(other_hwnd) = target_hwnd {
         let _ = merge_tab_into_window(app, tab_id, other_hwnd);
         return;
     }
 
-    // 2. Check whether cursor left our own tabstrip (horizontal top bar OR left vertical sidebar)
+    // 3. Check whether cursor left our own tabstrip -> LIVE DETACH into new window!
     let mut rc = windows::Win32::Foundation::RECT::default();
     let self_hwnd = app.hwnd.get();
     let vtabs_w = app.scale(app.state.borrow().vertical_tabs_width_logical());
@@ -10253,7 +10722,7 @@ fn handle_tab_drag_end(app: &Rc<BrowserApp>, tab_id: u64, dropped_inside: bool) 
                 || pt.y < rc.top - 12
                 || pt.y > rc.bottom + 8
         } else {
-            let tabstrip_bottom = rc.top + app.scale(96);
+            let tabstrip_bottom = rc.top + app.scale(72);
             pt.x < rc.left - 6
                 || pt.x > rc.right + 6
                 || pt.y < rc.top - 12

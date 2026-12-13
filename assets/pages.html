@@ -2446,7 +2446,16 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.10.4 (최신 · 다운로드 창 단일화 &amp; Edge 보안 차단 파일 [직접 받기])</h2>
+        <h2>v2.10.5 (최신 · 크롬 스타일 실시간 탭 드래그 · 분할 도킹 · 무재로드 창 분리/병합)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>Pointer Events 실시간 탭 슬라이딩 (가로·세로 탭바)</b>: HTML5 드래그를 Pointer Events + GPU transform으로 전면 교체해 마우스를 따라 탭이 실시간으로 부드럽게 밀리며 이동하고, 탭이 넘칠 때 가장자리 자동 스크롤·ESC/우클릭 즉시 취소·탭 그룹 블록 통째로 드래그 이동 지원<br>
+          • <b>Win32 플로팅 탭 미리보기 카드 &amp; 정확한 위치 창 간 병합</b>: 탭을 바 밖으로 끌어내면 커서 옆에 테마 연동 Win32 플로팅 탭 카드가 따라다니며, 다른 CrBrowser 창 위로 가져가면 정확한 삽입 위치 인디케이터를 표시하고 원하는 자리에 정확히 병합<br>
+          • <b>분할 화면 드래그 도킹 (Split View Dock)</b>: 탭을 현재 창 본문 좌/우 18% 가장자리로 끌어다 놓으면 반투명 도킹 가이드가 표시되고 즉시 좌/우 분할 화면으로 배치<br>
+          • <b>단일 프로세스 멀티윈도우 &amp; 무재로드(SetParentWindow) 탭 이동</b>: 탭을 새 창으로 분리하거나 다른 창으로 합칠 때 WebView2 컨트롤러의 부모 창만 즉시 교체(<code>SetParentWindow</code>)하고 21개 이벤트 핸들러를 동적 재바인딩하여 유튜브·스포티파이 재생이나 입력 상태가 끊김 없이 유지
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.10.4 (다운로드 창 단일화 &amp; Edge 보안 차단 파일 [직접 받기])</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>WebView2 기본 다운로드 창 제거 (CrBrowser 자체 UI 단일화)</b>: 100% 대기 시 Edge 기본 다운로드 창을 자동 호출하던 동작을 제거하고 CrBrowser 자체 다운로드 팝업만 표시하도록 통합(중복 창 자동 닫기 포함)<br>
           • <b>Edge 보안 차단 파일 [직접 받기] (WinHTTP 스트리밍)</b>: Edge 보안 검사 차단 또는 확인 대기 항목에 대해 현재 프로필 쿠키를 실어 Rust WinHTTP로 안전하게 직접 저장(HTTPS→HTTP 다운그레이드 차단·리다이렉트 쿠키 격리·실시간 진행률/취소 지원)

@@ -4,11 +4,39 @@ use crate::storage::{
     now_millis, Bookmark, DownloadRecord, SavedTab, SessionData, Settings, Storage, TabGroup,
 };
 use serde::{Deserialize, Serialize};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2DownloadOperation,
 };
+
+/// Dynamic indirection held by a content tab's WebView2 COM event handlers so a live
+/// `ICoreWebView2Controller` can be reparented across in-process `BrowserApp` windows via
+/// `SetParentWindow` without losing events, leaking `Rc` cycles, or reloading the page.
+pub struct TabHostRef {
+    app: RefCell<Weak<crate::window::BrowserApp>>,
+    tab_id: Cell<u64>,
+}
+
+impl TabHostRef {
+    pub fn new(app: &Rc<crate::window::BrowserApp>, tab_id: u64) -> Rc<Self> {
+        Rc::new(Self {
+            app: RefCell::new(Rc::downgrade(app)),
+            tab_id: Cell::new(tab_id),
+        })
+    }
+
+    pub fn resolve(&self) -> Option<(Rc<crate::window::BrowserApp>, u64)> {
+        self.app.borrow().upgrade().map(|a| (a, self.tab_id.get()))
+    }
+
+    pub fn rebind(&self, new_app: &Rc<crate::window::BrowserApp>, new_tab_id: u64) {
+        *self.app.borrow_mut() = Rc::downgrade(new_app);
+        self.tab_id.set(new_tab_id);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +108,7 @@ pub struct Tab {
     pub https_fallback_hosts: HashSet<String>,
     pub controller: Option<ICoreWebView2Controller>,
     pub webview: Option<ICoreWebView2>,
+    pub host_ref: Option<Rc<TabHostRef>>,
 }
 
 #[derive(Debug, Clone)]
@@ -384,6 +413,7 @@ impl BrowserState {
             https_fallback_hosts: HashSet::new(),
             controller: None,
             webview: None,
+            host_ref: None,
         };
         if pinned {
             let insert_at = self.tabs.iter().take_while(|t| t.pinned).count();
@@ -520,6 +550,154 @@ impl BrowserState {
         }
         let target_id = self.tabs[next_idx as usize].id;
         self.reorder_tab_ex(tab_id, target_id, delta > 0)
+    }
+
+    /// Moves an entire tab group (`group_id`) as a contiguous block to `target_idx` in the unpinned section.
+    pub fn reorder_group(&mut self, group_id: &str, target_idx: usize) -> bool {
+        let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
+        let mut extracted: Vec<Tab> = Vec::new();
+        let mut orig_positions: Vec<usize> = Vec::new();
+        let mut kept: Vec<Tab> = Vec::with_capacity(self.tabs.len());
+
+        for (i, t) in self.tabs.drain(..).enumerate() {
+            if !t.pinned && t.group_id.as_deref() == Some(group_id) {
+                orig_positions.push(i);
+                extracted.push(t);
+            } else {
+                kept.push(t);
+            }
+        }
+        if extracted.is_empty() {
+            self.tabs = kept;
+            return false;
+        }
+        let orig_first = orig_positions[0];
+        let clamped_target = target_idx.clamp(pinned_count, kept.len());
+        // Avoid splitting another group when dropping a group block
+        let mut ins = clamped_target;
+        if ins > pinned_count && ins < kept.len() {
+            let lg = kept[ins - 1].group_id.as_deref();
+            let rg = kept[ins].group_id.as_deref();
+            if lg.is_some() && lg == rg {
+                // Snap just past the end of that group
+                while ins < kept.len() && kept[ins].group_id.as_deref() == lg {
+                    ins += 1;
+                }
+            }
+        }
+        let changed = ins != orig_first;
+        for (offset, t) in extracted.into_iter().enumerate() {
+            kept.insert(ins + offset, t);
+        }
+        self.tabs = kept;
+        changed
+    }
+
+    /// Extracts a tab cleanly for live cross-window transfer (does NOT add to `closed_tabs`).
+    pub fn extract_tab_for_transfer(&mut self, tab_id: u64) -> Option<Tab> {
+        let pos = self.tabs.iter().position(|t| t.id == tab_id)?;
+        let tab = self.tabs.remove(pos);
+
+        if self.left_tab_id == Some(tab_id) {
+            let fallback = self
+                .tabs
+                .get(pos.min(self.tabs.len().saturating_sub(1)))
+                .map(|t| t.id)
+                .filter(|id| Some(*id) != self.right_tab_id)
+                .or_else(|| self.tabs.iter().find(|t| Some(t.id) != self.right_tab_id).map(|t| t.id));
+            if let Some(next_id) = fallback {
+                self.left_tab_id = Some(next_id);
+            } else if let Some(rid) = self.right_tab_id.take() {
+                self.left_tab_id = Some(rid);
+                self.active_pane = ActivePane::Left;
+            } else {
+                self.left_tab_id = None;
+            }
+        }
+        if self.right_tab_id == Some(tab_id) {
+            let fallback = self
+                .tabs
+                .get(pos.min(self.tabs.len().saturating_sub(1)))
+                .map(|t| t.id)
+                .filter(|id| Some(*id) != self.left_tab_id)
+                .or_else(|| self.tabs.iter().find(|t| Some(t.id) != self.left_tab_id).map(|t| t.id));
+            self.right_tab_id = fallback;
+            if self.right_tab_id.is_none() {
+                self.active_pane = ActivePane::Left;
+            }
+        }
+        self.cleanup_empty_groups();
+        Some(tab)
+    }
+
+    /// Inserts an already-live transferred `Tab` at an optional exact index, assigning a fresh
+    /// `id` in this window and activating it in the focused pane.
+    pub fn insert_transferred_tab(&mut self, mut tab: Tab, insert_index: Option<usize>) -> u64 {
+        let new_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        tab.id = new_id;
+        tab.opener_tab_id = None;
+        tab.group_id = None;
+        tab.last_active_ms = now_millis();
+
+        let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
+        let ins = if tab.pinned {
+            insert_index.map(|i| i.min(pinned_count)).unwrap_or(pinned_count)
+        } else {
+            let base = insert_index
+                .map(|i| i.clamp(pinned_count, self.tabs.len()))
+                .unwrap_or(self.tabs.len());
+            // Adopt surrounding group if inserted strictly inside a group
+            let left_gid = base
+                .checked_sub(1)
+                .and_then(|i| self.tabs.get(i))
+                .and_then(|t| t.group_id.clone());
+            let right_gid = self.tabs.get(base).and_then(|t| t.group_id.clone());
+            if left_gid.is_some() && left_gid == right_gid {
+                tab.group_id = left_gid;
+            }
+            base
+        };
+
+        self.tabs.insert(ins, tab);
+        if self.right_tab_id.is_some() && self.active_pane == ActivePane::Right {
+            self.right_tab_id = Some(new_id);
+        } else {
+            self.left_tab_id = Some(new_id);
+            self.active_pane = ActivePane::Left;
+        }
+        new_id
+    }
+
+    /// Docks `tab_id` into the requested Split View pane (`Left` or `Right`), preserving a distinct
+    /// tab in the opposite pane so drag-to-split always produces a valid two-pane split.
+    pub fn dock_tab_to_split_pane(&mut self, tab_id: u64, pane: ActivePane) -> bool {
+        if self.tabs.len() < 2 || !self.tabs.iter().any(|t| t.id == tab_id) {
+            return false;
+        }
+        let prev_left = self.left_tab_id;
+        let prev_right = self.right_tab_id;
+        let other = [prev_left, prev_right]
+            .into_iter()
+            .flatten()
+            .find(|&id| id != tab_id && self.tabs.iter().any(|t| t.id == id))
+            .or_else(|| self.tabs.iter().find(|t| t.id != tab_id).map(|t| t.id));
+        let Some(other_id) = other else {
+            return false;
+        };
+        match pane {
+            ActivePane::Left => {
+                self.left_tab_id = Some(tab_id);
+                self.right_tab_id = Some(other_id);
+                self.active_pane = ActivePane::Left;
+            }
+            ActivePane::Right => {
+                self.left_tab_id = Some(other_id);
+                self.right_tab_id = Some(tab_id);
+                self.active_pane = ActivePane::Right;
+            }
+        }
+        true
     }
 
     pub fn toggle_pin(&mut self, tab_id: u64) -> bool {
@@ -814,5 +992,49 @@ mod tests {
         // Drop ungrouped C between grouped A and B -> C joins g1
         assert!(st.reorder_tab_ex(c, a, true));
         assert_eq!(st.tab_by_id(c).unwrap().group_id.as_deref(), Some("g1"));
+    }
+
+    #[test]
+    fn group_reorder_and_live_transfer_and_split_dock() {
+        let mut src = BrowserState::new(true, "default", false);
+        let p1 = src.alloc_tab("https://p1.example".into(), "P1".into(), true);
+        let a = src.alloc_tab("https://a.example".into(), "A".into(), false);
+        let b = src.alloc_tab("https://b.example".into(), "B".into(), false);
+        let c = src.alloc_tab("https://c.example".into(), "C".into(), false);
+        src.groups.push(TabGroup {
+            id: "g1".into(),
+            name: "G1".into(),
+            color: "#4f8cff".into(),
+            collapsed: false,
+        });
+        src.tab_by_id_mut(a).unwrap().group_id = Some("g1".into());
+        src.tab_by_id_mut(b).unwrap().group_id = Some("g1".into());
+        src.left_tab_id = Some(a);
+
+        let ids = |s: &BrowserState| s.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+        // Move group [a, b] to end -> [p1, c, a, b]
+        assert!(src.reorder_group("g1", 3));
+        assert_eq!(ids(&src), vec![p1, c, a, b]);
+
+        // Dock b to right split pane -> left=a, right=b
+        assert!(src.dock_tab_to_split_pane(b, ActivePane::Right));
+        assert_eq!(src.left_tab_id, Some(a));
+        assert_eq!(src.right_tab_id, Some(b));
+        assert_eq!(src.active_pane, ActivePane::Right);
+
+        // Extract b for live transfer -> src exits split cleanly, no closed_tabs pollution
+        let moved = src.extract_tab_for_transfer(b).unwrap();
+        assert_eq!(moved.url, "https://b.example");
+        assert!(src.closed_tabs.is_empty());
+        assert_eq!(src.left_tab_id, Some(a));
+
+        // Insert into another window at exact index 1
+        let mut dst = BrowserState::new(true, "default", false);
+        let d1 = dst.alloc_tab("https://d1.example".into(), "D1".into(), false);
+        let d2 = dst.alloc_tab("https://d2.example".into(), "D2".into(), false);
+        dst.left_tab_id = Some(d1);
+        let new_id = dst.insert_transferred_tab(moved, Some(1));
+        assert_eq!(ids(&dst), vec![d1, new_id, d2]);
+        assert_eq!(dst.left_tab_id, Some(new_id));
     }
 }

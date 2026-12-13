@@ -160,6 +160,41 @@
     flex-shrink: 0;
   }
   .tab.dragging { opacity: 0.42; transform: scale(0.97); }
+  .tab.tab-live-drag {
+    z-index: 60;
+    background: var(--bg-toolbar);
+    color: var(--text);
+    box-shadow: 0 6px 18px rgba(0,0,0,0.34), 0 0 0 1px var(--accent);
+    will-change: transform;
+    transition: none !important;
+    cursor: grabbing;
+  }
+  .tab.tab-live-drag.torn-off {
+    opacity: 0.2;
+    box-shadow: none;
+  }
+  .tab.tab-slide-anim, .tab-group-chip.tab-slide-anim {
+    transition: transform 150ms cubic-bezier(0.2, 0.9, 0.2, 1);
+    will-change: transform;
+  }
+  .tab-group-chip.grp-live-drag {
+    z-index: 65;
+    box-shadow: 0 6px 16px rgba(0,0,0,0.38);
+    transition: none !important;
+    cursor: grabbing;
+  }
+  #merge-drop-line {
+    position: fixed;
+    top: 5px;
+    width: 3px;
+    height: 28px;
+    border-radius: 3px;
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent);
+    pointer-events: none;
+    z-index: 1001;
+    display: none;
+  }
   .tab.drag-before { box-shadow: inset 2.5px 0 0 var(--accent); }
   .tab.drag-after { box-shadow: inset -2.5px 0 0 var(--accent); }
   .tab.suspended { opacity: 0.62; }
@@ -641,6 +676,7 @@
 </head>
 <body>
   <div id="merge-hint">여기에 놓아 창 합치기</div>
+  <div id="merge-drop-line"></div>
   <div id="appbar">
     <button id="app-back" class="app-nav-btn" title="뒤로 (Alt+←)">
       <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
@@ -801,7 +837,6 @@ const post = (obj) => window.chrome?.webview?.postMessage(obj);
 let state = null;
 let lastToastId = 0;
 let toastTimer = null;
-let draggingTabId = null;
 let omniboxFocused = false;
 let imeComposing = false;
 
@@ -823,18 +858,269 @@ const VOL_ON_SVG = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 
 const VOL_OFF_SVG = '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
 const MOBILE_SVG = '<svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>';
 const tabNodes = new Map();
-let tabDropInside = false;
-let lastDragPingMs = 0;
+let pendingStateWhileDragging = null;
+let ptrDrag = null;
+let grpDrag = null;
 let lastFocusedTabId = null;
 let lastBookmarksJson = '';
 let lastMaximized = null;
 let lastLoading = null;
 let lastHttps = null;
 
+function stopPtrAutoScroll(d) {
+  if (d && d.scrollRaf) {
+    cancelAnimationFrame(d.scrollRaf);
+    d.scrollRaf = 0;
+  }
+}
+
+function resetTabDragTransforms() {
+  const wrap = $('tabs-wrap');
+  if (!wrap) return;
+  wrap.querySelectorAll('.tab, .tab-group-chip').forEach((n) => {
+    n.classList.remove('tab-live-drag', 'torn-off', 'tab-slide-anim', 'grp-live-drag', 'dragging', 'drag-before', 'drag-after');
+    n.style.transform = '';
+  });
+}
+
+function flushPendingStateAfterDrag() {
+  if (pendingStateWhileDragging) {
+    const next = pendingStateWhileDragging;
+    pendingStateWhileDragging = null;
+    renderState(next);
+  }
+}
+
+function finishTabPointerDrag(cancelled) {
+  const d = ptrDrag;
+  if (!d) return;
+  ptrDrag = null;
+  stopPtrAutoScroll(d);
+  try {
+    if (d.captured && d.el.hasPointerCapture && d.el.hasPointerCapture(d.pointerId)) {
+      d.el.releasePointerCapture(d.pointerId);
+    }
+  } catch {}
+
+  const wasActive = d.active;
+  const wasTornOff = d.tornOff;
+  const tid = d.id;
+  const items = d.items || [];
+  const origIdx = d.origIdx;
+  const targetIdx = d.targetIdx;
+
+  resetTabDragTransforms();
+
+  if (!wasActive) {
+    flushPendingStateAfterDrag();
+    return;
+  }
+
+  if (cancelled) {
+    post({ type: 'tab_drag_cancel' });
+    flushPendingStateAfterDrag();
+    return;
+  }
+
+  if (wasTornOff) {
+    post({ type: 'tab_drag_end', id: tid, dropped_inside: false, cancelled: false });
+    flushPendingStateAfterDrag();
+    return;
+  }
+
+  // Dropped inside tabstrip: commit exact reorder if slot changed!
+  if (targetIdx !== origIdx && items.length > 1) {
+    if (targetIdx < origIdx) {
+      const targetItem = items[targetIdx];
+      if (targetItem && targetItem.id !== tid) {
+        post({ type: 'reorder_tab', from: tid, to: targetItem.id, after: false });
+      }
+    } else {
+      const targetItem = items[targetIdx];
+      if (targetItem && targetItem.id !== tid) {
+        post({ type: 'reorder_tab', from: tid, to: targetItem.id, after: true });
+      }
+    }
+  }
+  post({ type: 'tab_drag_end', id: tid, dropped_inside: true, cancelled: false });
+  flushPendingStateAfterDrag();
+}
+
+function updateTabPointerDragVisuals(d, clientX, clientY) {
+  const stripR = $('tabstrip').getBoundingClientRect();
+  const isOutside =
+    clientY > stripR.bottom + 24 ||
+    clientY < stripR.top - 22 ||
+    clientX < stripR.left - 24 ||
+    clientX > stripR.right + 24;
+
+  if (isOutside !== d.tornOff) {
+    d.tornOff = isOutside;
+    d.el.classList.toggle('torn-off', isOutside);
+    post({ type: 'tab_drag_detach_preview', id: d.id, active: isOutside });
+    if (isOutside) {
+      for (const it of d.items) {
+        if (it.id !== d.id) it.el.style.transform = '';
+      }
+    }
+  }
+
+  const now = performance.now();
+  if (isOutside && now - d.lastMovePing >= 24) {
+    d.lastMovePing = now;
+    post({ type: 'tab_drag_move', id: d.id });
+  }
+
+  if (isOutside) {
+    d.el.style.transform = '';
+    return;
+  }
+
+  const wrap = $('tabs-wrap');
+  const scrollDelta = wrap.scrollLeft - d.startScrollLeft;
+  const rawDx = (clientX - d.startX) + scrollDelta;
+  const minDx = d.minLeft - d.origLeft;
+  const maxDx = d.maxRight - d.origRight;
+  const dx = Math.max(minDx, Math.min(maxDx, rawDx));
+  d.el.style.transform = `translate3d(${dx}px, 0, 0)`;
+
+  const draggedCenter = d.origCenter + dx;
+  let newTarget = d.origIdx;
+  if (dx > 0) {
+    for (let i = d.origIdx + 1; i < d.items.length; i++) {
+      if (draggedCenter > d.items[i].center) newTarget = i;
+      else break;
+    }
+  } else if (dx < 0) {
+    for (let i = d.origIdx - 1; i >= 0; i--) {
+      if (draggedCenter < d.items[i].center) newTarget = i;
+      else break;
+    }
+  }
+  d.targetIdx = newTarget;
+
+  const shift = d.origWidth + 3;
+  for (let i = 0; i < d.items.length; i++) {
+    if (i === d.origIdx) continue;
+    let tx = 0;
+    if (newTarget > d.origIdx && i > d.origIdx && i <= newTarget) {
+      tx = -shift;
+    } else if (newTarget < d.origIdx && i < d.origIdx && i >= newTarget) {
+      tx = shift;
+    }
+    d.items[i].el.style.transform = tx ? `translate3d(${tx}px, 0, 0)` : '';
+  }
+}
+
+function tickTabAutoScroll() {
+  const d = ptrDrag;
+  if (!d || !d.active || d.tornOff) {
+    if (d) d.scrollRaf = 0;
+    return;
+  }
+  const wrap = $('tabs-wrap');
+  const wr = wrap.getBoundingClientRect();
+  let speed = 0;
+  if (d.lastClientX < wr.left + 34 && wrap.scrollLeft > 0) {
+    speed = -Math.max(4, Math.round((wr.left + 34 - d.lastClientX) * 0.35));
+  } else if (d.lastClientX > wr.right - 34 && wrap.scrollLeft + wrap.clientWidth < wrap.scrollWidth) {
+    speed = Math.max(4, Math.round((d.lastClientX - (wr.right - 34)) * 0.35));
+  }
+  if (speed !== 0) {
+    wrap.scrollLeft += speed;
+    updateTabPointerDragVisuals(d, d.lastClientX, d.lastClientY);
+    d.scrollRaf = requestAnimationFrame(tickTabAutoScroll);
+  } else {
+    d.scrollRaf = 0;
+  }
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (ptrDrag && ptrDrag.active) {
+      e.preventDefault();
+      finishTabPointerDrag(true);
+    } else if (grpDrag && grpDrag.active) {
+      e.preventDefault();
+      finishGroupChipDrag(true);
+    }
+  }
+}, true);
+
+function finishGroupChipDrag(cancelled) {
+  const g = grpDrag;
+  if (!g) return;
+  grpDrag = null;
+  try {
+    if (g.captured && g.el.hasPointerCapture && g.el.hasPointerCapture(g.pointerId)) {
+      g.el.releasePointerCapture(g.pointerId);
+    }
+  } catch {}
+  resetTabDragTransforms();
+  if (!g.active) {
+    if (!cancelled) {
+      post({ type: 'toggle_group_collapse', group_id: g.groupId });
+    }
+    flushPendingStateAfterDrag();
+    return;
+  }
+  if (!cancelled && typeof g.targetUnpinnedIdx === 'number') {
+    post({ type: 'reorder_group', group_id: g.groupId, to_index: g.targetUnpinnedIdx });
+  }
+  flushPendingStateAfterDrag();
+}
+
+function attachGroupChipDrag(chip, grp) {
+  chip.draggable = false;
+  chip.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    grpDrag = {
+      groupId: grp.id,
+      el: chip,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      active: false,
+      captured: false,
+      targetUnpinnedIdx: null,
+    };
+  });
+  chip.addEventListener('pointermove', (e) => {
+    if (!grpDrag || grpDrag.groupId !== grp.id || grpDrag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - grpDrag.startX;
+    if (!grpDrag.active) {
+      if (Math.abs(dx) < 6) return;
+      grpDrag.active = true;
+      try {
+        chip.setPointerCapture(e.pointerId);
+        grpDrag.captured = true;
+      } catch {}
+      chip.classList.add('grp-live-drag');
+    }
+    chip.style.transform = `translate3d(${dx}px, 0, 0)`;
+    // Compute insertion index across tabs (outside this group)
+    const tabs = Array.from($('tabs-wrap').querySelectorAll('.tab:not(.group-hidden)'));
+    let idx = 0;
+    for (let i = 0; i < tabs.length; i++) {
+      const r = tabs[i].getBoundingClientRect();
+      if (e.clientX >= r.left + r.width / 2) idx = i + 1;
+    }
+    grpDrag.targetUnpinnedIdx = idx;
+  });
+  chip.addEventListener('pointerup', (e) => {
+    if (!grpDrag || grpDrag.groupId !== grp.id || grpDrag.pointerId !== e.pointerId) return;
+    finishGroupChipDrag(false);
+  });
+  chip.addEventListener('pointercancel', (e) => {
+    if (!grpDrag || grpDrag.groupId !== grp.id || grpDrag.pointerId !== e.pointerId) return;
+    finishGroupChipDrag(true);
+  });
+}
+
 function createTabElement(id) {
   const el = document.createElement('div');
   el.className = 'tab';
-  el.draggable = true;
+  el.draggable = false;
   el.dataset.id = String(id);
 
   const icon = document.createElement('div');
@@ -856,6 +1142,7 @@ function createTabElement(id) {
   audioBtn.className = 'tab-audio';
   audioBtn.draggable = false;
   audioBtn.style.display = 'none';
+  audioBtn.addEventListener('pointerdown', (e) => { e.stopPropagation(); });
   audioBtn.addEventListener('mousedown', (e) => { e.stopPropagation(); e.preventDefault(); });
   audioBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -868,6 +1155,7 @@ function createTabElement(id) {
   closeBtn.draggable = false;
   closeBtn.innerHTML = CLOSE_SVG;
   closeBtn.title = '탭 닫기 (Ctrl+W)';
+  closeBtn.addEventListener('pointerdown', (e) => { e.stopPropagation(); });
   closeBtn.addEventListener('mousedown', (e) => {
     if (e.button === 0) {
       e.stopPropagation();
@@ -885,66 +1173,112 @@ function createTabElement(id) {
       e.preventDefault();
       e.stopPropagation();
       post({ type: 'close_tab', id });
-    } else if (e.button === 0 && !e.target.closest('button') && !el.classList.contains('active-focused')) {
-      post({ type: 'activate_tab', id });
+    } else if (e.button === 2 && ptrDrag && ptrDrag.active) {
+      e.preventDefault();
+      finishTabPointerDrag(true);
     }
   });
   el.addEventListener('contextmenu', (e) => {
     e.preventDefault();
+    if (ptrDrag && ptrDrag.active) {
+      finishTabPointerDrag(true);
+      return;
+    }
     post({ type: 'open_tab_menu', id, x: Math.round(e.clientX), y: Math.round(e.clientY + 6) });
   });
 
-  // Drag reorder (directional before/after) + Tear-off to New Window + Merge into Another Window
-  el.addEventListener('dragstart', (e) => {
-    if (e.target && e.target.closest && e.target.closest('button')) {
-      e.preventDefault();
-      return;
+  // Chrome-grade Pointer-Events Live Tab Sliding + Tear-off + Split Dock + Cross-Window Merge
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || (e.target && e.target.closest && e.target.closest('button'))) return;
+    if (!el.classList.contains('active-focused')) {
+      post({ type: 'activate_tab', id });
     }
-    draggingTabId = id;
-    tabDropInside = false;
-    lastDragPingMs = 0;
-    el.classList.add('dragging');
-    e.dataTransfer.effectAllowed = 'move';
-    try { e.dataTransfer.setData('text/plain', String(id)); } catch {}
+    ptrDrag = {
+      id,
+      el,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastClientX: e.clientX,
+      lastClientY: e.clientY,
+      active: false,
+      captured: false,
+      tornOff: false,
+      items: [],
+      origIdx: 0,
+      targetIdx: 0,
+      origLeft: 0,
+      origRight: 0,
+      origWidth: 0,
+      origCenter: 0,
+      minLeft: 0,
+      maxRight: 0,
+      startScrollLeft: $('tabs-wrap').scrollLeft,
+      lastMovePing: 0,
+      scrollRaf: 0,
+    };
   });
-  el.addEventListener('drag', () => {
-    const now = Date.now();
-    if (draggingTabId && now - lastDragPingMs >= 75) {
-      lastDragPingMs = now;
-      post({ type: 'tab_drag_move', id: draggingTabId });
+  el.addEventListener('pointermove', (e) => {
+    const d = ptrDrag;
+    if (!d || d.id !== id || d.pointerId !== e.pointerId) return;
+    d.lastClientX = e.clientX;
+    d.lastClientY = e.clientY;
+    if (!d.active) {
+      if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) < 5) return;
+      d.active = true;
+      try {
+        el.setPointerCapture(e.pointerId);
+        d.captured = true;
+      } catch {}
+      const wrap = $('tabs-wrap');
+      const isPinned = el.classList.contains('pinned');
+      const sectionTabs = Array.from(wrap.querySelectorAll('.tab:not(.group-hidden)')).filter(
+        (n) => n.classList.contains('pinned') === isPinned
+      );
+      d.items = sectionTabs.map((n) => {
+        const r = n.getBoundingClientRect();
+        return {
+          id: Number(n.dataset.id),
+          el: n,
+          left: r.left,
+          right: r.right,
+          width: r.width,
+          center: r.left + r.width / 2,
+        };
+      });
+      d.origIdx = d.items.findIndex((it) => it.id === id);
+      if (d.origIdx < 0) d.origIdx = 0;
+      d.targetIdx = d.origIdx;
+      const cur = d.items[d.origIdx];
+      d.origLeft = cur ? cur.left : el.getBoundingClientRect().left;
+      d.origRight = cur ? cur.right : el.getBoundingClientRect().right;
+      d.origWidth = cur ? cur.width : el.getBoundingClientRect().width;
+      d.origCenter = d.origLeft + d.origWidth / 2;
+      d.minLeft = d.items.length ? d.items[0].left : d.origLeft;
+      d.maxRight = d.items.length ? d.items[d.items.length - 1].right : d.origRight;
+      d.startScrollLeft = wrap.scrollLeft;
+
+      for (const it of d.items) {
+        if (it.id !== id) it.el.classList.add('tab-slide-anim');
+      }
+      el.classList.add('tab-live-drag');
+      post({ type: 'tab_drag_start', id });
+    }
+    updateTabPointerDragVisuals(d, e.clientX, e.clientY);
+    if (!d.tornOff && !d.scrollRaf) {
+      const wr = $('tabs-wrap').getBoundingClientRect();
+      if (e.clientX < wr.left + 34 || e.clientX > wr.right - 34) {
+        d.scrollRaf = requestAnimationFrame(tickTabAutoScroll);
+      }
     }
   });
-  el.addEventListener('dragend', () => {
-    const tid = draggingTabId;
-    const wasInside = tabDropInside;
-    draggingTabId = null;
-    tabDropInside = false;
-    document.querySelectorAll('.tab').forEach(x => x.classList.remove('dragging', 'drag-before', 'drag-after'));
-    $('drag-region').classList.remove('drop-end');
-    if (tid) {
-      post({ type: 'tab_drag_end', id: tid, dropped_inside: wasInside });
-    }
+  el.addEventListener('pointerup', (e) => {
+    if (!ptrDrag || ptrDrag.id !== id || ptrDrag.pointerId !== e.pointerId) return;
+    finishTabPointerDrag(false);
   });
-  el.addEventListener('dragover', (e) => {
-    if (!draggingTabId || draggingTabId === id) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    const r = el.getBoundingClientRect();
-    const after = e.clientX >= r.left + r.width / 2;
-    el.classList.toggle('drag-before', !after);
-    el.classList.toggle('drag-after', after);
-  });
-  el.addEventListener('dragleave', () => el.classList.remove('drag-before', 'drag-after'));
-  el.addEventListener('drop', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const r = el.getBoundingClientRect();
-    const after = e.clientX >= r.left + r.width / 2;
-    el.classList.remove('drag-before', 'drag-after');
-    tabDropInside = true;
-    if (draggingTabId && draggingTabId !== id) {
-      post({ type: 'reorder_tab', from: draggingTabId, to: id, after });
-    }
+  el.addEventListener('pointercancel', (e) => {
+    if (!ptrDrag || ptrDrag.id !== id || ptrDrag.pointerId !== e.pointerId) return;
+    finishTabPointerDrag(true);
   });
 
   el._refs = { icon, mobileBadge, title, audioBtn, closeBtn, iconKey: '', audioKey: '' };
@@ -1012,6 +1346,10 @@ function updateTabElement(el, t, splitActive) {
 }
 
 function renderState(s) {
+  if ((ptrDrag && ptrDrag.active) || (grpDrag && grpDrag.active)) {
+    pendingStateWhileDragging = s;
+    return;
+  }
   state = s;
   document.documentElement.dataset.theme = s.settings.theme || 'dark';
   document.documentElement.style.setProperty('--accent', s.settings.accent_color || '#4f8cff');
@@ -1086,7 +1424,7 @@ function renderState(s) {
       chip.title = grp.collapsed ? `'${grp.name}' 그룹 펼치기` : `'${grp.name}' 그룹 접기`;
       const cnt = groupCounts.get(grp.id) || 1;
       chip.innerHTML = `<span>${grp.name.replace(/</g,'&lt;')}</span>${grp.collapsed ? `<span class="grp-cnt">${cnt}</span>` : ''}`;
-      chip.onclick = () => post({ type: 'toggle_group_collapse', group_id: grp.id });
+      attachGroupChipDrag(chip, grp);
       desiredOrder.push(chip);
     }
     prevGid = grp ? t.group_id : null;
@@ -1456,62 +1794,6 @@ $('btn-zoom-pill').onclick = () => post({ type: 'zoom_reset' });
 $('btn-translate').onclick = () => post({ type: 'page_translate' });
 $('btn-tts').onclick = () => post({ type: 'tts_reader' });
 $('btn-reader').onclick = () => post({ type: 'reader_mode' });
-$('tabs-wrap').addEventListener('dragover', (e) => {
-  if (draggingTabId) {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-  }
-});
-$('tabs-wrap').addEventListener('drop', (e) => {
-  if (draggingTabId) {
-    e.preventDefault();
-    e.stopPropagation();
-    tabDropInside = true;
-    const tabs = Array.from($('tabs-wrap').querySelectorAll('.tab'));
-    if (tabs.length) {
-      const firstR = tabs[0].getBoundingClientRect();
-      const lastR = tabs[tabs.length - 1].getBoundingClientRect();
-      if (e.clientX <= firstR.left) {
-        post({ type: 'move_tab_edge', id: draggingTabId, to_end: false });
-      } else if (e.clientX >= lastR.right) {
-        post({ type: 'move_tab_edge', id: draggingTabId, to_end: true });
-      }
-    }
-  }
-});
-$('drag-region').addEventListener('dragover', (e) => {
-  if (draggingTabId) {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    $('drag-region').classList.add('drop-end');
-  }
-});
-$('drag-region').addEventListener('dragleave', () => $('drag-region').classList.remove('drop-end'));
-$('drag-region').addEventListener('drop', (e) => {
-  if (draggingTabId) {
-    e.preventDefault();
-    e.stopPropagation();
-    $('drag-region').classList.remove('drop-end');
-    tabDropInside = true;
-    post({ type: 'move_tab_edge', id: draggingTabId, to_end: true });
-  }
-});
-$('tabstrip').addEventListener('dragover', (e) => {
-  if (draggingTabId) {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-  }
-});
-$('tabstrip').addEventListener('drop', (e) => {
-  if (draggingTabId) {
-    e.preventDefault();
-    tabDropInside = true;
-    const tw = $('tabs-wrap').getBoundingClientRect();
-    if (e.clientX >= tw.right - 8) {
-      post({ type: 'move_tab_edge', id: draggingTabId, to_end: true });
-    }
-  }
-});
 $('btn-qr').onclick = () => {
   const p = anchorPos($('btn-qr'));
   post({ type: 'open_qr_popup', x: p.x, y: p.y });
@@ -1661,10 +1943,35 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
   } else if (msg.type === 'focus_find') {
     findInput.focus();
     findInput.select();
+  } else if (msg.type === 'tab_drag_force_cancel') {
+    if (ptrDrag) finishTabPointerDrag(true);
+    if (grpDrag) finishGroupChipDrag(true);
   } else if (msg.type === 'merge_preview') {
     const active = !!msg.active;
     $('tabstrip').classList.toggle('merge-target', active);
     $('merge-hint').classList.toggle('show', active);
+    const dropLine = $('merge-drop-line');
+    if (active && typeof msg.x === 'number' && !document.body.classList.contains('vtabs-mode')) {
+      const tabs = Array.from($('tabs-wrap').querySelectorAll('.tab:not(.group-hidden)'));
+      let insertIdx = tabs.length;
+      let lineX = $('tabs-wrap').getBoundingClientRect().left + 4;
+      if (tabs.length) {
+        lineX = tabs[tabs.length - 1].getBoundingClientRect().right + 1;
+        for (let i = 0; i < tabs.length; i++) {
+          const r = tabs[i].getBoundingClientRect();
+          if (msg.x < r.left + r.width / 2) {
+            insertIdx = i;
+            lineX = r.left - 2;
+            break;
+          }
+        }
+      }
+      dropLine.style.left = `${Math.max(4, Math.round(lineX))}px`;
+      dropLine.style.display = 'block';
+      post({ type: 'merge_preview_index', index: insertIdx });
+    } else {
+      dropLine.style.display = 'none';
+    }
   }
 });
 

@@ -141,6 +141,7 @@ fn main() {
             }
         };
         drop(app);
+        window::clear_all_windows();
         dir
     };
 
