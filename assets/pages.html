@@ -2446,7 +2446,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.10.5 (최신 · 크롬 스타일 실시간 탭 드래그 · 분할 도킹 · 무재로드 창 분리/병합)</h2>
+        <h2>v2.10.6 (최신 · 탭 창 분리/병합 RefCell 크래시 수정 &amp; 패닉 로그 훅 추가)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>탭 창 분리·병합 중 <code>RefCell</code> 중복 대여 크래시 수정</b>: <code>detach_tab_to_new_window</code>·<code>transfer_live_tab_to_window</code>·드래그 미리보기/취소 알림에서 <code>if let</code>/<code>let-else</code>/<code>for</code> 임시 대여 가드가 본문까지 유지되며 발생하던 패닉을 즉시 해소<br>
+          • <b>패닉 진단 로그 훅 추가</b>: 예기치 않은 패닉 발생 시 백트레이스를 <code>%LOCALAPPDATA%\CrBrowser\panic.log</code>에 기록하도록 보강 및 창 분리·재병합 회귀 재현 테스트 추가
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.10.5 (크롬 스타일 실시간 탭 드래그 · 분할 도킹 · 무재로드 창 분리/병합)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>Pointer Events 실시간 탭 슬라이딩 (가로·세로 탭바)</b>: HTML5 드래그를 Pointer Events + GPU transform으로 전면 교체해 마우스를 따라 탭이 실시간으로 부드럽게 밀리며 이동하고, 탭이 넘칠 때 가장자리 자동 스크롤·ESC/우클릭 즉시 취소·탭 그룹 블록 통째로 드래그 이동 지원<br>
           • <b>Win32 플로팅 탭 미리보기 카드 &amp; 정확한 위치 창 간 병합</b>: 탭을 바 밖으로 끌어내면 커서 옆에 테마 연동 Win32 플로팅 탭 카드가 따라다니며, 다른 CrBrowser 창 위로 가져가면 정확한 삽입 위치 인디케이터를 표시하고 원하는 자리에 정확히 병합<br>

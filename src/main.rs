@@ -40,7 +40,39 @@ fn parse_pos_pair(val: &str) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
+fn install_panic_log_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        let entry = format!("PANIC at {loc}: {msg}\n{bt}\n---\n");
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("CrBrowser");
+        let _ = std::fs::create_dir_all(&base);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(base.join("panic.log"))
+        {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+        }
+    }));
+}
+
 fn main() {
+    install_panic_log_hook();
     let mut incognito = false;
     let mut force_new_window = false;
     let mut app_mode = false;

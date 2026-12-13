@@ -10159,10 +10159,8 @@ pub fn set_merge_preview_at(app: &BrowserApp, active: bool, screen_pos: Option<(
         return;
     };
     let w = to_wide(&s);
-    for wv in [app.chrome_wv.borrow().clone(), app.vtabs_wv.borrow().clone()]
-        .into_iter()
-        .flatten()
-    {
+    let targets = [app.chrome_wv.borrow().clone(), app.vtabs_wv.borrow().clone()];
+    for wv in targets.into_iter().flatten() {
         unsafe {
             let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
         }
@@ -10269,7 +10267,8 @@ fn transfer_live_tab_to_window(
         return false;
     }
 
-    let Some(tab) = src.state.borrow_mut().extract_tab_for_transfer(tab_id) else {
+    let tab_opt = src.state.borrow_mut().extract_tab_for_transfer(tab_id);
+    let Some(tab) = tab_opt else {
         return false;
     };
     let src_empty = src.state.borrow().tabs.is_empty();
@@ -10407,7 +10406,8 @@ fn detach_tab_to_new_window(app: &Rc<BrowserApp>, tab_id: u64, pos: Option<(i32,
     if let Some(env) = env_opt {
         let new_app = BrowserApp::new(incognito, &profile_id, false, None, pos);
         if crate::window::create_windows(&new_app).is_ok() {
-            if let Some(moved_tab) = app.state.borrow_mut().extract_tab_for_transfer(tab_id) {
+            let moved_opt = app.state.borrow_mut().extract_tab_for_transfer(tab_id);
+            if let Some(moved_tab) = moved_opt {
                 init_window_with_existing_env(Rc::clone(&new_app), env, moved_tab);
                 app.layout_webviews();
                 app.update_window_title();
@@ -10522,10 +10522,8 @@ fn detect_split_dock_zone(
 fn notify_ui_drag_force_cancel(app: &BrowserApp) {
     let msg = r#"{"type":"tab_drag_force_cancel"}"#;
     let w = to_wide(msg);
-    for wv in [app.chrome_wv.borrow().clone(), app.vtabs_wv.borrow().clone()]
-        .into_iter()
-        .flatten()
-    {
+    let targets = [app.chrome_wv.borrow().clone(), app.vtabs_wv.borrow().clone()];
+    for wv in targets.into_iter().flatten() {
         unsafe {
             let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
         }
@@ -12070,5 +12068,83 @@ fn delete_workspace_preset(app: &BrowserApp, id: &str) {
         push_ui_state(app);
         broadcast_internal_pages(app);
         refresh_workspaces_popup_if_open(app);
+    }
+}
+
+#[cfg(test)]
+mod detach_repro_tests {
+    use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+
+    #[test]
+    #[ignore]
+    fn repro_detach_crash() {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        {
+            let app = BrowserApp::new(true, "default", false, Some("crbrowser://newtab".into()), None);
+            crate::window::create_windows(&app).expect("create_windows");
+            init_environment(Rc::clone(&app));
+
+            let start = std::time::Instant::now();
+            let mut added_second = false;
+            let mut detached = false;
+            let mut detach_at = None;
+            let mut msg = MSG::default();
+            while start.elapsed() < std::time::Duration::from_secs(6) {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if !added_second && app.env.borrow().is_some() && !app.state.borrow().tabs.is_empty() {
+                    create_tab(&app, "https://example.com", "Example", false, true, false);
+                    added_second = true;
+                }
+                if added_second && !detached {
+                    let ready_id = {
+                        let st = app.state.borrow();
+                        if st.tabs.len() >= 2 && st.tabs[1].controller.is_some() {
+                            Some(st.tabs[1].id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(tid) = ready_id {
+                        detach_tab_to_new_window(&app, tid, Some((420, 320)));
+                        assert_eq!(crate::window::open_window_count(), 2, "expected 2 live windows after detach");
+                        assert_eq!(app.state.borrow().tabs.len(), 1, "source window should have 1 tab left");
+                        detached = true;
+                        detach_at = Some(std::time::Instant::now());
+                    }
+                }
+                if let Some(t) = detach_at {
+                    if t.elapsed() > std::time::Duration::from_millis(800) {
+                        // Also test live merge back from detached window into original window!
+                        let others = crate::window::find_other_crbrowser_windows(app.hwnd.get());
+                        for (oh, _) in others {
+                            if let Some(child_app) = crate::window::find_in_process_window(oh) {
+                                let child_tid = child_app.state.borrow().tabs.first().map(|t| t.id);
+                                if let Some(ctid) = child_tid {
+                                    assert!(transfer_live_tab_to_window(&child_app, ctid, &app, Some(0)));
+                                    assert_eq!(app.state.borrow().tabs.len(), 2, "tab merged back live");
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(detached, "never reached detach state");
+            app.finish_close();
+            crate::window::clear_all_windows();
+        }
+        if com {
+            unsafe { CoUninitialize(); }
+        }
     }
 }
