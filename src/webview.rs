@@ -339,7 +339,7 @@ fn sync_tab_early_scripts(
         let early_css_js = format!(
             "if ((location.protocol === 'http:' || location.protocol === 'https:') && location.hostname !== 'cbrowser.example') {{ {}\n{} }}",
             adblock::COSMETIC_ADBLOCK_SCRIPT,
-            adblock::SPOTIFY_ADBLOCK_EARLY_JS
+            adblock::spotify_adblock_early_js()
         );
         let early_w = to_wide(&early_css_js);
         let app_c = Rc::clone(app);
@@ -1780,9 +1780,25 @@ fn configure_content_webview(
                             return Ok(());
                         }
                         adblock::BlockAction::SilentAudio => {
+                            let range_hdr = paused
+                                .request
+                                .headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+                                .map(|(_, v)| v.as_str());
+                            let resp = adblock::silent_media_http_response(range_hdr);
+                            let range_header_json = match &resp.content_range {
+                                Some(cr) => format!(
+                                    r#",{{"name":"Content-Range","value":"{cr}"}}"#
+                                ),
+                                None => String::new(),
+                            };
                             let fulfill_json = format!(
-                                r#"{{"requestId":{rid_json},"responseCode":200,"responseHeaders":[{{"name":"Content-Type","value":"audio/mpeg"}},{{"name":"Access-Control-Allow-Origin","value":"*"}},{{"name":"Cache-Control","value":"no-store"}}],"body":"{}"}}"#,
-                                adblock::SILENT_MP3_BASE64
+                                r#"{{"requestId":{rid_json},"responseCode":{},"responseHeaders":[{{"name":"Content-Type","value":"{}"}},{{"name":"Accept-Ranges","value":"bytes"}},{{"name":"Content-Length","value":"{}"}}{range_header_json},{{"name":"Access-Control-Allow-Origin","value":"*"}},{{"name":"Cache-Control","value":"no-store"}}],"body":"{}"}}"#,
+                                resp.status_code,
+                                resp.content_type,
+                                resp.content_length,
+                                resp.body_b64
                             );
                             let fulfill_w = to_wide(&fulfill_json);
                             unsafe {

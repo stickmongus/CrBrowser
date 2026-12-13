@@ -2419,7 +2419,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.10.2 (최신 · 내부 페이지 2MB 제한 폴백 및 로딩/새로고침 안정화)</h2>
+        <h2>v2.10.3 (최신 · Spotify 웹 광고 멈춤 버그 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>1초 무음 MP4 + HTTP Range(206) 정식 응답</b>: 기존 0.1초 무음 MP3 응답 시 간혹 플레이어가 멈추던 레이스 조건을 해결하기 위해 <code>noop-1s.mp4</code>(3.7KB)와 RFC 9110 <code>206 Partial Content</code>·<code>Content-Range</code>·<code>Content-Length</code> 응답으로 전환<br>
+          • <b>Spotify 최신 <code>/track-playback</code> 광고 매니페스트 및 전체 CDN 대응</b>: <code>spotify:ad:</code> 트랙 URL 치환, <code>RegExp.prototype.test</code> <code>data:</code> URI 호환 처리, <code>akamaized.net</code>·<code>mp3-ad</code>·<code>2mdn.net</code>·<code>amillionads.com</code> 등 누락 CDN 포함 및 Spotify <code>$media</code> 하드 블록 방지<br>
+          • <b>백그라운드 탭 대응 광고 멈춤 자동 복구 워치독</b>: 사용자 일시정지는 건드리지 않으면서 광고 슬롯이 멈출 경우 자동으로 종료·재생을 유도해 새로고침 없이 다음 곡으로 넘어가도록 보강
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.10.2 (내부 페이지 2MB 제한 폴백 및 로딩/새로고침 안정화)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>내부 페이지 대용량 데이터 폴백 처리</b>: 방문 기록·북마크 등이 커져 <code>NavigateToString</code> 2MB 제한에 걸릴 때 빈 화면으로 실패하지 않도록 셸을 먼저 로드한 뒤 <code>DOMContentLoaded</code> 시 <code>PostWebMessageAsJson</code>으로 전체 데이터를 안전 전달<br>
           • <b>내부 페이지 로딩 상태·<code>data:</code> 네비게이션·새로고침 버그 수정</b>: WebView2 런타임별 <code>data:text/html</code> 합성 네비게이션 처리, <code>pending_internal_load</code>/<code>internal_page_ready</code> 추적으로 미준비 DOM 재사용 방지 및 <code>crbrowser://</code> 페이지 새로고침 즉시 복구

@@ -948,24 +948,147 @@ pub enum BlockAction {
     SilentAudio,
 }
 
-/// Tiny valid 0.1s silent MP3 (Base64) used by AdGuard/uBlock Origin for seamless audio ad skipping.
-pub const SILENT_MP3_BASE64: &str = "SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU2LjQwLjEwMQAAAAAAAAAAAAAA//tUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAAGAAADAABgYGBgYGBgYGBgYGBgYGBggICAgICAgICAgICAgICAgICgoKCgoKCgoKCgoKCgoKCgwMDAwMDAwMDAwMDAwMDAwMDg4ODg4ODg4ODg4ODg4ODg4P////////////////////8AAAAATGF2YzU2LjYwAAAAAAAAAAAAAAAAJAAAAAAAAAAAAwDNZKlY//sUZAAP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAETEFNRTMuOTkuNVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZB4P8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZDwP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZFoP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZHgP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZJYP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV";
+/// Valid 1.0s silent H.264+AAC MP4 (`noop-1s.mp4`, 3,753 bytes) used by uBlock Origin on
+/// Chromium/Spotify Web Player. Unlike 0.1s MP3 stubs (which can finish before Spotify's
+/// ad state machine transitions and freeze playback until reload), a 1.0s MP4 plays cleanly
+/// in both `<audio>` and `<video>` ad slots and reliably fires `ended`.
+const SILENT_MP4_BYTES: &[u8] = include_bytes!("../assets/silent_1s.mp4");
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn silent_mp4_base64() -> &'static str {
+    static B64: OnceLock<String> = OnceLock::new();
+    B64.get_or_init(|| encode_base64(SILENT_MP4_BYTES)).as_str()
+}
+
+/// HTTP response parts for CDP `Fetch.fulfillRequest` on an intercepted Spotify audio/video ad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SilentMediaResponse {
+    pub status_code: u16,
+    pub content_type: &'static str,
+    pub body_b64: String,
+    pub content_length: usize,
+    pub content_range: Option<String>,
+}
+
+/// Builds an RFC 9110 `200 OK` or `206 Partial Content` response for our embedded 1.0s silent MP4.
+/// Chromium `<audio>`/`<video>` always send `Range: bytes=0-`; replying with exact `Content-Range`
+/// and `Content-Length` prevents media-pipeline stalls in Spotify Web Player.
+pub fn silent_media_http_response(range_header: Option<&str>) -> SilentMediaResponse {
+    let total = SILENT_MP4_BYTES.len();
+    if let Some(raw_range) = range_header {
+        let trimmed = raw_range.trim();
+        if let Some(spec) = trimmed
+            .strip_prefix("bytes=")
+            .or_else(|| trimmed.strip_prefix("BYTES="))
+        {
+            // Handle single byte range; ignore multi-range lists gracefully (fall back to 200 OK).
+            if !spec.contains(',') {
+                if let Some((start_s, end_s)) = spec.split_once('-') {
+                    let start_s = start_s.trim();
+                    let end_s = end_s.trim();
+                    let parsed = if start_s.is_empty() {
+                        // Suffix range: `bytes=-N`
+                        end_s.parse::<usize>().ok().and_then(|n| {
+                            if n == 0 || total == 0 {
+                                None
+                            } else {
+                                let start = total.saturating_sub(n);
+                                Some((start, total - 1))
+                            }
+                        })
+                    } else if end_s.is_empty() {
+                        // Open-ended range: `bytes=start-`
+                        start_s.parse::<usize>().ok().and_then(|start| {
+                            if start < total {
+                                Some((start, total - 1))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        // Explicit range: `bytes=start-end`
+                        match (start_s.parse::<usize>(), end_s.parse::<usize>()) {
+                            (Ok(start), Ok(end)) if start < total && start <= end => {
+                                Some((start, end.min(total - 1)))
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some((start, end)) = parsed {
+                        let len = end - start + 1;
+                        let body_b64 = if start == 0 && end + 1 == total {
+                            silent_mp4_base64().to_string()
+                        } else {
+                            encode_base64(&SILENT_MP4_BYTES[start..=end])
+                        };
+                        return SilentMediaResponse {
+                            status_code: 206,
+                            content_type: "video/mp4",
+                            body_b64,
+                            content_length: len,
+                            content_range: Some(format!("bytes {start}-{end}/{total}")),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    SilentMediaResponse {
+        status_code: 200,
+        content_type: "video/mp4",
+        body_b64: silent_mp4_base64().to_string(),
+        content_length: total,
+        content_range: None,
+    }
+}
 
 fn is_spotify_audio_ad_media(req_host: &str, after_host: &str, page_lower: &str, res_type: u16) -> bool {
     if res_type != TYPE_MEDIA || !host_matches_domain(page_lower, "spotify.com") {
         return false;
     }
-    if req_host == "adstudio-assets.scdn.co"
-        || req_host == "creativeservice-production.scdn.co"
-        || req_host == "media-us.amillionads.com"
-        || req_host == "cf.adxcel.com"
+    if host_matches_domain(req_host, "adstudio-assets.scdn.co")
+        || host_matches_domain(req_host, "creativeservice-production.scdn.co")
+        || host_matches_domain(req_host, "amillionads.com")
+        || host_matches_domain(req_host, "adxcel.com")
+        || host_matches_domain(req_host, "2mdn.net")
+        || host_matches_domain(req_host, "doubleclick.net")
     {
         return true;
     }
-    if after_host.starts_with("/audio/")
+    if host_matches_domain(req_host, "spotify.com")
+        && (after_host.starts_with("/ad-logic/") || after_host.starts_with("/ads/"))
+    {
+        return true;
+    }
+    if (after_host.starts_with("/audio/")
+        || after_host.starts_with("/mp3-ad/")
+        || after_host.starts_with("/mp3/"))
         && (host_matches_domain(req_host, "spotifycdn.com")
-            || (req_host.starts_with("audio-") && host_matches_domain(req_host, "scdn.co"))
-            || (req_host.starts_with("audio-ak") && host_matches_domain(req_host, "akamaized.net")))
+            || host_matches_domain(req_host, "scdn.co")
+            || host_matches_domain(req_host, "akamaized.net"))
     {
         return true;
     }
@@ -1995,6 +2118,12 @@ impl AdblockEngine {
                     return BlockAction::Allow;
                 }
             }
+        }
+
+        // Never hard-fail an intercepted `$media` ad on Spotify Web (`ERR_BLOCKED_BY_CLIENT` stalls the
+        // player until page refresh); fulfill with our 1.0s silent MP4 so the ad slot advances cleanly.
+        if res_type == TYPE_MEDIA && host_matches_domain(&page_lower, "spotify.com") {
+            return BlockAction::SilentAudio;
         }
 
         BlockAction::Block
@@ -3398,20 +3527,39 @@ pub const COSMETIC_ADBLOCK_SCRIPT: &str = r#"
 })();
 "#;
 
-/// Early document_start Spotify Web Player (`open.spotify.com`) Audio Ad Blocker:
-/// 1. Replaces `spotify:ad:` internal media URLs with a 0.1s silent MP3 via Promise.then proxy.
-/// 2. Rewrites unencrypted ad audio URLs in `-spclient.spotify.com/storage-resolve/files/audio/interactive`
-///    fetch responses (never touching v2 DRM music streams).
-pub const SPOTIFY_ADBLOCK_EARLY_JS: &str = r#"
+/// Early document_start Spotify Web Player (`open.spotify.com`) Audio & Video Ad Blocker:
+/// 1. Lets Spotify's `https://` URL validator accept our `data:video/mp4;base64,...` 1.0s silent MP4.
+/// 2. Replaces `spotify:ad:` internal media URLs via Promise.then proxy.
+/// 3. Rewrites ad audio/video URLs in BOTH `/storage-resolve/files/audio/interactive` (never v2 DRM)
+///    and `/track-playback` (`state_machine.tracks[*]` with `metadata.uri` starting with `spotify:ad:`).
+/// 4. Runs a safe stalled-ad watchdog (including in background tabs) that nudges stuck ad slots
+///    without ever overriding intentional user pauses or real music tracks.
+const SPOTIFY_ADBLOCK_EARLY_JS_TEMPLATE: &str = r#"
 (function() {
   const h = (location.hostname || '').toLowerCase();
   if (!(h === 'spotify.com' || h.endsWith('.spotify.com'))) return;
   if (window.__crSpotifyAdblock) return;
   window.__crSpotifyAdblock = true;
 
-  const SILENT_MP3 = 'data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU2LjQwLjEwMQAAAAAAAAAAAAAA//tUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAAGAAADAABgYGBgYGBgYGBgYGBgYGBggICAgICAgICAgICAgICAgICgoKCgoKCgoKCgoKCgoKCgwMDAwMDAwMDAwMDAwMDAwMDg4ODg4ODg4ODg4ODg4ODg4P////////////////////8AAAAATGF2YzU2LjYwAAAAAAAAAAAAAAAAJAAAAAAAAAAAAwDNZKlY//sUZAAP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAETEFNRTMuOTkuNVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZB4P8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZDwP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZFoP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZHgP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sUZJYP8AAAaQAAAAgAAA0gAAABAAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV';
+  const SILENT_PREFIX = 'data:video/mp4;base64,';
+  const SILENT_MEDIA = SILENT_PREFIX + '__SILENT_MP4_B64__';
+  const AD_MEDIA_URL_RE = /adstudio-assets|creativeservice-production|amillionads\.com|adxcel\.com|2mdn\.net|doubleclick\.net|\/mp3-ad\/|\/mp3\/|\/ad-logic\//i;
+  const AD_CDN_REPLACE_RE = /https:\/\/(?:[a-zA-Z0-9\-]+\.)+(?:spotifycdn\.com|scdn\.co|akamaized\.net|amillionads\.com|adxcel\.com|2mdn\.net)\/[^\s"']+/g;
 
-  // 1. Intercept internal Spotify Web Player ad track promise resolution (`spotify:ad:*`)
+  let lastUserPauseAt = 0;
+
+  // 1. Allow Spotify's `https://` URL RegExp check to accept our `data:video/mp4;base64,...` surrogate
+  try {
+    const origRegExpTest = RegExp.prototype.test;
+    RegExp.prototype.test = function(str) {
+      if (typeof str === 'string' && str.startsWith(SILENT_PREFIX)) {
+        return origRegExpTest.call(this, 'https://');
+      }
+      return origRegExpTest.call(this, str);
+    };
+  } catch {}
+
+  // 2. Intercept internal Spotify Web Player ad track promise resolution (`spotify:ad:*`)
   try {
     const seenFns = new WeakMap();
     const innerProxy = {
@@ -3419,7 +3567,7 @@ pub const SPOTIFY_ADBLOCK_EARLY_JS: &str = r#"
         try {
           const item = args && args[0];
           if (item && typeof item._uri === 'string' && item._uri.startsWith('spotify:ad:') && item._url) {
-            item._url = SILENT_MP3;
+            item._url = SILENT_MEDIA;
           }
         } catch {}
         return Reflect.apply(target, thisArg, args);
@@ -3446,8 +3594,38 @@ pub const SPOTIFY_ADBLOCK_EARLY_JS: &str = r#"
     window.Promise.prototype.then = new Proxy(window.Promise.prototype.then, thenProxy);
   } catch {}
 
-  // 2. Rewrite unencrypted ad audio URLs in `-spclient.spotify.com/storage-resolve/files/audio/interactive`
-  const AD_AUDIO_RE = /https:\/\/(?:[a-zA-Z0-9\-]+\.)+(?:spotifycdn\.com|scdn\.co)\/audio\/[0-9a-f]{40}(?:\?[^\s"]*)?/g;
+  // 3. Rewrite ad audio URLs in `/storage-resolve/files/audio/interactive` and `/track-playback`
+  function patchTrackArray(tracks) {
+    if (!Array.isArray(tracks)) return false;
+    let changed = false;
+    for (let i = 0; i < tracks.length; i++) {
+      const tr = tracks[i];
+      const uri = tr && tr.metadata && typeof tr.metadata.uri === 'string' ? tr.metadata.uri : '';
+      if (!uri.startsWith('spotify:ad:')) continue;
+      if (tr.manifest && typeof tr.manifest === 'object') {
+        const keys = ['file_urls_mp3', 'file_urls_mp4', 'file_urls_ogg', 'file_urls_aac'];
+        for (let k = 0; k < keys.length; k++) {
+          const arr = tr.manifest[keys[k]];
+          if (Array.isArray(arr)) {
+            for (let j = 0; j < arr.length; j++) {
+              const entry = arr[j];
+              if (entry && typeof entry === 'object') {
+                if (!entry.file_id) entry.file_id = 1;
+                entry.file_url = SILENT_MEDIA;
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+      if (tr.restrictions && typeof tr.restrictions === 'object' && tr.restrictions.disallow_seeking) {
+        delete tr.restrictions.disallow_seeking;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     window.fetch = async function(input, init) {
@@ -3455,16 +3633,48 @@ pub const SPOTIFY_ADBLOCK_EARLY_JS: &str = r#"
         ? input
         : (input instanceof URL ? input.href : (input && input.url) || '');
       const res = await origFetch.apply(this, arguments);
-      if (!url || !url.includes('spclient') || !url.includes('.spotify.com/storage-resolve/files/audio/interactive')) {
-        return res;
-      }
-      if (!res || !res.ok) return res;
+      if (!url || !res || !res.ok) return res;
+
+      const isStorageAd = url.includes('spclient')
+        && url.includes('.spotify.com/storage-resolve/files/audio/interactive')
+        && !url.includes('/storage-resolve/v2/');
+      const isTrackPlayback = url.includes('.spotify.com/') && url.includes('/track-playback');
+
+      if (!isStorageAd && !isTrackPlayback) return res;
+
       try {
         const clone = res.clone();
         const text = await clone.text();
-        if (!AD_AUDIO_RE.test(text)) return res;
-        AD_AUDIO_RE.lastIndex = 0;
-        const replaced = text.replace(AD_AUDIO_RE, SILENT_MP3);
+        let replaced = null;
+
+        if (isStorageAd) {
+          try {
+            const data = JSON.parse(text);
+            if (data && Array.isArray(data.cdnurl) && data.cdnurl.length > 0) {
+              data.cdnurl = [SILENT_MEDIA];
+              replaced = JSON.stringify(data);
+            }
+          } catch {}
+          if (replaced === null && AD_CDN_REPLACE_RE.test(text)) {
+            AD_CDN_REPLACE_RE.lastIndex = 0;
+            replaced = text.replace(AD_CDN_REPLACE_RE, SILENT_MEDIA);
+          }
+        } else if (isTrackPlayback) {
+          if (!text.includes('spotify:ad:')) return res;
+          const data = JSON.parse(text);
+          let changed = false;
+          if (data && data.state_machine && patchTrackArray(data.state_machine.tracks)) {
+            changed = true;
+          }
+          if (data && patchTrackArray(data.tracks)) {
+            changed = true;
+          }
+          if (changed) {
+            replaced = JSON.stringify(data);
+          }
+        }
+
+        if (replaced === null) return res;
         const headers = new Headers(res.headers);
         headers.delete('content-length');
         headers.delete('content-encoding');
@@ -3478,8 +3688,205 @@ pub const SPOTIFY_ADBLOCK_EARLY_JS: &str = r#"
       }
     };
   }
+
+  // 4. Safe runtime stalled-ad watchdog (works even when Spotify is in a background tab)
+  const trackedMedia = new Set();
+  try {
+    const trackEl = (el) => {
+      if (!el || typeof el !== 'object') return;
+      trackedMedia.add(el);
+      if (trackedMedia.size > 30) {
+        for (const old of trackedMedia) {
+          if (old !== el && old.isConnected === false) trackedMedia.delete(old);
+        }
+      }
+    };
+    const origPlay = HTMLMediaElement.prototype.play;
+    if (typeof origPlay === 'function') {
+      HTMLMediaElement.prototype.play = function() {
+        trackEl(this);
+        return origPlay.apply(this, arguments);
+      };
+    }
+    const origLoad = HTMLMediaElement.prototype.load;
+    if (typeof origLoad === 'function') {
+      HTMLMediaElement.prototype.load = function() {
+        trackEl(this);
+        return origLoad.apply(this, arguments);
+      };
+    }
+  } catch {}
+
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('click', (e) => {
+      try {
+        const t = e.target && e.target.closest ? e.target.closest('[data-testid="control-button-playpause"]') : null;
+        if (t && e.isTrusted) lastUserPauseAt = Date.now();
+      } catch {}
+    }, true);
+    document.addEventListener('keydown', (e) => {
+      try {
+        if (!e.isTrusted || e.code !== 'Space') return;
+        const tag = (e.target && e.target.tagName || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || (e.target && e.target.isContentEditable)) return;
+        lastUserPauseAt = Date.now();
+      } catch {}
+    }, true);
+  }
+
+  function isAdUiActive() {
+    try {
+      if (typeof document === 'undefined') return false;
+      if (document.querySelector(
+        '[data-testid="context-item-info-ad-title"],[data-testid="context-item-info-ad-subtitle"],a[data-context-item-type="ad"],[data-testid="now-playing-widget"][aria-label*="Advertisement" i],[data-testid="now-playing-widget"][aria-label*="광고"]'
+      )) {
+        return true;
+      }
+      const title = document.title || '';
+      return /^(?:Advertisement|광고)\b|^Spotify\s*[–-]\s*(?:Advertisement|광고)/i.test(title);
+    } catch {
+      return false;
+    }
+  }
+
+  function isAdMediaEl(el, adUi) {
+    try {
+      const src = String(el.currentSrc || el.src || '');
+      if (src.startsWith(SILENT_PREFIX)) return true;
+      if (src && AD_MEDIA_URL_RE.test(src)) return true;
+      if (adUi && src && !src.startsWith('blob:')) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function nudgePlayPauseButton() {
+    try {
+      const btn = document.querySelector('[data-testid="control-button-playpause"]');
+      if (!btn || btn.disabled) return false;
+      const label = (btn.getAttribute('aria-label') || '').toLowerCase();
+      if (label.includes('pause') || label.includes('일시')) {
+        btn.click();
+        setTimeout(() => {
+          try {
+            const b2 = document.querySelector('[data-testid="control-button-playpause"]');
+            if (b2 && !b2.disabled) b2.click();
+          } catch {}
+        }, 320);
+      } else {
+        btn.click();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  let stallKey = '';
+  let stallSince = 0;
+  let lastNudgeAt = 0;
+  let nudgesForSlot = 0;
+  let uiPosLast = '';
+  let uiPosSince = 0;
+
+  function tickWatchdog() {
+    if (typeof document === 'undefined' || !document.body) return;
+    const now = Date.now();
+    const adUi = isAdUiActive();
+    const userPausedRecently = (now - lastUserPauseAt) < 10000;
+
+    const mediaSet = new Set(trackedMedia);
+    try {
+      document.querySelectorAll('audio,video').forEach((m) => mediaSet.add(m));
+    } catch {}
+
+    let foundAdMedia = false;
+    for (const el of mediaSet) {
+      if (!isAdMediaEl(el, adUi)) {
+        if (el.__crAdMuted && !adUi) {
+          try { el.muted = false; } catch {}
+          el.__crAdMuted = false;
+        }
+        continue;
+      }
+      foundAdMedia = true;
+      if (!el.muted) {
+        try {
+          el.__crAdMuted = true;
+          el.muted = true;
+        } catch {}
+      }
+      const src = String(el.currentSrc || el.src || '');
+      const dur = Number(el.duration);
+      const cur = Number(el.currentTime) || 0;
+      if (!src.startsWith(SILENT_PREFIX) && isFinite(dur) && dur > 2.2) {
+        try { el.currentTime = Math.max(cur, dur - 0.15); } catch {}
+        if (el.paused && !userPausedRecently) {
+          try { el.play().catch(() => {}); } catch {}
+        }
+      }
+
+      const key = src.slice(0, 96) + '@' + Math.round(cur * 10);
+      if (key !== stallKey) {
+        if (!src.startsWith(stallKey.split('@')[0] || '\0')) {
+          nudgesForSlot = 0;
+        }
+        stallKey = key;
+        stallSince = now;
+      } else if (!userPausedRecently && (now - stallSince) >= 2500) {
+        const stuckMs = now - stallSince;
+        if (el.error || el.ended || el.paused || stuckMs >= 2500) {
+          if (nudgesForSlot === 0 && (now - lastNudgeAt) >= 2000) {
+            lastNudgeAt = now;
+            nudgesForSlot = 1;
+            try {
+              if (isFinite(dur) && dur > 0) el.currentTime = dur;
+              el.dispatchEvent(new Event('ended'));
+              if (el.paused) el.play().catch(() => {});
+            } catch {}
+          } else if (stuckMs >= 4500 && nudgesForSlot < 3 && (now - lastNudgeAt) >= 4500) {
+            lastNudgeAt = now;
+            nudgesForSlot += 1;
+            nudgePlayPauseButton();
+          }
+        }
+      }
+    }
+
+    if (!foundAdMedia && adUi && !userPausedRecently) {
+      const posEl = document.querySelector('[data-testid="playback-position"]');
+      const posTxt = posEl ? (posEl.textContent || '').trim() : 'ad';
+      if (posTxt !== uiPosLast) {
+        uiPosLast = posTxt;
+        uiPosSince = now;
+      } else if ((now - uiPosSince) >= 4000 && nudgesForSlot < 3 && (now - lastNudgeAt) >= 4500) {
+        lastNudgeAt = now;
+        nudgesForSlot += 1;
+        nudgePlayPauseButton();
+      }
+    } else if (!adUi && !foundAdMedia) {
+      stallKey = '';
+      stallSince = 0;
+      uiPosLast = '';
+      uiPosSince = 0;
+      nudgesForSlot = 0;
+    }
+  }
+
+  if (typeof setInterval === 'function') {
+    setInterval(tickWatchdog, 600);
+  }
 })();
 "#;
+
+pub fn spotify_adblock_early_js() -> &'static str {
+    static JS: OnceLock<String> = OnceLock::new();
+    JS.get_or_init(|| {
+        SPOTIFY_ADBLOCK_EARLY_JS_TEMPLATE.replace("__SILENT_MP4_B64__", silent_mp4_base64())
+    })
+    .as_str()
+}
 
 /// Interactive Element Picker (uBlock-style element hider).
 /// Hover to highlight, Wheel or ↑/↓ to expand/narrow parent, Click to lock & save permanent per-host CSS rule.
@@ -3900,6 +4307,112 @@ news.kr##.sponsored-card:has-text(광고):upward(2)
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_spotify_ad_media_never_hard_blocks_and_covers_all_cdns() {
+        let eng = AdblockEngine::build(None, &[], &[]);
+        // All Spotify ad media CDNs/paths must return SilentAudio (never Block or Allow)
+        for ad_url in [
+            "https://adstudio-assets.scdn.co/mp3/0cdfc2cda2f86152c4faa23470a5d88cb939608f.mp3",
+            "https://audio4-ak-spotify-com.akamaized.net/audio/abc123def456",
+            "https://audio-fa.scdn.co/mp3-ad/xyz987.mp3",
+            "https://audio-fa.scdn.co/mp3/xyz987.mp3",
+            "https://media-ap.amillionads.com/spot/ad.mp3",
+            "https://cdn.adxcel.com/spot/ad.mp3",
+            "https://s0.2mdn.net/ads/video_ad.mp4",
+            "https://pubads.g.doubleclick.net/gampad/media/ad.mp4",
+            "https://gae2-spclient.spotify.com/ad-logic/media/ad.mp3",
+        ] {
+            assert_eq!(
+                eng.evaluate_request(ad_url, "open.spotify.com", TYPE_MEDIA),
+                BlockAction::SilentAudio,
+                "expected SilentAudio for Spotify ad media URL: {ad_url}"
+            );
+        }
+        // Real DRM music stream (XHR) and legitimate podcast ($media) must remain Allowed
+        assert_eq!(
+            eng.evaluate_request(
+                "https://audio4-ak-spotify-com.akamaized.net/audio/abc123def456",
+                "open.spotify.com",
+                TYPE_XHR
+            ),
+            BlockAction::Allow
+        );
+        assert_eq!(
+            eng.evaluate_request(
+                "https://traffic.megaphone.fm/POD123456.mp3",
+                "open.spotify.com",
+                TYPE_MEDIA
+            ),
+            BlockAction::Allow
+        );
+    }
+
+    #[test]
+    fn test_silent_media_http_range_response() {
+        let total = SILENT_MP4_BYTES.len();
+        assert_eq!(total, 3753);
+        assert_eq!(&SILENT_MP4_BYTES[4..8], b"ftyp");
+
+        // 1. No Range header -> 200 OK full payload
+        let r200 = silent_media_http_response(None);
+        assert_eq!(r200.status_code, 200);
+        assert_eq!(r200.content_type, "video/mp4");
+        assert_eq!(r200.content_length, total);
+        assert_eq!(r200.content_range, None);
+        assert_eq!(crate::extensions::decode_base64(&r200.body_b64), SILENT_MP4_BYTES);
+
+        // 2. Open-ended `Range: bytes=0-` (Chromium <audio> default) -> 206 full range
+        let r_open = silent_media_http_response(Some("bytes=0-"));
+        assert_eq!(r_open.status_code, 206);
+        assert_eq!(r_open.content_length, total);
+        assert_eq!(
+            r_open.content_range.as_deref(),
+            Some(format!("bytes 0-{}/{total}", total - 1).as_str())
+        );
+        assert_eq!(r_open.body_b64, r200.body_b64);
+
+        // 3. Explicit sub-range `bytes=0-1023` -> 206 exact 1024-byte slice
+        let r_sub = silent_media_http_response(Some("bytes=0-1023"));
+        assert_eq!(r_sub.status_code, 206);
+        assert_eq!(r_sub.content_length, 1024);
+        assert_eq!(
+            r_sub.content_range.as_deref(),
+            Some(format!("bytes 0-1023/{total}").as_str())
+        );
+        assert_eq!(
+            crate::extensions::decode_base64(&r_sub.body_b64),
+            &SILENT_MP4_BYTES[0..1024]
+        );
+
+        // 4. Middle sub-range `bytes=100-199` and suffix range `bytes=-500`
+        let r_mid = silent_media_http_response(Some("bytes=100-199"));
+        assert_eq!(r_mid.status_code, 206);
+        assert_eq!(r_mid.content_length, 100);
+        assert_eq!(
+            crate::extensions::decode_base64(&r_mid.body_b64),
+            &SILENT_MP4_BYTES[100..200]
+        );
+
+        let r_suf = silent_media_http_response(Some("bytes=-500"));
+        assert_eq!(r_suf.status_code, 206);
+        assert_eq!(r_suf.content_length, 500);
+        assert_eq!(
+            crate::extensions::decode_base64(&r_suf.body_b64),
+            &SILENT_MP4_BYTES[total - 500..total]
+        );
+
+        // 5. Out-of-bounds / invalid range falls back cleanly to 200 OK (never 416 stall)
+        let r_bad = silent_media_http_response(Some("bytes=99999-"));
+        assert_eq!(r_bad.status_code, 200);
+        assert_eq!(r_bad.content_length, total);
+
+        // 6. Early JS has placeholder replaced cleanly
+        let js = spotify_adblock_early_js();
+        assert!(!js.contains("__SILENT_MP4_B64__"));
+        assert!(js.contains("data:video/mp4;base64,"));
+        assert!(js.contains("/track-playback"));
     }
 
     #[test]
