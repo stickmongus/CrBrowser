@@ -3,6 +3,9 @@ use serde_json::Value;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Networking::WinHttp::{
@@ -10,7 +13,8 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -486,6 +490,414 @@ fn verify_pe_header(path: &PathBuf) -> bool {
     f.read_exact(&mut sig).is_ok() && &sig == b"PE\0\0"
 }
 
+#[derive(Debug)]
+pub enum DirectDownloadEvent {
+    Progress {
+        id: String,
+        received: u64,
+        total: u64,
+        speed_bps: u64,
+    },
+    Finished {
+        id: String,
+        save_path: String,
+        total_bytes: u64,
+    },
+    Failed {
+        id: String,
+        message: String,
+        cancelled: bool,
+    },
+}
+
+pub fn is_safe_direct_download_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())
+}
+
+fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(*c, '\r' | '\n' | '\0'))
+        .collect()
+}
+
+fn post_direct_dl_event(hwnd_raw: isize, ev: DirectDownloadEvent) {
+    crate::window::post_async_event(
+        HWND(hwnd_raw as *mut std::ffi::c_void),
+        crate::window::AppAsyncEvent::DirectDownload(ev),
+    );
+}
+
+fn winhttp_query_header_string(h_request: *mut std::ffi::c_void, query_flag: u32) -> Option<String> {
+    let mut buf = [0u16; 2048];
+    let mut bytes = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            h_request,
+            query_flag,
+            PCWSTR::null(),
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            &mut bytes,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let chars = (bytes as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..chars])
+        .trim_matches('\0')
+        .trim()
+        .to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn direct_download_worker(
+    hwnd_raw: isize,
+    id: &str,
+    initial_url: &str,
+    part_path: &PathBuf,
+    cookie_header: Option<&str>,
+    cancel_flag: &AtomicBool,
+) -> Result<u64, (String, bool)> {
+    const MAX_REDIRECTS: usize = 10;
+    const MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB cap
+    const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+    if !is_safe_direct_download_url(initial_url) {
+        return Err(("지원하지 않는 URL 형식입니다 (HTTP/HTTPS만 가능)".to_string(), false));
+    }
+
+    let mut current_url = url::Url::parse(initial_url.trim())
+        .map_err(|e| (format!("잘못된 URL: {e}"), false))?;
+    let initial_host = current_url.host_str().unwrap_or("").to_ascii_lowercase();
+    let safe_cookie = cookie_header
+        .map(sanitize_header_value)
+        .filter(|s| !s.is_empty());
+
+    let ua_w = to_wide(BROWSER_UA);
+    let h_session = unsafe {
+        WinHttpHandle(WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ))
+    };
+    if h_session.0.is_null() {
+        return Err(("WinHttpOpen 실패".to_string(), false));
+    }
+    unsafe {
+        let _ = WinHttpSetTimeouts(h_session.0, 15_000, 15_000, 30_000, 60_000);
+    }
+
+    let mut hops = 0usize;
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(("사용자가 다운로드를 취소했습니다".to_string(), true));
+        }
+
+        let is_https = current_url.scheme() == "https";
+        let host = current_url
+            .host_str()
+            .ok_or_else(|| ("URL에 호스트가 없습니다".to_string(), false))?;
+        let port = current_url
+            .port_or_known_default()
+            .unwrap_or(if is_https { 443 } else { 80 });
+        let mut path_and_query = current_url.path().to_string();
+        if path_and_query.is_empty() {
+            path_and_query.push('/');
+        }
+        if let Some(q) = current_url.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(q);
+        }
+
+        let host_w = to_wide(host);
+        let path_w = to_wide(&path_and_query);
+        let h_connect = unsafe {
+            WinHttpHandle(WinHttpConnect(h_session.0, PCWSTR(host_w.as_ptr()), port, 0))
+        };
+        if h_connect.0.is_null() {
+            return Err(("서버 연결 실패".to_string(), false));
+        }
+
+        let req_flags = if is_https {
+            WINHTTP_FLAG_SECURE
+        } else {
+            windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        let h_request = unsafe {
+            WinHttpHandle(WinHttpOpenRequest(
+                h_connect.0,
+                w!("GET"),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                req_flags,
+            ))
+        };
+        if h_request.0.is_null() {
+            return Err(("요청 생성 실패".to_string(), false));
+        }
+
+        // Handle redirects manually so Cookies are never leaked to third-party CDN hosts
+        // and HTTPS -> HTTP downgrades are strictly rejected.
+        let never_bytes = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
+        unsafe {
+            let _ = WinHttpSetOption(
+                Some(h_request.0),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&never_bytes),
+            );
+        }
+
+        let mut hdr_str = String::from("Accept: */*\r\n");
+        if let Some(ref ck) = safe_cookie {
+            if host.eq_ignore_ascii_case(&initial_host) {
+                hdr_str.push_str("Cookie: ");
+                hdr_str.push_str(ck);
+                hdr_str.push_str("\r\n");
+            }
+        }
+        let hdr_w: Vec<u16> = hdr_str.encode_utf16().collect();
+
+        let send_ok = unsafe {
+            WinHttpSendRequest(h_request.0, Some(&hdr_w), None, 0, 0, 0).is_ok()
+                && WinHttpReceiveResponse(h_request.0, std::ptr::null_mut()).is_ok()
+        };
+        if !send_ok {
+            return Err(("네트워크 요청 실패".to_string(), false));
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        if unsafe {
+            WinHttpQueryHeaders(
+                h_request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status_code as *mut u32 as *mut std::ffi::c_void),
+                &mut status_len,
+                std::ptr::null_mut(),
+            )
+        }
+        .is_err()
+        {
+            return Err(("HTTP 상태 코드 확인 실패".to_string(), false));
+        }
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if hops >= MAX_REDIRECTS {
+                return Err(("리다이렉트 횟수 초과".to_string(), false));
+            }
+            let Some(loc) = winhttp_query_header_string(h_request.0, WINHTTP_QUERY_LOCATION) else {
+                return Err((format!("리다이렉트 대상 없음 (HTTP {status_code})"), false));
+            };
+            let next_url = current_url
+                .join(&loc)
+                .map_err(|e| (format!("잘못된 리다이렉트 URL: {e}"), false))?;
+            if !is_safe_direct_download_url(next_url.as_str()) {
+                return Err(("허용되지 않은 리다이렉트 프로토콜".to_string(), false));
+            }
+            if is_https && next_url.scheme() != "https" {
+                return Err(("HTTPS에서 HTTP로 안전하지 않은 리다이렉트 차단".to_string(), false));
+            }
+            current_url = next_url;
+            hops += 1;
+            continue;
+        }
+
+        if status_code != 200 && status_code != 206 {
+            return Err((format!("서버 응답 오류 (HTTP {status_code})"), false));
+        }
+
+        let total = winhttp_query_header_string(h_request.0, WINHTTP_QUERY_CONTENT_LENGTH)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if total > MAX_BYTES {
+            return Err(("파일 크기가 허용 한도를 초과했습니다".to_string(), false));
+        }
+
+        let mut file = File::create(part_path)
+            .map_err(|e| (format!("임시 파일 생성 실패: {e}"), false))?;
+        let mut received: u64 = 0;
+        let mut buf = vec![0u8; 65536];
+        let mut last_report = Instant::now();
+        let mut last_bytes: u64 = 0;
+
+        post_direct_dl_event(
+            hwnd_raw,
+            DirectDownloadEvent::Progress {
+                id: id.to_string(),
+                received: 0,
+                total,
+                speed_bps: 0,
+            },
+        );
+
+        loop {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(("사용자가 다운로드를 취소했습니다".to_string(), true));
+            }
+            let mut avail: u32 = 0;
+            if unsafe { WinHttpQueryDataAvailable(h_request.0, &mut avail) }.is_err() {
+                return Err(("네트워크 수신 중 연결이 끊어졌습니다".to_string(), false));
+            }
+            if avail == 0 {
+                break;
+            }
+            let chunk_size = (avail as usize).min(buf.len());
+            if received.saturating_add(chunk_size as u64) > MAX_BYTES {
+                return Err(("파일 크기가 허용 한도를 초과했습니다".to_string(), false));
+            }
+            let mut read: u32 = 0;
+            if unsafe {
+                WinHttpReadData(
+                    h_request.0,
+                    buf.as_mut_ptr() as *mut std::ffi::c_void,
+                    chunk_size as u32,
+                    &mut read,
+                )
+            }
+            .is_err()
+            {
+                return Err(("네트워크 데이터 읽기 실패".to_string(), false));
+            }
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buf[..read as usize])
+                .map_err(|e| (format!("파일 쓰기 실패: {e}"), false))?;
+            received = received.saturating_add(read as u64);
+
+            let elapsed = last_report.elapsed();
+            if elapsed.as_millis() >= 250 {
+                let dt_ms = elapsed.as_millis().max(1) as u64;
+                let speed_bps = received
+                    .saturating_sub(last_bytes)
+                    .saturating_mul(1000)
+                    / dt_ms;
+                last_report = Instant::now();
+                last_bytes = received;
+                post_direct_dl_event(
+                    hwnd_raw,
+                    DirectDownloadEvent::Progress {
+                        id: id.to_string(),
+                        received,
+                        total,
+                        speed_bps,
+                    },
+                );
+            }
+        }
+
+        if total > 0 && received != total {
+            return Err((
+                format!("다운로드가 불완전합니다 ({received}/{total} 바이트)"),
+                false,
+            ));
+        }
+        file.flush()
+            .map_err(|e| (format!("파일 저장 실패: {e}"), false))?;
+        let _ = file.sync_all();
+        return Ok(received);
+    }
+}
+
+pub fn spawn_direct_download(
+    hwnd: HWND,
+    id: String,
+    url: String,
+    save_path: PathBuf,
+    cookie_header: Option<String>,
+    cancel_flag: Arc<AtomicBool>,
+) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        if let Some(parent) = save_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let part_name = format!(
+            "{}.{}.crdirect.part",
+            save_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download"),
+            crate::storage::now_millis()
+        );
+        let part_path = save_path.with_file_name(part_name);
+
+        let res = direct_download_worker(
+            hwnd_raw,
+            &id,
+            &url,
+            &part_path,
+            cookie_header.as_deref(),
+            &cancel_flag,
+        );
+
+        let ev = match res {
+            Ok(received) => {
+                // Pick a fresh non-colliding filename if the target appeared while downloading
+                let mut final_path = save_path.clone();
+                if final_path.exists() {
+                    let stem = save_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("download");
+                    let ext = save_path.extension().and_then(|e| e.to_str());
+                    for i in 1..=999 {
+                        let cand_name = match ext {
+                            Some(e) if !e.is_empty() => format!("{stem} ({i}).{e}"),
+                            _ => format!("{stem} ({i})"),
+                        };
+                        let cand = save_path.with_file_name(cand_name);
+                        if !cand.exists() {
+                            final_path = cand;
+                            break;
+                        }
+                    }
+                }
+                let rename_ok = std::fs::rename(&part_path, &final_path).or_else(|_| {
+                    std::fs::copy(&part_path, &final_path).map(|_| {
+                        let _ = std::fs::remove_file(&part_path);
+                    })
+                });
+                match rename_ok {
+                    Ok(()) => DirectDownloadEvent::Finished {
+                        id,
+                        save_path: final_path.to_string_lossy().to_string(),
+                        total_bytes: received,
+                    },
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&part_path);
+                        DirectDownloadEvent::Failed {
+                            id,
+                            message: format!("파일 이동 실패: {e}"),
+                            cancelled: false,
+                        }
+                    }
+                }
+            }
+            Err((message, cancelled)) => {
+                let _ = std::fs::remove_file(&part_path);
+                DirectDownloadEvent::Failed {
+                    id,
+                    message,
+                    cancelled,
+                }
+            }
+        };
+        post_direct_dl_event(hwnd_raw, ev);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +918,16 @@ mod tests {
         assert!(is_allowed_github_url("https://objects.githubusercontent.com/file.exe"));
         assert!(!is_allowed_github_url("http://github.com/file.exe"));
         assert!(!is_allowed_github_url("https://evil-github.com/file.exe"));
+    }
+
+    #[test]
+    fn direct_download_url_and_header_validation() {
+        assert!(is_safe_direct_download_url("https://example.com/app.exe"));
+        assert!(is_safe_direct_download_url("http://dl.example.org/file.zip?a=1"));
+        assert!(!is_safe_direct_download_url("blob:https://example.com/1234"));
+        assert!(!is_safe_direct_download_url("file:///C:/Windows/win.ini"));
+        assert!(!is_safe_direct_download_url("javascript:alert(1)"));
+        assert!(!is_safe_direct_download_url("data:application/octet-stream;base64,AA=="));
+        assert_eq!(sanitize_header_value("a=1; b=2\r\nEvil: x\0"), "a=1; b=2Evil: x");
     }
 }

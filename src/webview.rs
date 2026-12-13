@@ -8,6 +8,7 @@ use crate::storage::{
     new_id, now_millis, Bookmark, DownloadRecord, SavedTab, ScrapItem, SpeedDialItem, TabGroup,
     WorkspacePreset,
 };
+use crate::updater;
 use crate::window::{BrowserApp, DeferredAction};
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -4444,6 +4445,61 @@ fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::Pat
     candidate
 }
 
+fn close_native_download_dialog(app: &BrowserApp) {
+    let wvs: Vec<ICoreWebView2> = app
+        .state
+        .borrow()
+        .tabs
+        .iter()
+        .filter_map(|t| t.webview.clone())
+        .collect();
+    for wv in wvs {
+        if let Ok(wv9) = wv.cast::<ICoreWebView2_9>() {
+            unsafe {
+                let mut open = windows::Win32::Foundation::BOOL(0);
+                if wv9.IsDefaultDownloadDialogOpen(&mut open).is_ok() && open.as_bool() {
+                    let _ = wv9.CloseDefaultDownloadDialog();
+                }
+            }
+        }
+    }
+}
+
+fn open_downloads_popup_auto(app: &BrowserApp) {
+    close_native_download_dialog(app);
+    let (can_show, dls, theme, accent, chrome_h) = {
+        let st = app.state.borrow();
+        let ok = matches!(
+            st.popup_kind,
+            PopupKind::None | PopupKind::Downloads | PopupKind::DownloadComplete
+        );
+        (
+            ok,
+            st.storage.downloads.iter().take(8).cloned().collect::<Vec<_>>(),
+            st.storage.settings.theme.clone(),
+            st.storage.settings.accent_color.clone(),
+            st.chrome_height_logical(),
+        )
+    };
+    if !can_show || dls.is_empty() {
+        return;
+    }
+    let (cw, _) = app.client_logical_size();
+    let pw = 360;
+    let ph = (82 + dls.len() * 90).min(480) as i32;
+    let x = (cw - pw - 12).max(12);
+    let y = chrome_h + 6;
+    let payload = json!({
+        "kind": "downloads",
+        "downloads": dls,
+        "theme": theme,
+        "accent": accent,
+    });
+    if let Ok(s) = serde_json::to_string(&payload) {
+        app.show_popup(PopupKind::Downloads, x, y, pw, ph, false, &s);
+    }
+}
+
 fn open_native_download_dialog(app: &BrowserApp) {
     let wv_opt = {
         let st = app.state.borrow();
@@ -4494,6 +4550,9 @@ fn sync_dl_operation_state(
     } else {
         "interrupted"
     };
+    let is_security_block = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED
+        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY;
     let reason_label = if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
         || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
     {
@@ -4508,10 +4567,7 @@ fn sync_dl_operation_state(
         "저장 폴더 권한 오류"
     } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
         "디스크 공간 부족"
-    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED
-        || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
-    {
+    } else if is_security_block {
         "보안 검사 차단"
     } else {
         "중단됨"
@@ -4522,9 +4578,21 @@ fn sync_dl_operation_state(
     let mut progress_changed = false;
     let mut should_bcast_progress = false;
     let mut open_confirm_dialog = false;
+    let mut open_blocked_popup = false;
     let has_active;
     {
         let mut st = app_s.state.borrow_mut();
+
+        // If this record was handed off to our WinHTTP direct downloader, ignore late WebView2
+        // state/cancel callbacks from the superseded `ICoreWebView2DownloadOperation`.
+        if st
+            .storage
+            .downloads
+            .iter()
+            .any(|d| d.id == id_s && d.direct_mode)
+        {
+            return;
+        }
 
         // Update tracker speed sample, stall decay, and dangerous-file confirmation detection
         let mut computed_speed: Option<u64> = None;
@@ -4583,6 +4651,7 @@ fn sync_dl_operation_state(
             let prev_state = d.state.clone();
             let prev_paused = d.paused;
             let prev_confirm = d.needs_confirm;
+            let prev_sec = d.security_blocked;
             let prev_rec = d.received_bytes;
             let prev_tot = d.total_bytes;
             let prev_spd = d.speed_bps;
@@ -4598,6 +4667,11 @@ fn sync_dl_operation_state(
                 d.state = new_state.to_string();
             }
             d.paused = is_paused && d.state == "in_progress";
+            if d.state == "interrupted" {
+                d.security_blocked = is_security_block;
+            } else if d.state == "completed" {
+                d.security_blocked = false;
+            }
             if mark_needs_confirm && d.state == "in_progress" {
                 d.needs_confirm = true;
             } else if clear_needs_confirm || d.state != "in_progress" {
@@ -4615,7 +4689,8 @@ fn sync_dl_operation_state(
 
             state_changed = d.state != prev_state
                 || d.paused != prev_paused
-                || d.needs_confirm != prev_confirm;
+                || d.needs_confirm != prev_confirm
+                || d.security_blocked != prev_sec;
             progress_changed =
                 d.received_bytes != prev_rec || d.total_bytes != prev_tot || d.speed_bps != prev_spd;
             fname = d.filename.clone();
@@ -4625,7 +4700,7 @@ fn sync_dl_operation_state(
 
         if open_confirm_dialog {
             st.set_toast(
-                format!("보안 확인 필요: 다운로드 창에서 '{fname}' 유지를 선택하세요"),
+                format!("보안 확인 대기 중: '{fname}' (다운로드 팝업에서 직접 받기 가능)"),
                 "warn",
             );
         }
@@ -4640,10 +4715,18 @@ fn sync_dl_operation_state(
                     completed_info = Some((fname, spath, tbytes));
                 }
             } else {
-                st.set_toast(
-                    format!("다운로드 실패 ({reason_label}): {fname}"),
-                    "warn",
-                );
+                if is_security_block {
+                    open_blocked_popup = true;
+                    st.set_toast(
+                        format!("Edge 보안 검사 차단: '{fname}' (다운로드 팝업에서 직접 받기 가능)"),
+                        "warn",
+                    );
+                } else {
+                    st.set_toast(
+                        format!("다운로드 실패 ({reason_label}): {fname}"),
+                        "warn",
+                    );
+                }
             }
             st.storage.save_downloads();
         } else if progress_changed {
@@ -4676,10 +4759,11 @@ fn sync_dl_operation_state(
         broadcast_internal_pages(app_s);
         refresh_downloads_popup_if_open(app_s);
     }
-    if open_confirm_dialog {
-        open_native_download_dialog(app_s);
+    if open_confirm_dialog || open_blocked_popup {
+        open_downloads_popup_auto(app_s);
     }
     if let Some((fname, spath, tbytes)) = completed_info {
+        close_native_download_dialog(app_s);
         open_download_complete_banner(app_s, &fname, &spath, tbytes);
     }
 }
@@ -4756,6 +4840,8 @@ fn register_download_operation(
                 speed_bps: 0,
                 paused: false,
                 needs_confirm: false,
+                security_blocked: false,
+                direct_mode: false,
             },
         );
         if st.storage.downloads.len() > 200 {
@@ -6320,6 +6406,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
             }
         }
         "open_downloads_popup" => {
+            close_native_download_dialog(app);
             if app.state.borrow().popup_kind == PopupKind::Downloads {
                 app.hide_popup();
                 return;
@@ -7268,7 +7355,13 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             }
         }
         "download_confirm_dialog" => {
+            app.hide_popup();
             open_native_download_dialog(app);
+        }
+        "download_direct" => {
+            if let Some(id) = v["id"].as_str() {
+                start_direct_download_by_id(app, id);
+            }
         }
         "ext_toggle" => {
             if let Some(id) = v["id"].as_str() {
@@ -7340,18 +7433,291 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
     }
 }
 
+fn start_direct_download_by_id(app: &Rc<BrowserApp>, id: &str) {
+    close_native_download_dialog(app);
+    let lookup = {
+        let st = app.state.borrow();
+        st.storage.downloads.iter().find(|d| d.id == id).map(|d| {
+            (
+                d.url.clone(),
+                d.filename.clone(),
+                d.save_path.clone(),
+                st.storage.settings.download_dir.clone(),
+            )
+        })
+    };
+    let Some((url, filename, prev_save_path, custom_dir)) = lookup else {
+        return;
+    };
+    if !updater::is_safe_direct_download_url(&url) {
+        app.state.borrow_mut().set_toast(
+            "이 항목(blob:/내부 URL)은 직접 받기를 지원하지 않습니다",
+            "warn",
+        );
+        push_ui_state(app);
+        return;
+    }
+
+    // Resolve safe destination directory (prefer existing record parent, then custom dir, then %USERPROFILE%\Downloads)
+    let dest_dir = if !prev_save_path.is_empty() {
+        std::path::Path::new(&prev_save_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+    } else {
+        None
+    }
+    .or_else(|| {
+        if !custom_dir.is_empty() {
+            Some(std::path::PathBuf::from(&custom_dir))
+        } else {
+            None
+        }
+    })
+    .unwrap_or_else(|| {
+        std::env::var("USERPROFILE")
+            .map(|u| std::path::PathBuf::from(u).join("Downloads"))
+            .unwrap_or_else(|_| std::env::temp_dir())
+    });
+
+    let safe_name = {
+        let leaf = std::path::Path::new(&filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download");
+        let cleaned = crate::window::sanitize_dialog_default_name(leaf, "download");
+        if cleaned.is_empty() {
+            "download".to_string()
+        } else {
+            cleaned
+        }
+    };
+    let target_path = unique_download_path(&dest_dir, &safe_name);
+
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (old_op, old_direct) = {
+        let mut st = app.state.borrow_mut();
+        let old_op = st.active_downloads.remove(id).map(|t| t.op);
+        let old_direct = st
+            .direct_downloads
+            .insert(id.to_string(), std::sync::Arc::clone(&cancel_flag));
+        if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
+            d.save_path = target_path.to_string_lossy().to_string();
+            d.state = "in_progress".to_string();
+            d.paused = false;
+            d.needs_confirm = false;
+            d.security_blocked = false;
+            d.direct_mode = true;
+            d.received_bytes = 0;
+            d.total_bytes = 0;
+            d.speed_bps = 0;
+            d.started_at = now_millis();
+        }
+        st.set_toast(format!("직접 다운로드 시작: {safe_name}"), "info");
+        st.storage.save_downloads();
+        (old_op, old_direct)
+    };
+    if let Some(prev_flag) = old_direct {
+        prev_flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+    if let Some(op) = old_op {
+        unsafe {
+            let _ = op.Cancel();
+        }
+    }
+    push_ui_state(app);
+    broadcast_internal_pages(app);
+    refresh_downloads_popup_if_open(app);
+
+    let hwnd = app.hwnd.get();
+    let dl_id = id.to_string();
+    let wv2_opt = {
+        let st = app.state.borrow();
+        st.focused_tab_id()
+            .and_then(|tid| st.tab_by_id(tid))
+            .and_then(|t| t.webview.clone())
+    }
+    .or_else(|| any_content_webview(app))
+    .and_then(|wv| wv.cast::<ICoreWebView2_2>().ok());
+
+    if let Some(wv2) = wv2_opt {
+        if let Ok(cm) = unsafe { wv2.CookieManager() } {
+            let dl_id_c = dl_id.clone();
+            let url_c = url.clone();
+            let path_c = target_path.clone();
+            let flag_c = std::sync::Arc::clone(&cancel_flag);
+            let uri_w = to_wide(&url);
+            let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list_opt| {
+                let mut pairs: Vec<String> = Vec::new();
+                if res.is_ok() {
+                    if let Some(list) = list_opt {
+                        let mut count = 0u32;
+                        unsafe {
+                            let _ = list.Count(&mut count);
+                            for i in 0..count {
+                                if let Ok(cookie) = list.GetValueAtIndex(i) {
+                                    let mut n_raw = PWSTR::null();
+                                    let mut v_raw = PWSTR::null();
+                                    let _ = cookie.Name(&mut n_raw);
+                                    let _ = cookie.Value(&mut v_raw);
+                                    let n = take_pwstr(n_raw);
+                                    let v = take_pwstr(v_raw);
+                                    if !n.is_empty() {
+                                        pairs.push(format!("{n}={v}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let cookie_hdr = if pairs.is_empty() {
+                    None
+                } else {
+                    Some(pairs.join("; "))
+                };
+                updater::spawn_direct_download(
+                    hwnd,
+                    dl_id_c.clone(),
+                    url_c.clone(),
+                    path_c.clone(),
+                    cookie_hdr,
+                    std::sync::Arc::clone(&flag_c),
+                );
+                Ok(())
+            }));
+            if unsafe { cm.GetCookies(PCWSTR(uri_w.as_ptr()), &handler) }.is_ok() {
+                return;
+            }
+        }
+    }
+
+    updater::spawn_direct_download(hwnd, dl_id, url, target_path, None, cancel_flag);
+}
+
+pub fn handle_direct_download_event(
+    app: &Rc<BrowserApp>,
+    ev: updater::DirectDownloadEvent,
+) {
+    match ev {
+        updater::DirectDownloadEvent::Progress {
+            id,
+            received,
+            total,
+            speed_bps,
+        } => {
+            let updated = {
+                let mut st = app.state.borrow_mut();
+                if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
+                    if d.state == "cancelled" || !d.direct_mode {
+                        false
+                    } else {
+                        d.received_bytes = received;
+                        if total > 0 {
+                            d.total_bytes = total;
+                        }
+                        d.speed_bps = speed_bps;
+                        true
+                    }
+                } else {
+                    false
+                }
+            };
+            if updated {
+                push_ui_state(app);
+                broadcast_internal_pages(app);
+                refresh_downloads_popup_if_open(app);
+            }
+        }
+        updater::DirectDownloadEvent::Finished {
+            id,
+            save_path,
+            total_bytes,
+        } => {
+            let completed_info = {
+                let mut st = app.state.borrow_mut();
+                st.direct_downloads.remove(&id);
+                let mut info = None;
+                if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
+                    let fname = std::path::Path::new(&save_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| d.filename.clone());
+                    d.filename = fname.clone();
+                    d.save_path = save_path.clone();
+                    d.received_bytes = total_bytes;
+                    d.total_bytes = total_bytes;
+                    d.state = "completed".to_string();
+                    d.paused = false;
+                    d.needs_confirm = false;
+                    d.security_blocked = false;
+                    d.direct_mode = false;
+                    d.speed_bps = 0;
+                    st.set_toast(format!("직접 다운로드 완료: {fname}"), "success");
+                    info = Some((fname, save_path, total_bytes));
+                }
+                st.storage.save_downloads();
+                info
+            };
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+            refresh_downloads_popup_if_open(app);
+            if let Some((fname, spath, tbytes)) = completed_info {
+                close_native_download_dialog(app);
+                open_download_complete_banner(app, &fname, &spath, tbytes);
+            }
+        }
+        updater::DirectDownloadEvent::Failed {
+            id,
+            message,
+            cancelled,
+        } => {
+            {
+                let mut st = app.state.borrow_mut();
+                st.direct_downloads.remove(&id);
+                if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
+                    let fname = d.filename.clone();
+                    d.state = if cancelled {
+                        "cancelled".to_string()
+                    } else {
+                        "interrupted".to_string()
+                    };
+                    d.paused = false;
+                    d.needs_confirm = false;
+                    d.direct_mode = false;
+                    d.speed_bps = 0;
+                    if !cancelled {
+                        st.set_toast(format!("직접 다운로드 실패 ({message}): {fname}"), "warn");
+                    }
+                }
+                st.storage.save_downloads();
+            }
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+            refresh_downloads_popup_if_open(app);
+        }
+    }
+}
+
 fn cancel_download(app: &Rc<BrowserApp>, id: &str) {
-    let op = {
+    let (op, direct_flag) = {
         let mut st = app.state.borrow_mut();
         if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
             d.state = "cancelled".to_string();
             d.paused = false;
             d.needs_confirm = false;
+            d.direct_mode = false;
             d.speed_bps = 0;
         }
         st.storage.save_downloads();
-        st.active_downloads.remove(id).map(|t| t.op)
+        (
+            st.active_downloads.remove(id).map(|t| t.op),
+            st.direct_downloads.remove(id),
+        )
     };
+    if let Some(flag) = direct_flag {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
     if let Some(op) = op {
         unsafe {
             let _ = op.Cancel();
@@ -7711,6 +8077,11 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
         }
         "download_confirm_dialog" => {
             open_native_download_dialog(app);
+        }
+        "download_direct" => {
+            if let Some(id) = v["id"].as_str() {
+                start_direct_download_by_id(app, id);
+            }
         }
         "clear_downloads" => {
             {
@@ -8242,6 +8613,8 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                                 speed_bps: 0,
                                 paused: false,
                                 needs_confirm: false,
+                                security_blocked: false,
+                                direct_mode: false,
                             },
                         );
                         st.storage.save_downloads();
@@ -8764,6 +9137,8 @@ fn capture_tab_screenshot(app: &Rc<BrowserApp>, tab_id: u64, full_page: bool) {
                         speed_bps: 0,
                         paused: false,
                         needs_confirm: false,
+                        security_blocked: false,
+                        direct_mode: false,
                     },
                 );
                 st.storage.save_downloads();
@@ -9556,6 +9931,8 @@ fn save_page_pdf_to_path(app: &Rc<BrowserApp>, tab_id: u64, path: std::path::Pat
                         speed_bps: 0,
                         paused: false,
                         needs_confirm: false,
+                        security_blocked: false,
+                        direct_mode: false,
                     },
                 );
                 st.storage.save_downloads();

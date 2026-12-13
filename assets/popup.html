@@ -1104,19 +1104,21 @@ function formatDownloadMeta(d) {
     statusText = '취소됨';
   } else if (d.state === 'in_progress') {
     if (d.needs_confirm) {
-      statusText = '보안 확인 필요';
+      statusText = '보안 확인 대기';
     } else if (d.paused) {
       statusText = pct !== null ? `${pct}% · 일시정지됨` : '일시정지됨';
-    } else if (isFull) {
+    } else if (isFull && !d.direct_mode) {
       statusText = '마무리 중...';
     } else if (pct !== null) {
       const extra = [spd, eta].filter(Boolean).join(' · ');
-      statusText = `${pct}%${extra ? ' · ' + extra : ''}`;
+      const prefix = d.direct_mode ? '직접 받기 ' : '';
+      statusText = `${prefix}${pct}%${extra ? ' · ' + extra : ''}`;
     } else {
-      statusText = spd ? `다운로드 중 · ${spd}` : '다운로드 중...';
+      const prefix = d.direct_mode ? '직접 받는 중' : '다운로드 중';
+      statusText = spd ? `${prefix} · ${spd}` : `${prefix}...`;
     }
   } else {
-    statusText = '중단됨';
+    statusText = d.security_blocked ? 'Edge 보안 검사 차단' : '중단됨';
   }
   const sizeText = hasTot
     ? `${fmtBytes(Math.min(d.received_bytes, d.total_bytes))} / ${fmtBytes(d.total_bytes)}`
@@ -1126,7 +1128,7 @@ function formatDownloadMeta(d) {
 
 function renderDownloads(dls) {
   const list = dls || [];
-  const sig = list.map(d => `${d.id}:${d.state}:${d.paused ? 1 : 0}:${d.needs_confirm ? 1 : 0}:${d.filename || ''}:${d.save_path || ''}`).join('|');
+  const sig = list.map(d => `${d.id}:${d.state}:${d.paused ? 1 : 0}:${d.needs_confirm ? 1 : 0}:${d.security_blocked ? 1 : 0}:${d.direct_mode ? 1 : 0}:${d.filename || ''}:${d.save_path || ''}`).join('|');
 
   // Patch live progress/speed/bar in place without rebuilding DOM (prevents flicker & dropped clicks!)
   if (root.dataset.dlSig === sig && root.dataset.dlMode === 'downloads') {
@@ -1179,6 +1181,7 @@ function renderDownloads(dls) {
       <div class="dl-actions"></div>
     `;
     const acts = c.querySelector('.dl-actions');
+    const canDirect = typeof d.url === 'string' && /^https?:\/\//i.test(d.url);
     if (d.state === 'completed') {
       const b1 = document.createElement('button');
       b1.className = 'mini-btn'; b1.textContent = '파일 열기';
@@ -1188,14 +1191,22 @@ function renderDownloads(dls) {
       b2.onclick = () => send('download_reveal', { path: d.save_path });
       acts.append(b1, b2);
     } else if (d.state === 'in_progress') {
-      if (d.needs_confirm) {
-        const bc = document.createElement('button');
-        bc.className = 'mini-btn primary'; bc.textContent = '보안 확인';
-        bc.onclick = () => send('download_confirm_dialog', { id: d.id });
+      if (d.direct_mode) {
         const b1 = document.createElement('button');
         b1.className = 'mini-btn'; b1.textContent = '취소';
         b1.onclick = () => send('download_cancel', { id: d.id });
-        acts.append(bc, b1);
+        acts.append(b1);
+      } else if (d.needs_confirm) {
+        if (canDirect) {
+          const bd = document.createElement('button');
+          bd.className = 'mini-btn primary'; bd.textContent = '직접 받기';
+          bd.onclick = () => send('download_direct', { id: d.id });
+          acts.append(bd);
+        }
+        const b1 = document.createElement('button');
+        b1.className = 'mini-btn'; b1.textContent = '취소';
+        b1.onclick = () => send('download_cancel', { id: d.id });
+        acts.append(b1);
       } else {
         const bp = document.createElement('button');
         bp.className = 'mini-btn';
@@ -1207,10 +1218,26 @@ function renderDownloads(dls) {
         acts.append(bp, b1);
       }
     } else if (d.state === 'interrupted') {
-      const br = document.createElement('button');
-      br.className = 'mini-btn'; br.textContent = '다시 시도';
-      br.onclick = () => send('download_resume', { id: d.id });
-      acts.append(br);
+      if (canDirect && d.security_blocked) {
+        const bd = document.createElement('button');
+        bd.className = 'mini-btn primary'; bd.textContent = '직접 받기';
+        bd.onclick = () => send('download_direct', { id: d.id });
+        const br = document.createElement('button');
+        br.className = 'mini-btn'; br.textContent = '다시 시도';
+        br.onclick = () => send('download_resume', { id: d.id });
+        acts.append(bd, br);
+      } else {
+        const br = document.createElement('button');
+        br.className = 'mini-btn'; br.textContent = '다시 시도';
+        br.onclick = () => send('download_resume', { id: d.id });
+        acts.append(br);
+        if (canDirect) {
+          const bd = document.createElement('button');
+          bd.className = 'mini-btn'; bd.textContent = '직접 받기';
+          bd.onclick = () => send('download_direct', { id: d.id });
+          acts.append(bd);
+        }
+      }
     }
     root.appendChild(c);
   }

@@ -1073,16 +1073,18 @@ function fmtDlPageMeta(d) {
   if (d.state === 'completed') stText = '완료됨';
   else if (d.state === 'cancelled') stText = '취소됨';
   else if (d.state === 'in_progress') {
-    if (d.needs_confirm) stText = '보안 확인 필요';
+    if (d.needs_confirm) stText = '보안 확인 대기';
     else if (d.paused) stText = pct !== null ? `${pct}% · 일시정지됨` : '일시정지됨';
-    else if (isFull) stText = '마무리 중...';
+    else if (isFull && !d.direct_mode) stText = '마무리 중...';
     else if (pct !== null) {
       const extra = [spd, eta].filter(Boolean).join(' · ');
-      stText = `${pct}%${extra ? ' · ' + extra : ''}`;
+      const prefix = d.direct_mode ? '직접 받기 ' : '';
+      stText = `${prefix}${pct}%${extra ? ' · ' + extra : ''}`;
     } else {
-      stText = spd ? `다운로드 중 · ${spd}` : '다운로드 중...';
+      const prefix = d.direct_mode ? '직접 받는 중' : '다운로드 중';
+      stText = spd ? `${prefix} · ${spd}` : `${prefix}...`;
     }
-  } else stText = '중단됨';
+  } else stText = d.security_blocked ? 'Edge 보안 검사 차단' : '중단됨';
   const sizePart = hasTot
     ? `${fmtBytes(Math.min(d.received_bytes, d.total_bytes))} / ${fmtBytes(d.total_bytes)}`
     : fmtBytes(d.received_bytes);
@@ -1096,7 +1098,7 @@ function fmtDlPageMeta(d) {
 function renderDownloads() {
   document.title = '다운로드';
   const list = data.downloads || [];
-  const sig = list.map(d => `${d.id}:${d.state}:${d.paused ? 1 : 0}:${d.needs_confirm ? 1 : 0}:${d.filename || ''}:${d.save_path || ''}`).join('|');
+  const sig = list.map(d => `${d.id}:${d.state}:${d.paused ? 1 : 0}:${d.needs_confirm ? 1 : 0}:${d.security_blocked ? 1 : 0}:${d.direct_mode ? 1 : 0}:${d.filename || ''}:${d.save_path || ''}`).join('|');
   const existing = document.getElementById('d-list');
 
   // Patch live progress in place so scroll position & button clicks are never disrupted
@@ -1149,6 +1151,7 @@ function renderDownloads() {
       <div class="row-actions"></div>
     `;
     const acts = r.querySelector('.row-actions');
+    const canDirect = typeof d.url === 'string' && /^https?:\/\//i.test(d.url);
     if (d.state === 'completed') {
       const b1 = document.createElement('button');
       b1.className = 'btn btn-primary'; b1.textContent = '열기';
@@ -1158,14 +1161,22 @@ function renderDownloads() {
       b2.onclick = () => post('download_reveal', { path: d.save_path });
       acts.append(b1, b2);
     } else if (d.state === 'in_progress') {
-      if (d.needs_confirm) {
-        const bc = document.createElement('button');
-        bc.className = 'btn btn-primary'; bc.textContent = '보안 확인';
-        bc.onclick = () => post('download_confirm_dialog', { id: d.id });
+      if (d.direct_mode) {
         const b1 = document.createElement('button');
         b1.className = 'btn btn-danger'; b1.textContent = '취소';
         b1.onclick = () => post('download_cancel', { id: d.id });
-        acts.append(bc, b1);
+        acts.append(b1);
+      } else if (d.needs_confirm) {
+        if (canDirect) {
+          const bd = document.createElement('button');
+          bd.className = 'btn btn-primary'; bd.textContent = '직접 받기';
+          bd.onclick = () => post('download_direct', { id: d.id });
+          acts.append(bd);
+        }
+        const b1 = document.createElement('button');
+        b1.className = 'btn btn-danger'; b1.textContent = '취소';
+        b1.onclick = () => post('download_cancel', { id: d.id });
+        acts.append(b1);
       } else {
         const bp = document.createElement('button');
         bp.className = 'btn btn-ghost'; bp.textContent = d.paused ? '재개' : '일시정지';
@@ -1176,10 +1187,26 @@ function renderDownloads() {
         acts.append(bp, b1);
       }
     } else if (d.state === 'interrupted') {
-      const br = document.createElement('button');
-      br.className = 'btn btn-primary'; br.textContent = '다시 시도';
-      br.onclick = () => post('download_resume', { id: d.id });
-      acts.append(br);
+      if (canDirect && d.security_blocked) {
+        const bd = document.createElement('button');
+        bd.className = 'btn btn-primary'; bd.textContent = '직접 받기';
+        bd.onclick = () => post('download_direct', { id: d.id });
+        const br = document.createElement('button');
+        br.className = 'btn btn-ghost'; br.textContent = '다시 시도';
+        br.onclick = () => post('download_resume', { id: d.id });
+        acts.append(bd, br);
+      } else {
+        const br = document.createElement('button');
+        br.className = 'btn btn-primary'; br.textContent = '다시 시도';
+        br.onclick = () => post('download_resume', { id: d.id });
+        acts.append(br);
+        if (canDirect) {
+          const bd = document.createElement('button');
+          bd.className = 'btn btn-ghost'; bd.textContent = '직접 받기';
+          bd.onclick = () => post('download_direct', { id: d.id });
+          acts.append(bd);
+        }
+      }
     }
     cont.appendChild(r);
   }
@@ -2419,11 +2446,16 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.10.3 (최신 · Spotify 웹 광고 멈춤 버그 수정)</h2>
+        <h2>v2.10.4 (최신 · 다운로드 창 단일화 &amp; Edge 보안 차단 파일 [직접 받기])</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
-          • <b>1초 무음 MP4 + HTTP Range(206) 정식 응답</b>: 기존 0.1초 무음 MP3 응답 시 간혹 플레이어가 멈추던 레이스 조건을 해결하기 위해 <code>noop-1s.mp4</code>(3.7KB)와 RFC 9110 <code>206 Partial Content</code>·<code>Content-Range</code>·<code>Content-Length</code> 응답으로 전환<br>
-          • <b>Spotify 최신 <code>/track-playback</code> 광고 매니페스트 및 전체 CDN 대응</b>: <code>spotify:ad:</code> 트랙 URL 치환, <code>RegExp.prototype.test</code> <code>data:</code> URI 호환 처리, <code>akamaized.net</code>·<code>mp3-ad</code>·<code>2mdn.net</code>·<code>amillionads.com</code> 등 누락 CDN 포함 및 Spotify <code>$media</code> 하드 블록 방지<br>
-          • <b>백그라운드 탭 대응 광고 멈춤 자동 복구 워치독</b>: 사용자 일시정지는 건드리지 않으면서 광고 슬롯이 멈출 경우 자동으로 종료·재생을 유도해 새로고침 없이 다음 곡으로 넘어가도록 보강
+          • <b>WebView2 기본 다운로드 창 제거 (CrBrowser 자체 UI 단일화)</b>: 100% 대기 시 Edge 기본 다운로드 창을 자동 호출하던 동작을 제거하고 CrBrowser 자체 다운로드 팝업만 표시하도록 통합(중복 창 자동 닫기 포함)<br>
+          • <b>Edge 보안 차단 파일 [직접 받기] (WinHTTP 스트리밍)</b>: Edge 보안 검사 차단 또는 확인 대기 항목에 대해 현재 프로필 쿠키를 실어 Rust WinHTTP로 안전하게 직접 저장(HTTPS→HTTP 다운그레이드 차단·리다이렉트 쿠키 격리·실시간 진행률/취소 지원)
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.10.3 (Spotify 웹 광고 멈춤 버그 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>Spotify 웹 광고 멈춤 버그 수정</b>: 0.1초 무음 MP3 대신 1초 무음 MP4(<code>noop-1s.mp4</code>) + RFC 9110 <code>206 Partial Content</code>·<code>Content-Range</code> 응답으로 전환하고, 최신 <code>/track-playback</code> 광고 매니페스트·전체 CDN 대응 및 백그라운드 탭 대응 광고 멈춤 자동 복구 워치독 추가
         </p>
       </div>
       <div class="panel">

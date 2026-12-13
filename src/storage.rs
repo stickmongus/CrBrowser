@@ -227,6 +227,10 @@ pub struct DownloadRecord {
     pub paused: bool,
     #[serde(default)]
     pub needs_confirm: bool,
+    #[serde(default)]
+    pub security_blocked: bool,
+    #[serde(default)]
+    pub direct_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -527,10 +531,12 @@ impl Storage {
                 d.state = "interrupted".to_string();
                 d.paused = false;
                 d.needs_confirm = false;
+                d.direct_mode = false;
                 d.speed_bps = 0;
                 fixed_stale_downloads = true;
-            } else if d.needs_confirm {
+            } else if d.needs_confirm || d.direct_mode {
                 d.needs_confirm = false;
+                d.direct_mode = false;
                 fixed_stale_downloads = true;
             }
         }

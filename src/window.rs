@@ -241,7 +241,7 @@ extern "system" {
     fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
 }
 
-fn sanitize_dialog_default_name(raw: &str, fallback: &str) -> String {
+pub(crate) fn sanitize_dialog_default_name(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -753,6 +753,7 @@ pub enum AppAsyncEvent {
     Suggest(crate::extensions::SuggestOutcome),
     CrxInstall(crate::ext_store::CrxInstallOutcome),
     AdblockUpdated(crate::adblock::AdblockUpdateOutcome),
+    DirectDownload(crate::updater::DirectDownloadEvent),
 }
 
 fn async_event_queue() -> &'static Mutex<VecDeque<(isize, AppAsyncEvent)>> {
@@ -2968,6 +2969,9 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         AppAsyncEvent::AdblockUpdated(o) => {
                             webview::handle_adblock_update_outcome(&app, o)
+                        }
+                        AppAsyncEvent::DirectDownload(ev) => {
+                            webview::handle_direct_download_event(&app, ev)
                         }
                     }
                 }
