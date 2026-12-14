@@ -1846,18 +1846,26 @@ $('site-icon').onclick = () => {
 
 // Omnibox + Autocomplete
 const omni = $('omnibox');
+let omniBlurTimer = null;
+let omniSubmitted = false;
 omni.addEventListener('focus', () => {
+  clearTimeout(omniBlurTimer);
+  omniSubmitted = false;
   omniboxFocused = true;
   setTimeout(() => omni.select(), 0);
 });
 omni.addEventListener('blur', () => {
   omniboxFocused = false;
-  setTimeout(() => post({ type: 'hide_omnibox_popup' }), 140);
-  if (state?.active) omni.value = state.active.display_url || '';
+  clearTimeout(omniBlurTimer);
+  omniBlurTimer = setTimeout(() => {
+    if (!omniboxFocused) post({ type: 'hide_omnibox_popup' });
+  }, 140);
+  if (!omniSubmitted && state?.active) omni.value = state.active.display_url || '';
+  omniSubmitted = false;
 });
 omni.addEventListener('compositionstart', () => { imeComposing = true; });
 omni.addEventListener('compositionend', () => { imeComposing = false; sendOmniQuery(); });
-omni.addEventListener('input', () => { sendOmniQuery(); });
+omni.addEventListener('input', () => { clearTimeout(omniBlurTimer); sendOmniQuery(); });
 omni.addEventListener('keydown', (e) => {
   if (e.key === 'ArrowDown' && !imeComposing && !e.isComposing) {
     e.preventDefault();
@@ -1865,10 +1873,11 @@ omni.addEventListener('keydown', (e) => {
   } else if (e.key === 'ArrowUp' && !imeComposing && !e.isComposing) {
     e.preventDefault();
     post({ type: 'omnibox_nav', dir: -1 });
-  } else if (e.key === 'Enter' && !imeComposing && !e.isComposing) {
+  } else if (e.key === 'Enter' && !imeComposing && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
     const val = omni.value.trim();
     if (val) {
+      omniSubmitted = true;
       post({ type: 'omnibox_submit', input: val });
       omni.blur();
     }

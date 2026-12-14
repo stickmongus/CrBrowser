@@ -7,6 +7,7 @@ mod extensions;
 mod pages;
 mod state;
 mod storage;
+mod tlds;
 mod updater;
 mod webview;
 mod window;

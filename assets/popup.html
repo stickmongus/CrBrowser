@@ -559,11 +559,12 @@ function renderOmnibox(data) {
     const d = document.createElement('div');
     d.className = 'omni-item' + (it.kind === 'calc' ? ' calc' : '') + (idx === selIdx ? ' selected' : '');
     const icName = it.kind === 'calc' ? 'calc'
+      : it.kind === 'url' ? 'globe'
       : it.kind === 'bang' ? 'zap'
       : it.kind === 'bookmark' ? 'star'
       : it.kind === 'history' ? 'clock'
       : 'search';
-    const sub = (it.kind === 'calc' || it.kind === 'suggest') ? (it.subtitle || '') : (it.url || '');
+    const sub = (it.kind === 'calc' || it.kind === 'suggest' || it.kind === 'url') ? (it.subtitle || it.url || '') : (it.url || '');
     d.innerHTML = `<span class="omni-ic ${it.kind === 'bookmark' ? 'star' : ''}">${svg(icName)}</span><div class="omni-meta"><div class="omni-title">${esc(it.title)}</div><div class="omni-url">${esc(sub)}</div></div>`;
     d.onmousedown = (e) => {
       e.preventDefault();

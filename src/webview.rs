@@ -1332,11 +1332,49 @@ fn init_submenu_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
 
 fn init_startup_tabs(app: Rc<BrowserApp>) {
     let initial_url = app.initial_url.borrow_mut().take();
+    let app_mode = app.state.borrow().app_mode;
+
     if let Some(u) = initial_url {
         let resolved = {
             let st = app.state.borrow();
             pages::resolve_omnibox_input(&u, &st.storage.settings)
         };
+        // When launched via an external link in normal mode, restore the previous session
+        // lazily and append+focus the external URL tab instead of overwriting session.json!
+        if !app_mode {
+            let session = app.state.borrow().storage.load_session();
+            if let Some(sess) = session.filter(|s| !s.tabs.is_empty()) {
+                let visible_ids: Vec<u64> = {
+                    let mut st = app.state.borrow_mut();
+                    st.groups = sess.groups.clone();
+                    let mut created_ids = Vec::with_capacity(sess.tabs.len() + 1);
+                    for saved in &sess.tabs {
+                        let normalized_url = pages::to_display_url(&saved.url);
+                        let id = st.alloc_tab(normalized_url, saved.title.clone(), saved.pinned);
+                        if saved.group_id.is_some() {
+                            if let Some(tab) = st.tab_by_id_mut(id) {
+                                tab.group_id = saved.group_id.clone();
+                            }
+                        }
+                        created_ids.push(id);
+                    }
+                    st.cleanup_empty_groups();
+                    let ext_id = st.alloc_tab(pages::to_display_url(&resolved), String::new(), false);
+                    st.left_tab_id = Some(ext_id);
+                    st.right_tab_id = None;
+                    st.active_pane = ActivePane::Left;
+                    st.save_session();
+                    vec![ext_id]
+                };
+                for vid in visible_ids {
+                    ensure_tab_webview(&app, vid);
+                }
+                app.layout_webviews();
+                app.update_window_title();
+                push_ui_state(&app);
+                return;
+            }
+        }
         create_tab(&app, &resolved, "", false, true, false);
         return;
     }
@@ -1891,12 +1929,24 @@ fn configure_content_webview(
                 let st = app_c.state.borrow();
                 if st.storage.settings.https_first && uri.starts_with("http://") {
                     let host = adblock::extract_host(&uri).unwrap_or_default().to_ascii_lowercase();
-                    let is_local = host.is_empty()
-                        || host == "localhost"
-                        || host.ends_with(".local")
-                        || host.starts_with("127.")
-                        || host.starts_with("192.168.")
-                        || host.starts_with("10.");
+                    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+                    let is_rfc1918_172 = host_unbracketed
+                        .strip_prefix("172.")
+                        .and_then(|r| r.split('.').next())
+                        .and_then(|o| o.parse::<u8>().ok())
+                        .is_some_and(|n| (16..=31).contains(&n));
+                    let is_local = host_unbracketed.is_empty()
+                        || !host_unbracketed.contains('.') && !host_unbracketed.contains(':')
+                        || host_unbracketed == "localhost"
+                        || host_unbracketed == "::1"
+                        || host_unbracketed.ends_with(".local")
+                        || host_unbracketed.ends_with(".lan")
+                        || host_unbracketed.ends_with(".home")
+                        || host_unbracketed.ends_with(".localhost")
+                        || host_unbracketed.starts_with("127.")
+                        || host_unbracketed.starts_with("192.168.")
+                        || host_unbracketed.starts_with("10.")
+                        || is_rfc1918_172;
                     let already_failed = st
                         .tab_by_id(tab_id)
                         .map(|t| t.https_fallback_hosts.contains(&host))
@@ -5923,23 +5973,41 @@ fn build_omnibox_suggestions(
             }));
         }
 
-        // 2. Bang keyword search preview (y/n/g/gh/w/d/m)
+        // 2. Bang keyword search preview (y/n/g/gh/w/d/m) or direct URL navigation vs default search
+        let trimmed = query.trim();
         let is_bang = if let Some((label, bq, burl)) = pages::resolve_bang_search(query) {
             items.push(json!({
                 "kind": "bang",
                 "title": format!("[{label}] '{bq}' 검색"),
                 "url": burl,
-                "raw": query.trim(),
+                "raw": trimmed,
             }));
             true
+        } else if pages::looks_like_url(trimmed) {
+            let resolved = pages::resolve_omnibox_input(trimmed, &st.storage.settings);
+            items.push(json!({
+                "kind": "url",
+                "title": trimmed,
+                "subtitle": format!("{resolved} — 사이트로 이동"),
+                "url": resolved,
+                "raw": trimmed,
+            }));
+            let engine = st.storage.settings.search_engine_display();
+            items.push(json!({
+                "kind": "search",
+                "title": format!("'{trimmed}' — {engine} 검색"),
+                "url": st.storage.settings.search_url_for(trimmed),
+                "raw": trimmed,
+            }));
+            false
         } else {
             // Default search suggestion item
             let engine = st.storage.settings.search_engine_display();
             items.push(json!({
                 "kind": "search",
-                "title": format!("'{query}' — {engine} 검색"),
-                "url": st.storage.settings.search_url_for(query.trim()),
-                "raw": query.trim(),
+                "title": format!("'{trimmed}' — {engine} 검색"),
+                "url": st.storage.settings.search_url_for(trimmed),
+                "raw": trimmed,
             }));
             false
         };
@@ -7983,7 +8051,9 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             let raw_url = v["url"].as_str().unwrap_or("").trim().to_string();
             let color = v["color"].as_str().unwrap_or("#4f8cff").to_string();
             if !raw_url.is_empty() {
-                let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                let url = if crate::storage::is_http_or_https_url(&raw_url)
+                    || pages::is_internal_url(&raw_url)
+                {
                     raw_url
                 } else {
                     format!("https://{raw_url}")
@@ -8017,7 +8087,9 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             let raw_url = v["url"].as_str().unwrap_or("").trim().to_string();
             let folder = v["folder"].as_str().unwrap_or("").trim().to_string();
             if !raw_url.is_empty() {
-                let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                let url = if crate::storage::is_http_or_https_url(&raw_url)
+                    || pages::is_internal_url(&raw_url)
+                {
                     raw_url
                 } else {
                     format!("https://{raw_url}")

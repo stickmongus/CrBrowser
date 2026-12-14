@@ -519,6 +519,7 @@ const ICONS = {
   keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="9" x2="6.01" y2="9"/><line x1="10" y1="9" x2="10.01" y2="9"/><line x1="14" y1="9" x2="14.01" y2="9"/><line x1="18" y1="9" x2="18.01" y2="9"/><line x1="7" y1="15" x2="17" y2="15"/>',
   palette: '<circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10.5" r="1"/><circle cx="12" cy="8" r="1"/><circle cx="15.5" cy="10.5" r="1"/><path d="M15.5 15a2 2 0 0 1-2 2h-1"/>',
   search: '<circle cx="11" cy="11" r="7.5"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/>',
   plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
   x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
   puzzle: '<path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02z"/>',
@@ -606,6 +607,7 @@ function renderNewTabSuggestions(msg) {
     return;
   }
   const kindIcon = (k) => {
+    if (k === 'url') return ic('globe', 'ic-sm');
     if (k === 'bookmark') return ic('star', 'ic-sm');
     if (k === 'history') return ic('clock', 'ic-sm');
     if (k === 'calc') return ic('zap', 'ic-sm');
@@ -613,6 +615,7 @@ function renderNewTabSuggestions(msg) {
     return ic('search', 'ic-sm');
   };
   const kindLabel = (k) => {
+    if (k === 'url') return '이동';
     if (k === 'bookmark') return '북마크';
     if (k === 'history') return '기록';
     if (k === 'calc') return '계산기';
@@ -624,7 +627,7 @@ function renderNewTabSuggestions(msg) {
   items.forEach((it, idx) => {
     const row = document.createElement('div');
     row.className = 'nt-sug-item' + (idx === ntSugState.selected ? ' sel' : '');
-    const sub = it.subtitle || (it.kind === 'bookmark' || it.kind === 'history' ? it.url : '');
+    const sub = it.subtitle || (it.kind === 'bookmark' || it.kind === 'history' || it.kind === 'url' ? it.url : '');
     row.innerHTML = `
       <div class="nt-sug-ic">${kindIcon(it.kind)}</div>
       <div class="nt-sug-body">
@@ -633,10 +636,6 @@ function renderNewTabSuggestions(msg) {
       </div>
       <span class="nt-sug-kind">${kindLabel(it.kind)}</span>
     `;
-    row.onmouseenter = () => {
-      ntSugState.selected = idx;
-      box.querySelectorAll('.nt-sug-item').forEach((el, i) => el.classList.toggle('sel', i === idx));
-    };
     row.onmousedown = (e) => {
       e.preventDefault();
       selectNewTabSuggestItem(it);
@@ -705,7 +704,7 @@ function renderNewTabDialsAndFooter() {
 
   const add = document.createElement('div');
   add.className = 'dial-card';
-  add.innerHTML = `<div class="dial-icon" style="background:rgba(255,255,255,0.08);color:var(--muted);">${ic('plus')}</div><div class="dial-name" style="color:var(--muted)">바로가기 추가</div>`;
+  add.innerHTML = `<div class="dial-icon" style="background:var(--surface-soft);color:var(--muted);">${ic('plus')}</div><div class="dial-name" style="color:var(--muted)">바로가기 추가</div>`;
   add.onclick = () => openModal(`
     <h3 style="margin:0">바로가기 추가</h3>
     <input class="input" id="sd-t" placeholder="이름 (예: 네이버)">
@@ -2446,7 +2445,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.10.6 (최신 · 탭 창 분리/병합 RefCell 크래시 수정 &amp; 패닉 로그 훅 추가)</h2>
+        <h2>v2.10.7 (최신 · IANA 공식 TLD 기반 도메인 인식 개편 &amp; 자동완성/세션 복원 안정화)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>IANA 공식 1,441개 TLD + RFC 로컬 TLD 기반 도메인 판별 전면 개편</b>: <code>react/index.html</code>·<code>search?v=1.0</code>·<code>React.useState</code>·<code>app.config.json</code>·<code>user@gmail.com</code> 같은 비도메인 입력의 오인식을 차단하고, 한글 TLD(<code>예시.한국</code>)·FQDN 후행 점(<code>naver.com.</code>)·IPv6(<code>[::1]:3000</code>)·사내 포트(<code>myserver:8080</code>)·<code>.local</code>/<code>.internal</code> 도메인을 정확히 인식<br>
+          • <b>주소창·새 탭 자동완성 도메인 우선 이동</b>: 도메인 입력 시 0번 추천 항목이 검색이 아닌 직접 이동(<code>url</code>)으로 표시되도록 개선하고, 새 탭 추천 목록의 마우스 호버가 Enter 선택을 가로채던 버그 및 주소창 blur 타이머 경합·이전 URL 깜빡임 수정<br>
+          • <b>외부 링크 실행 시 이전 세션 보존 &amp; HTTPS-First 로컬 예외 보강</b>: 브라우저 종료 상태에서 외부 링크를 열어도 기존 탭·그룹 세션이 유지되도록 수정하고, <code>[::1]</code>·<code>172.16~31.x.x</code>·<code>.lan</code>·<code>.home</code>·사내 단일 호스트의 불필요한 HTTPS 강제 승격 제외
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.10.6 (탭 창 분리/병합 RefCell 크래시 수정 &amp; 패닉 로그 훅 추가)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>탭 창 분리·병합 중 <code>RefCell</code> 중복 대여 크래시 수정</b>: <code>detach_tab_to_new_window</code>·<code>transfer_live_tab_to_window</code>·드래그 미리보기/취소 알림에서 <code>if let</code>/<code>let-else</code>/<code>for</code> 임시 대여 가드가 본문까지 유지되며 발생하던 패닉을 즉시 해소<br>
           • <b>패닉 진단 로그 훅 추가</b>: 예기치 않은 패닉 발생 시 백트레이스를 <code>%LOCALAPPDATA%\CrBrowser\panic.log</code>에 기록하도록 보강 및 창 분리·재병합 회귀 재현 테스트 추가

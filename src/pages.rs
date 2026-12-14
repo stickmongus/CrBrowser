@@ -363,23 +363,38 @@ fn format_int_with_commas(n: i64) -> String {
     out
 }
 
-/// Common non-TLD file extensions that users search for (e.g. `package.json`, `index.html`, `setup.exe`)
-/// and should NOT be misclassified as `https://<filename>` domains when typed without a path slash.
-const NON_TLD_FILE_EXTS: &[&str] = &[
-    "html", "htm", "xhtml", "css", "scss", "less", "js", "mjs", "cjs", "jsx", "ts", "tsx", "json",
-    "jsonc", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf", "env", "lock", "log", "txt",
-    "rtf", "csv", "tsv", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "hwp", "hwpx", "png",
-    "jpg", "jpeg", "gif", "bmp", "webp", "svg", "ico", "avif", "mp3", "wav", "flac", "ogg", "m4a",
-    "mp4", "mkv", "avi", "mov", "webm", "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "exe", "msi",
-    "dll", "sys", "bat", "cmd", "ps1", "vbs", "apk", "ipa", "dmg", "iso", "cpp", "hpp", "cxx",
-    "hxx", "java", "class", "jar", "swift", "php", "rb", "lua", "sql", "sqlite", "db", "bak",
-    "tmp", "swp",
-];
+/// IANA TLDs that overwhelmingly represent local filenames when typed bare
+/// (single dot, no path/query/hash/port, no `www.` prefix).
+const BARE_FILE_EXT_TLDS: &[&str] = &["java", "md", "mov", "py", "zip"];
 
-fn is_direct_navigable_scheme(lower: &str) -> bool {
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("crbrowser://")
+fn is_windows_drive_path(input: &str) -> bool {
+    let b = input.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn is_direct_navigable_scheme(trimmed: &str, lower: &str) -> bool {
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let rest = if lower.starts_with("https://") {
+            &trimmed["https://".len()..]
+        } else {
+            &trimmed["http://".len()..]
+        };
+        if rest.is_empty()
+            || rest.starts_with('/')
+            || rest.starts_with('?')
+            || rest.starts_with('#')
+        {
+            return false;
+        }
+        return url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| !h.is_empty()))
+            .unwrap_or(false);
+    }
+    lower.starts_with("crbrowser://")
         || lower.starts_with("cbrowser://")
         || lower.starts_with("chrome-extension://")
         || lower.starts_with("extension://")
@@ -387,55 +402,167 @@ fn is_direct_navigable_scheme(lower: &str) -> bool {
         || lower.starts_with("file://")
         || lower.starts_with("about:")
         || lower.starts_with("data:")
+        || lower.starts_with("view-source:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+}
+
+fn split_authority(input: &str) -> &str {
+    input.split(['/', '?', '#']).next().unwrap_or(input)
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.parse::<u16>().ok().filter(|&n| n > 0).is_some()
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn looks_like_ipv4_host(input: &str) -> bool {
-    let authority = input.split(['/', '?', '#']).next().unwrap_or(input);
-    let host = authority.split(':').next().unwrap_or(authority);
+    let authority = split_authority(input);
+    if authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port_opt {
+        if !is_valid_port(p) {
+            return false;
+        }
+    }
     host.parse::<std::net::Ipv4Addr>().is_ok()
 }
 
+fn looks_like_ipv6_host(input: &str) -> bool {
+    let authority = split_authority(input);
+    if !authority.starts_with('[') || authority.contains('@') {
+        return false;
+    }
+    let candidate = format!("http://{input}");
+    matches!(
+        url::Url::parse(&candidate)
+            .ok()
+            .and_then(|u| u.host().map(|h| h.to_owned())),
+        Some(url::Host::Ipv6(_))
+    )
+}
+
+fn is_valid_single_label_with_port(input: &str) -> bool {
+    let authority = split_authority(input);
+    if authority.contains('@') || authority.contains('.') {
+        return false;
+    }
+    let Some((host, port)) = authority.split_once(':') else {
+        return false;
+    };
+    is_valid_port(port)
+        && is_valid_dns_label(host)
+        && host.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn is_local_domain_tld(tld: &str) -> bool {
+    matches!(tld, "local" | "lan" | "home" | "localhost")
+}
+
+/// Validates a scheme-less domain authority (`host[:port][/path]`) against DNS label rules
+/// and the official IANA + RFC local TLD table. Returns `Some(tld_lower)` when valid.
+fn parse_valid_domain_tld(trimmed: &str) -> Option<String> {
+    if trimmed.contains(char::is_whitespace) || trimmed.contains("://") {
+        return None;
+    }
+    let authority = split_authority(trimmed);
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return None;
+    }
+    let (raw_host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port_opt {
+        if !is_valid_port(p) {
+            return None;
+        }
+    }
+    // Allow at most one trailing FQDN dot (`naver.com.`), reject leading/consecutive dots
+    let raw_no_trail = raw_host.strip_suffix('.').unwrap_or(raw_host);
+    if !raw_no_trail.contains('.')
+        || raw_no_trail.starts_with('.')
+        || raw_no_trail.ends_with('.')
+        || raw_no_trail.contains("..")
+    {
+        return None;
+    }
+
+    let candidate = format!("https://{trimmed}");
+    let parsed = url::Url::parse(&candidate).ok()?;
+    let url::Host::Domain(host) = parsed.host()? else {
+        return None;
+    };
+    let norm_host = host.strip_suffix('.').unwrap_or(host);
+    let labels: Vec<&str> = norm_host.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| is_valid_dns_label(l)) {
+        return None;
+    }
+    let tld = labels.last()?.to_ascii_lowercase();
+    if !crate::tlds::is_known_tld(&tld) {
+        return None;
+    }
+
+    let has_path_query_hash = trimmed.contains(['/', '?', '#']);
+    let has_port = port_opt.is_some();
+    let is_bare_file = !has_path_query_hash
+        && !has_port
+        && labels.len() == 2
+        && BARE_FILE_EXT_TLDS.contains(&tld.as_str());
+    if is_bare_file {
+        return None;
+    }
+
+    Some(tld)
+}
+
 fn is_local_http_target(input: &str, lower: &str) -> bool {
-    lower == "localhost"
-        || lower.starts_with("localhost:")
-        || lower.starts_with("localhost/")
-        || lower.starts_with("[::1]")
+    if input.contains(char::is_whitespace) {
+        return false;
+    }
+    let auth_lower = split_authority(lower);
+    let is_localhost = auth_lower == "localhost"
+        || auth_lower
+            .strip_prefix("localhost:")
+            .is_some_and(is_valid_port);
+    if is_localhost
         || looks_like_ipv4_host(input)
+        || looks_like_ipv6_host(input)
+        || is_valid_single_label_with_port(input)
+    {
+        return true;
+    }
+    parse_valid_domain_tld(input).is_some_and(|tld| is_local_domain_tld(&tld))
 }
 
 /// Returns true if a trimmed omnibox query looks like a URL/domain rather than a search query.
 pub fn looks_like_url(input: &str) -> bool {
     let trimmed = input.trim();
-    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+    if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_lowercase();
-    if is_direct_navigable_scheme(&lower) || is_local_http_target(trimmed, &lower) {
+    if is_direct_navigable_scheme(trimmed, &lower) || is_windows_drive_path(trimmed) {
         return true;
     }
-    if lower.contains("://") {
+    if trimmed.contains(char::is_whitespace) || lower.contains("://") {
         return false;
     }
-    if trimmed.contains('.') {
-        let candidate = format!("https://{trimmed}");
-        if let Ok(parsed) = url::Url::parse(&candidate) {
-            if let Some(host) = parsed.host_str() {
-                if let Some(tld) = host.rsplit('.').next() {
-                    let tld_l = tld.to_ascii_lowercase();
-                    let is_bare_file = !trimmed.contains('/')
-                        && host.matches('.').count() == 1
-                        && NON_TLD_FILE_EXTS.contains(&tld_l.as_str());
-                    if !is_bare_file
-                        && tld.len() >= 2
-                        && tld.chars().all(|c| c.is_ascii_alphabetic())
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    is_local_http_target(trimmed, &lower) || parse_valid_domain_tld(trimmed).is_some()
 }
 
 /// Convert omnibox user input into a navigable URL (display format).
@@ -452,16 +579,12 @@ pub fn resolve_omnibox_input(raw: &str, settings: &Settings) -> String {
 
     // Direct known schemes
     let lower = input.to_lowercase();
-    if is_direct_navigable_scheme(&lower) {
+    if is_direct_navigable_scheme(input, &lower) {
         return to_display_url(input);
     }
 
     // Windows local file path (e.g. C:\foo\bar #1.html) -> percent-encoded file:/// URL
-    if input.len() >= 3
-        && input.as_bytes()[0].is_ascii_alphabetic()
-        && input.as_bytes()[1] == b':'
-        && (input.as_bytes()[2] == b'\\' || input.as_bytes()[2] == b'/')
-    {
+    if is_windows_drive_path(input) {
         if let Ok(file_url) = url::Url::from_file_path(input) {
             return file_url.to_string();
         }
@@ -473,7 +596,7 @@ pub fn resolve_omnibox_input(raw: &str, settings: &Settings) -> String {
         if is_local_http_target(input, &lower) {
             return format!("http://{input}");
         }
-        if looks_like_url(input) {
+        if parse_valid_domain_tld(input).is_some() {
             return format!("https://{input}");
         }
     }
@@ -617,5 +740,109 @@ mod tests {
         assert!(!resolved.starts_with("http://10.5"));
         let local = resolve_omnibox_input(r"C:\Temp\a #1.html", &s);
         assert!(local.starts_with("file:///C:/Temp/a%20%231.html"));
+    }
+
+    #[test]
+    fn domain_recognition_false_positives_and_negatives() {
+        let s = Settings::default();
+
+        // False positives that MUST be treated as search queries (NOT domains)
+        let not_domains = [
+            "react/index.html",
+            "rust/cargo.toml",
+            "foo/bar.txt",
+            "search?v=1.0",
+            "error#v2.1",
+            "csharp#.net",
+            "package.json",
+            "app.config.json",
+            "jquery.min.js",
+            "index.html",
+            "setup.exe",
+            "report.hwp",
+            "Cargo.toml",
+            "Math.max",
+            "React.useState",
+            "document.querySelector",
+            "System.out.println",
+            "Mr.Beast",
+            "Dr.Stone",
+            "v1.0.beta",
+            "archive.zip",
+            "video.mov",
+            "Main.java",
+            "main.py",
+            "README.md",
+            "user@gmail.com",
+            "10.5",
+            "1.2.3",
+            "12:30",
+            "foo:bar",
+            ".com",
+            ".naver.com",
+            "a..b.com",
+            "naver.com..",
+            "https://",
+            "안녕하세요.반갑습니다",
+            "hello world",
+        ];
+        for q in not_domains {
+            assert!(!looks_like_url(q), "expected NOT a URL: {q}");
+            let res = resolve_omnibox_input(q, &s);
+            assert!(
+                res.starts_with("https://www.google.com/search?q="),
+                "expected search for {q}, got {res}"
+            );
+        }
+
+        // Real domains & navigable URLs that MUST be recognized as URLs
+        let valid_urls = [
+            ("naver.com", "https://naver.com"),
+            ("www.naver.com", "https://www.naver.com"),
+            ("google.co.kr", "https://google.co.kr"),
+            ("naver.com.", "https://naver.com."),
+            ("claude.ai", "https://claude.ai"),
+            ("op.gg", "https://op.gg"),
+            ("namu.wiki", "https://namu.wiki"),
+            ("arca.live", "https://arca.live"),
+            ("github.io", "https://github.io"),
+            ("docs.rs", "https://docs.rs"),
+            ("bun.sh", "https://bun.sh"),
+            ("notion.so", "https://notion.so"),
+            ("x.com", "https://x.com"),
+            ("t.me", "https://t.me"),
+            ("youtu.be/dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ"),
+            ("예시.한국", "https://예시.한국"),
+            ("한글.com", "https://한글.com"),
+            ("localhost", "http://localhost"),
+            ("localhost:3000/api", "http://localhost:3000/api"),
+            ("127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("192.168.0.1", "http://192.168.0.1"),
+            ("[::1]:3000", "http://[::1]:3000"),
+            ("[2001:db8::1]", "http://[2001:db8::1]"),
+            ("myserver:8080", "http://myserver:8080"),
+            ("nas:5000/ui", "http://nas:5000/ui"),
+            ("router.local", "http://router.local"),
+            ("app.internal/health", "https://app.internal/health"),
+            ("https://naver.com", "https://naver.com"),
+            ("HTTPS://NAVER.COM/foo", "HTTPS://NAVER.COM/foo"),
+            (
+                "https://example.com/search?q=hello world",
+                "https://example.com/search?q=hello world",
+            ),
+            ("crbrowser://settings", "crbrowser://settings"),
+            ("archive.zip/download", "https://archive.zip/download"),
+            ("www.archive.zip", "https://www.archive.zip"),
+            ("example.com.py", "https://example.com.py"),
+        ];
+        for (input, expected) in valid_urls {
+            assert!(looks_like_url(input), "expected URL: {input}");
+            assert_eq!(
+                resolve_omnibox_input(input, &s),
+                expected,
+                "wrong resolution for {input}"
+            );
+        }
+        assert!(looks_like_url(r"C:\Temp\a #1.html"));
     }
 }
