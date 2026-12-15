@@ -249,6 +249,19 @@ object AdblockEngine {
         if (reqHost.isEmpty()) return BlockAction.ALLOW
         val pHost = pageHost.trim().trimEnd('.').lowercase()
 
+        // Never block YouTube PoToken / BotGuard attestation or video playback endpoints
+        if (reqHost == "jnn-pa.googleapis.com" ||
+            (reqHost.endsWith("googlevideo.com") && lowerUrl.contains("/videoplayback")) ||
+            (reqHost.endsWith("youtube.com") && (
+                lowerUrl.contains("/youtubei/v1/att/") ||
+                    lowerUrl.contains("/api/stats/qoe") ||
+                    lowerUrl.contains("/api/stats/watchtime") ||
+                    lowerUrl.contains("/api/stats/playback")
+                ))
+        ) {
+            return BlockAction.ALLOW
+        }
+
         // Spotify Web Player audio ad replacement (1s silent MP4)
         if (pHost.endsWith("spotify.com") && isSpotifyAudioAd(reqHost, lowerUrl)) {
             return BlockAction.SILENT_AUDIO

@@ -858,7 +858,6 @@ const BUILTIN_SITE_COSMETIC: &[(&str, &[&str])] = &[
     (
         "youtube.com",
         &[
-            "#player-ads",
             "#masthead-ad",
             "ytd-ad-slot-renderer",
             "ytd-banner-promo-renderer",
@@ -915,7 +914,6 @@ const GLOBAL_COSMETIC_SELECTORS: &[&str] = &[
     ".adfit_ad_container",
     ".kakao_ad_area",
     ".google-auto-placed",
-    "#player-ads",
     "#masthead-ad",
     "ytd-ad-slot-renderer",
     "ytd-banner-promo-renderer",
@@ -1063,6 +1061,35 @@ pub fn silent_media_http_response(range_header: Option<&str>) -> SilentMediaResp
         content_length: total,
         content_range: None,
     }
+}
+
+fn is_youtube_playback_essential(req_host: &str, after_host: &str, page_lower: &str) -> bool {
+    let on_yt = page_lower == "youtube.com"
+        || page_lower.ends_with(".youtube.com")
+        || page_lower == "youtu.be";
+    if req_host == "jnn-pa.googleapis.com" {
+        return true;
+    }
+    if !on_yt {
+        return false;
+    }
+    if (req_host == "googlevideo.com" || req_host.ends_with(".googlevideo.com"))
+        && after_host.starts_with("/videoplayback")
+    {
+        return true;
+    }
+    if (req_host == "youtube.com" || req_host.ends_with(".youtube.com"))
+        && (after_host.starts_with("/youtubei/v1/att/")
+            || after_host.starts_with("/api/stats/watchtime")
+            || after_host.starts_with("/api/stats/playback")
+            || after_host.starts_with("/api/stats/qoe")
+            || after_host.starts_with("/youtubei/v1/get_watch")
+            || (after_host.starts_with("/youtubei/v1/player")
+                && !after_host.starts_with("/youtubei/v1/player/ad_break")))
+    {
+        return true;
+    }
+    false
 }
 
 fn is_spotify_audio_ad_media(req_host: &str, after_host: &str, page_lower: &str, res_type: u16) -> bool {
@@ -1702,6 +1729,12 @@ impl AdblockEngine {
                 entry.push((*s).to_string());
             }
         }
+        // Match uBlock Origin `youtube.com#@##player-ads`: hiding the `#player-ads` bait
+        // container triggers YouTube's anti-adblock "Something went wrong" error.
+        cosmetic_exceptions_by_host
+            .entry("youtube.com".to_string())
+            .or_default()
+            .insert("#player-ads".to_string());
 
         let mut generic_cosmetic: Vec<String> = GLOBAL_COSMETIC_SELECTORS
             .iter()
@@ -1976,10 +2009,16 @@ impl AdblockEngine {
             return BlockAction::Allow;
         }
 
-        // 2b. Spotify Web Player audio ad `$media` redirect -> 0.1s silent MP3
+        // 2b. Spotify Web Player audio ad `$media` redirect -> 1.0s silent MP4
         //     (Real music streams use DRM XHR/MSE, while audio ads use plain `<audio>` `$media`.)
         if is_spotify_audio_ad_media(req_host, after_host, &page_lower, res_type) {
             return BlockAction::SilentAudio;
+        }
+
+        // 2c. Never block essential YouTube playback / PoToken / BotGuard attestation endpoints
+        //     (blocking `jnn-pa.googleapis.com` or `api/stats/qoe` triggers YouTube "Something went wrong").
+        if is_youtube_playback_essential(req_host, after_host, &page_lower) {
+            return BlockAction::Allow;
         }
 
         let is_3p = !page_lower.is_empty()
@@ -3500,7 +3539,6 @@ pub const COSMETIC_ADBLOCK_SCRIPT: &str = r#"
     .banner_ad,
     .adfit_ad_container,
     .kakao_ad_area,
-    #player-ads,
     #masthead-ad,
     ytd-ad-slot-renderer,
     ytd-banner-promo-renderer,
@@ -4450,5 +4488,48 @@ news.kr##.sponsored-card:has-text(광고):upward(2)
             BlockAction::Block
         );
         assert_eq!(registrable_domain("127.0.0.1"), "127.0.0.1");
+    }
+
+    #[test]
+    fn test_youtube_playback_essential_endpoints_and_bait_exemptions() {
+        let eng = AdblockEngine::build(None, &[], &[]);
+        // PoToken / BotGuard / video playback / QoE must never be blocked
+        assert_eq!(
+            eng.evaluate_request(
+                "https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa/Create",
+                "www.youtube.com",
+                TYPE_XHR
+            ),
+            BlockAction::Allow
+        );
+        assert_eq!(
+            eng.evaluate_request(
+                "https://rr1---sn-a5mlrn7s.googlevideo.com/videoplayback?expire=1799999999",
+                "www.youtube.com",
+                TYPE_XHR
+            ),
+            BlockAction::Allow
+        );
+        assert_eq!(
+            eng.evaluate_request(
+                "https://www.youtube.com/api/stats/qoe?event=streamingstats",
+                "www.youtube.com",
+                TYPE_XHR
+            ),
+            BlockAction::Allow
+        );
+        // Actual YouTube ad endpoints must still be blocked
+        assert_eq!(
+            eng.evaluate_request(
+                "https://www.youtube.com/pagead/adview?ai=123",
+                "www.youtube.com",
+                TYPE_XHR
+            ),
+            BlockAction::Block
+        );
+        // `#player-ads` bait container must NOT be hidden on youtube.com
+        assert!(!COSMETIC_ADBLOCK_SCRIPT.contains("#player-ads"));
+        let yt_script = cosmetic_script_for_host("www.youtube.com", &[]);
+        assert!(!yt_script.contains("#player-ads"));
     }
 }

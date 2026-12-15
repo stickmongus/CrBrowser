@@ -2445,7 +2445,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.10.7 (최신 · IANA 공식 TLD 기반 도메인 인식 개편 &amp; 자동완성/세션 복원 안정화)</h2>
+        <h2>v2.10.8 (최신 · 유튜브 "문제가 발생했습니다" 재생 오류 수정 및 uBlock급 복구 엔진 적용)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>유튜브 안티 애드블록 미끼(<code>#player-ads</code>) 숨김 해제 &amp; 필수 재생 API 보호</b>: <code>#player-ads</code> 코스메틱 차단을 제거(<code>youtube.com#@##player-ads</code>)하고, <code>jnn-pa.googleapis.com</code>(PoToken/BotGuard)·<code>googlevideo.com/videoplayback</code>·<code>api/stats/qoe</code> 등 재생 필수 엔드포인트가 외부 필터에 오차단되지 않도록 보호<br>
+          • <b>유튜브 <code>fetch</code>/JSON 프루닝 정밀화 &amp; <code>onAbnormalityDetected</code> 무력화</b>: <code>adPlacements</code>/<code>playerAds</code>/<code>adSlots</code>를 빈 배열 치환 대신 안전 삭제(<code>delete</code>)하고, <code>Proxy</code> 기반 <code>fetch</code> 래핑으로 원본 <code>Response.url</code>·<code>type</code>·<code>toString()</code>을 보존하며 <code>/youtubei/v1/get_watch</code>·<code>/playlist</code>까지 확대 적용<br>
+          • <b><code>UNPLAYABLE</code> ("문제가 발생했습니다" / answer/3037019) 자동 복구</b>: 유튜브 서버 측 A/B 실험으로 재생 오류가 내려오거나 SSAP 광고 구간에 걸릴 때 <code>INNERTUBE_CONTEXT</code> 폴백 태그(<code>channel</code>→<code>oaeb</code>→<code>eafg</code>)로 새로고침 없이 즉시 자동 재로딩
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.10.7 (IANA 공식 TLD 기반 도메인 인식 개편 &amp; 자동완성/세션 복원 안정화)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>IANA 공식 1,441개 TLD + RFC 로컬 TLD 기반 도메인 판별 전면 개편</b>: <code>react/index.html</code>·<code>search?v=1.0</code>·<code>React.useState</code>·<code>app.config.json</code>·<code>user@gmail.com</code> 같은 비도메인 입력의 오인식을 차단하고, 한글 TLD(<code>예시.한국</code>)·FQDN 후행 점(<code>naver.com.</code>)·IPv6(<code>[::1]:3000</code>)·사내 포트(<code>myserver:8080</code>)·<code>.local</code>/<code>.internal</code> 도메인을 정확히 인식<br>
           • <b>주소창·새 탭 자동완성 도메인 우선 이동</b>: 도메인 입력 시 0번 추천 항목이 검색이 아닌 직접 이동(<code>url</code>)으로 표시되도록 개선하고, 새 탭 추천 목록의 마우스 호버가 Enter 선택을 가로채던 버그 및 주소창 blur 타이머 경합·이전 URL 깜빡임 수정<br>

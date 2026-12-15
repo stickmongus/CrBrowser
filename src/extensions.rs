@@ -743,10 +743,13 @@ fn fetch_search_suggestions(engine: &str, query: &str) -> Vec<String> {
     results
 }
 
-/// Early document_start YouTube Ad Blocker:
-/// Strips `adPlacements`, `playerAds`, and `adSlots` from `ytInitialPlayerResponse` and
-/// `/youtubei/v1/player`, `/youtubei/v1/next`, `/youtubei/v1/reel/reel_item_watch` JSON payloads
-/// BEFORE the player ever starts rendering an ad.
+/// Early document_start YouTube Ad Blocker & Anti-Breakage Guard:
+/// 1. Prunes `adPlacements`, `playerAds`, and `adSlots` from `ytInitialPlayerResponse`,
+///    `ytInitialData`, and `/youtubei/v1/{player,get_watch,next,browse,search,reel_item_watch,resolve_url}`
+///    using native-preserving Proxies (keeping genuine `Response.url`/`type`/`redirected`).
+/// 2. Neutralizes YouTube's `onAbnormalityDetected` Promise hook.
+/// 3. Auto-recovers if YouTube returns `UNPLAYABLE` ("Something went wrong" / answer/3037019)
+///    or stalls at `0.00 s` / `0x0` / `SSAP, AD` using uBlock-style INNERTUBE fallback reloads.
 pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
 (function() {
   const h = (location.hostname || '').toLowerCase();
@@ -770,16 +773,26 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
   function cleanAds(obj) {
     if (!obj || typeof obj !== 'object') return obj;
     try {
-      if ('adPlacements' in obj) obj.adPlacements = [];
-      if ('playerAds' in obj) obj.playerAds = [];
-      if ('adSlots' in obj) obj.adSlots = [];
-      if ('adBreakHeartbeatParams' in obj) delete obj.adBreakHeartbeatParams;
+      if (Array.isArray(obj)) {
+        for (let i = 0; i < obj.length; i++) {
+          if (obj[i] && typeof obj[i] === 'object') cleanAds(obj[i]);
+        }
+        return obj;
+      }
+      if ('adPlacements' in obj) delete obj.adPlacements;
+      if ('playerAds' in obj) delete obj.playerAds;
+      if ('adSlots' in obj) delete obj.adSlots;
       if (obj.auxiliaryUi && obj.auxiliaryUi.messageRenderers) {
         delete obj.auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel;
         delete obj.auxiliaryUi.messageRenderers.enforcementMessageViewModel;
       }
       if (obj.playerResponse && typeof obj.playerResponse === 'object') {
         cleanAds(obj.playerResponse);
+      }
+      if (obj.endpoint && obj.endpoint.watchEndpoint
+        && obj.endpoint.watchEndpoint.unserializedPrefetchData
+        && obj.endpoint.watchEndpoint.unserializedPrefetchData.playerResponse) {
+        cleanAds(obj.endpoint.watchEndpoint.unserializedPrefetchData.playerResponse);
       }
       if (Array.isArray(obj.onResponseReceivedEndpoints)) {
         for (const ep of obj.onResponseReceivedEndpoints) {
@@ -816,11 +829,30 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
           }
         }
       }
+      const watchSide = obj.contents && obj.contents.twoColumnWatchNextResults
+        && obj.contents.twoColumnWatchNextResults.secondaryResults
+        && obj.contents.twoColumnWatchNextResults.secondaryResults.secondaryResults;
+      if (watchSide && Array.isArray(watchSide.results)) {
+        watchSide.results = watchSide.results.filter((it) => !isAdItem(it));
+      }
     } catch {}
     return obj;
   }
 
-  // 1. Intercept window.ytInitialPlayerResponse & window.ytInitialData at document_start
+  // 1. Neutralize YouTube's `onAbnormalityDetected` Promise hook (matches uBlock quick-fixes)
+  try {
+    window.Promise.prototype.then = new Proxy(window.Promise.prototype.then, {
+      apply(target, thisArg, args) {
+        const fn = args && args[0];
+        if (typeof fn === 'function' && Function.prototype.toString.call(fn).includes('onAbnormalityDetected')) {
+          args[0] = function() {};
+        }
+        return Reflect.apply(target, thisArg, args);
+      },
+    });
+  } catch {}
+
+  // 2. Intercept window.ytInitialPlayerResponse & window.ytInitialData at document_start
   try {
     let currentPr = cleanAds(window.ytInitialPlayerResponse);
     Object.defineProperty(window, 'ytInitialPlayerResponse', {
@@ -842,55 +874,77 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
     if (!url) return false;
     const s = String(url);
     return s.includes('/youtubei/v1/player')
+      || s.includes('/youtubei/v1/get_watch')
       || s.includes('/youtubei/v1/next')
       || s.includes('/youtubei/v1/browse')
       || s.includes('/youtubei/v1/search')
-      || s.includes('/youtubei/v1/reel/reel_item_watch');
+      || s.includes('/youtubei/v1/navigation/resolve_url')
+      || s.includes('/youtubei/v1/reel/reel_item_watch')
+      || s.includes('/playlist?list=');
   };
 
-  // 2. Intercept window.fetch JSON responses for SPA video navigations
-  const origFetch = window.fetch;
-  if (typeof origFetch === 'function') {
-    window.fetch = async function(input, init) {
-      const url = typeof input === 'string'
-        ? input
-        : (input instanceof URL ? input.href : (input && input.url) || '');
-      const res = await origFetch.apply(this, arguments);
-      if (!isTargetYtApi(url) || !res || !res.ok) return res;
-      try {
-        const ct = (res.headers && res.headers.get('content-type')) || '';
-        if (!ct.includes('json')) return res;
-        const clone = res.clone();
-        const data = await clone.json();
-        cleanAds(data);
-        const body = JSON.stringify(data);
-        const headers = new Headers(res.headers);
-        headers.delete('content-length');
-        headers.delete('content-encoding');
-        return new Response(body, {
-          status: res.status,
-          statusText: res.statusText,
-          headers,
+  // 3. Proxy window.fetch (preserves native Response.url / type / redirected & toString)
+  if (typeof window.fetch === 'function') {
+    window.fetch = new Proxy(window.fetch, {
+      apply(target, thisArg, args) {
+        const input = args && args[0];
+        const url = typeof input === 'string'
+          ? input
+          : (input instanceof URL ? input.href : (input && input.url) || '');
+        const p = Reflect.apply(target, thisArg, args);
+        if (!isTargetYtApi(url)) return p;
+        return p.then(async (res) => {
+          if (!res || !res.ok) return res;
+          try {
+            const ct = (res.headers && res.headers.get('content-type')) || '';
+            if (!ct.includes('json')) return res;
+            const clone = res.clone();
+            const rawText = await clone.text();
+            if (!/(?:adPlacements|playerAds|adSlots|promotedSparkles|statementBanner|primetimePromo|bannerPromo|enforcementMessage|inFeedAdLayout|displayAdRenderer)/.test(rawText)) {
+              return res;
+            }
+            const data = JSON.parse(rawText);
+            cleanAds(data);
+            const body = JSON.stringify(data);
+            const headers = new Headers(res.headers);
+            headers.delete('content-length');
+            headers.delete('content-encoding');
+            const patched = new Response(body, {
+              status: res.status,
+              statusText: res.statusText,
+              headers,
+            });
+            try {
+              Object.defineProperties(patched, {
+                url: { value: res.url, configurable: true },
+                type: { value: res.type, configurable: true },
+                redirected: { value: res.redirected, configurable: true },
+              });
+            } catch {}
+            return patched;
+          } catch {
+            return res;
+          }
         });
-      } catch {
-        return res;
-      }
-    };
+      },
+    });
   }
 
-  // 3. Intercept XMLHttpRequest JSON responses for player/next APIs
+  // 4. Intercept XMLHttpRequest JSON responses for player/next/get_watch APIs
   const origOpen = XMLHttpRequest.prototype.open;
   const origRespText = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText');
   const origResp = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'response');
   if (origOpen && origRespText && origRespText.get) {
-    XMLHttpRequest.prototype.open = function(method, url) {
-      this.__crYtUrl = url ? String(url) : '';
-      this.__crYtFiltered = undefined;
-      return origOpen.apply(this, arguments);
-    };
+    XMLHttpRequest.prototype.open = new Proxy(origOpen, {
+      apply(target, thisArg, args) {
+        thisArg.__crYtUrl = args && args[1] ? String(args[1]) : '';
+        thisArg.__crYtFiltered = undefined;
+        return Reflect.apply(target, thisArg, args);
+      },
+    });
     const filterJsonStr = (raw) => {
       if (typeof raw !== 'string') return raw;
-      if (!/(?:adPlacements|playerAds|adSlots|adBreakHeartbeat|promotedSparkles|statementBanner|primetimePromo|bannerPromo|enforcementMessage|inFeedAdLayout|displayAdRenderer)/.test(raw)) {
+      if (!/(?:adPlacements|playerAds|adSlots|promotedSparkles|statementBanner|primetimePromo|bannerPromo|enforcementMessage|inFeedAdLayout|displayAdRenderer)/.test(raw)) {
         return raw;
       }
       try {
@@ -935,6 +989,111 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
       });
     }
   }
+
+  // 5. Auto-recovery for YouTube "Something went wrong" (`UNPLAYABLE` + answer/3037019)
+  //    and 0.00s/0x0 or SSAP ad stalls (mirrors live uBlock Origin quick-fixes strategy)
+  try {
+    let baseClientUa = null;
+    let fallbackQueue = ['channel', 'oaeb', 'eafg'];
+    let lastRecoveredKey = '';
+    let lastRecoverAt = 0;
+
+    const getClientObj = () => window.ytcfg && window.ytcfg.data_ && window.ytcfg.data_.INNERTUBE_CONTEXT && window.ytcfg.data_.INNERTUBE_CONTEXT.client;
+    const setFallbackTag = (tag) => {
+      const cli = getClientObj();
+      if (!cli || typeof cli.userAgent !== 'string') return;
+      if (baseClientUa === null) baseClientUa = cli.userAgent;
+      if (tag) {
+        const m = baseClientUa.match(/Mozilla\/5\.0 \([^)]+/);
+        cli.userAgent = m ? baseClientUa.replace(m[0], m[0] + '; ' + tag) : baseClientUa;
+      } else {
+        cli.userAgent = baseClientUa;
+      }
+    };
+
+    // Inject fallback clientScreen/params on outbound YouTube player/attestation payloads when tagged
+    JSON.stringify = new Proxy(JSON.stringify, {
+      apply(target, thisArg, args) {
+        try {
+          const obj = args && args[0];
+          if (obj && typeof obj === 'object' && obj.context && obj.context.client && typeof obj.context.client.userAgent === 'string') {
+            const ua = obj.context.client.userAgent;
+            if (obj.createCommentParams) {
+              obj.context.client.userAgent = ua.replace(/; (channel|oaeb|eafg)\b/g, '');
+            } else if (obj.attestationRequest) {
+              if (ua.includes('channel') && obj.context.client.clientName === 'WEB') {
+                obj.context.client.clientScreen = 'CHANNEL';
+              }
+              if (ua.includes('oaeb')) obj.params = 'oAEBogYBLg';
+              else if (ua.includes('eafg')) obj.params = 'eAFgAQ';
+              if (/(?:channel|oaeb|eafg)/.test(ua) && obj.playbackContext && obj.playbackContext.contentPlaybackContext && typeof obj.playbackContext.contentPlaybackContext.referer === 'string') {
+                if (!obj.playbackContext.contentPlaybackContext.referer.endsWith('#reloadxhr')) {
+                  obj.playbackContext.contentPlaybackContext.referer += '#reloadxhr';
+                }
+              }
+            }
+          }
+        } catch {}
+        return Reflect.apply(target, thisArg, args);
+      },
+    });
+
+    const checkPlayerRecovery = () => {
+      try {
+        if (location.href.startsWith('https://www.youtube.com/tv#/')) return;
+        const masthead = document.getElementById('masthead');
+        if (masthead && masthead.getAttribute('logo-type') === 'YOUTUBE_PREMIUM_LOGO') return;
+        if (!(location.pathname === '/watch' || location.pathname.startsWith('/embed/'))) {
+          fallbackQueue = location.pathname.startsWith('/embed/') ? ['channel', 'eafg'] : ['channel', 'oaeb', 'eafg'];
+          setFallbackTag('');
+          return;
+        }
+        const player = document.getElementById('movie_player');
+        if (!player || typeof player.getPlayerResponse !== 'function') return;
+        const resp = player.getPlayerResponse();
+        if (!resp || !resp.playabilityStatus) return;
+        const stats = typeof player.getStatsForNerds === 'function' ? player.getStatsForNerds() : null;
+        const prog = typeof player.getProgressState === 'function' ? player.getProgressState() : null;
+
+        // SSAP server-side ad seek skip
+        if (stats && typeof stats.debug_info === 'string' && stats.debug_info.startsWith('SSAP, AD') && prog && prog.duration > 0) {
+          if (typeof player.seekTo === 'function') player.seekTo(prog.duration);
+          return;
+        }
+
+        const ps = resp.playabilityStatus;
+        if (ps.status === 'UNPLAYABLE' || ps.status === 'ERROR') {
+          const err = ps.errorScreen;
+          if (err && err.playerErrorMessageRenderer && err.playerErrorMessageRenderer.playerCaptchaViewModel) return;
+          const errStr = JSON.stringify(err || '');
+          const isAntiAdblockErr = errStr.includes('3037019') || errStr.includes('WEB_PAGE_TYPE_UNKNOWN');
+          if (!isAntiAdblockErr) return;
+
+          const vid = (resp.videoDetails && resp.videoDetails.videoId) || new URLSearchParams(location.search).get('v');
+          if (!vid || typeof player.loadVideoById !== 'function') return;
+          const now = Date.now();
+          if (now - lastRecoverAt < 1800) return;
+
+          const tag = fallbackQueue.shift();
+          const key = vid + ':' + (tag || 'reset');
+          if (key === lastRecoveredKey && now - lastRecoverAt < 8000) return;
+          lastRecoveredKey = key;
+          lastRecoverAt = now;
+
+          setFallbackTag(tag || '');
+          const startSec = (resp.playerConfig && resp.playerConfig.playbackStartConfig && resp.playerConfig.playbackStartConfig.startSeconds)
+            || parseInt(new URLSearchParams(location.search).get('t') || '0', 10)
+            || 0;
+          player.loadVideoById(vid, startSec);
+        }
+      } catch {}
+    };
+
+    document.addEventListener('DOMContentLoaded', () => {
+      checkPlayerRecovery();
+      setInterval(checkPlayerRecovery, 900);
+    }, { once: true });
+  } catch {}
 })();
 "#;
 
