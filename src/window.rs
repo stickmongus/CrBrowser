@@ -19,10 +19,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, RoundRect,
-    ScreenToClient, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
-    PS_SOLID, TRANSPARENT,
+    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, RedrawWindow,
+    RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor, DT_END_ELLIPSIS,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{
@@ -706,6 +706,21 @@ pub fn open_window_count() -> usize {
     OPEN_WINDOWS.with(|list| list.borrow().len())
 }
 
+/// Forces an immediate Win32 + child HWND redraw so DWM never retains stale WebView2 pixels
+/// after a tab controller is hidden, closed, or reparented to another window.
+pub fn force_redraw_window(hwnd: HWND) {
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = RedrawWindow(
+                hwnd,
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        }
+    }
+}
+
 pub fn clear_all_windows() {
     OPEN_WINDOWS.with(|list| {
         list.borrow_mut().clear();
@@ -1045,6 +1060,7 @@ impl BrowserApp {
     ) {
         unsafe {
             let _ = ctrl.SetIsVisible(false);
+            let _ = ctrl.SetBounds(RECT::default());
         }
         self.pending_close.borrow_mut().push((ctrl, wv));
         let hwnd = self.hwnd.get();
@@ -1206,6 +1222,21 @@ impl BrowserApp {
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
         if w <= 0 || h <= 0 {
+            // Even while minimized, ensure inactive tab controllers stay hidden so newly
+            // created background controllers cannot leak visibility on restore.
+            let inactive_ctrls: Vec<ICoreWebView2Controller> = {
+                let st = self.state.borrow();
+                st.tabs
+                    .iter()
+                    .filter(|t| Some(t.id) != st.left_tab_id && Some(t.id) != st.right_tab_id)
+                    .filter_map(|t| t.controller.clone())
+                    .collect()
+            };
+            for ctrl in inactive_ctrls {
+                unsafe {
+                    let _ = ctrl.SetIsVisible(false);
+                }
+            }
             return;
         }
 
@@ -1304,18 +1335,29 @@ impl BrowserApp {
             bottom: cr.bottom,
         });
 
-        for (tab_id, ctrl) in tab_ctrls {
+        // Pass 1: Always hide every non-visible tab controller FIRST so no background or
+        // collapsed split-pane WebView can remain visible or Z-ordered over active tabs.
+        for (tab_id, ctrl) in &tab_ctrls {
+            let is_left = Some(*tab_id) == left_id;
+            let is_right = Some(*tab_id) == right_id && right_bounds.is_some();
+            if !is_left && !is_right {
+                unsafe {
+                    let _ = ctrl.SetIsVisible(false);
+                }
+            }
+        }
+
+        // Pass 2: Size and show only the active left (and optional right split) controller(s).
+        for (tab_id, ctrl) in &tab_ctrls {
             unsafe {
-                if Some(tab_id) == left_id {
+                if Some(*tab_id) == left_id {
                     let _ = ctrl.SetBounds(left_bounds);
                     let _ = ctrl.SetIsVisible(true);
-                } else if Some(tab_id) == right_id {
+                } else if Some(*tab_id) == right_id {
                     if let Some(rb) = right_bounds {
                         let _ = ctrl.SetBounds(rb);
                         let _ = ctrl.SetIsVisible(true);
                     }
-                } else {
-                    let _ = ctrl.SetIsVisible(false);
                 }
             }
         }
@@ -2445,6 +2487,7 @@ impl BrowserApp {
         };
         for (ctrl, wv) in tab_ctrls {
             unsafe {
+                let _ = ctrl.SetIsVisible(false);
                 let _ = ctrl.Close();
             }
             drop(wv);

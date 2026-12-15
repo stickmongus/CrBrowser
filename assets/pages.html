@@ -2445,7 +2445,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.10.9 (최신 · 유튜브 282054944 오류 근본 수정 — 광고 강제 배속 제거 &amp; 광고 차단 해제 완전 연동)</h2>
+        <h2>v2.11.0 (최신 · 탭 전환/분리 시 이전 페이지가 화면에 굳어 덮이는 WebView2 고아 버그 근본 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>탭 분리·합치기(<code>SetParentWindow</code>) 안전화 및 DWM 잔상 차단</b>: <code>SetIsVisible(false)</code> 선행 숨김 → <code>SetParentWindow</code> 결과·부모 HWND 검증 → 1px bounds 컴포지터 강제 갱신 + <code>NotifyParentWindowPositionChanged</code> → 양쪽 창 <code>RedrawWindow</code> 순서로 안전하게 이동하며, 이동 실패 시 기존 컨트롤러를 즉시 안전 종료하고 대상 창에 재생성해 고아 WebView가 원래 창에 남는 현상 원천 차단<br>
+          • <b>분리/이동 후 원래 창 활성 탭 자동 생성 &amp; <code>webview_creating</code> 초기화</b>: 지연 복원 탭이 활성 탭이 되었을 때 WebView를 즉시 생성하고, 생성 중이던 탭이 이동될 때 <code>webview_creating</code> 플래그가 굳어 새 창에서 열리지 않던 경합 버그 수정<br>
+          • <b>비동기 컨트롤러 생성 누수·덮어쓰기 차단 &amp; 2-Pass 가시성 레이아웃</b>: WebView2 컨트롤러 생성 직후 기본 숨김 처리 및 오류·조기 종료·교체 시 <code>SetIsVisible(false)</code> + 0x0 축소 + <code>Close()</code> 일원화, <code>layout_webviews()</code>에서 비활성·최소화·접힌 분할 탭을 먼저 모두 숨긴 뒤 활성 탭만 표시하도록 개선
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.10.9 (유튜브 282054944 오류 근본 수정 — 광고 강제 배속 제거 &amp; 광고 차단 해제 완전 연동)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>광고 차단 OFF/예외 시 YouTube Enhancer 완전 중단</b>: 광고 차단을 껐는데도 <code>YOUTUBE_ENHANCER_JS</code>가 계속 주입되어 유튜브 광고 영상을 조작하던 버그를 수정해, 광고 차단을 끄거나 <code>youtube.com</code> 예외 시 순정 유튜브로 100% 동작<br>
           • <b><code>282054944</code> 유발 16배속/강제 점프 제거 &amp; <code>282054944</code> 자동 복구 연동</b>: 유튜브가 오류 <code>282054944</code>로 즉시 차단하는 <code>playbackRate=16</code>·<code>currentTime</code> 강제 조작을 제거하고 안전한 스킵 버튼 클릭/음소거만 유지하며, <code>#error-screen</code>의 <code>282054944</code> 감지 및 SPA 이동(<code>yt-navigate-finish</code>) 자동 복구 추가

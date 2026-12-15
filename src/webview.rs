@@ -968,6 +968,10 @@ fn init_chrome_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
             let Some(ctrl) = ctrl_opt else {
                 return Ok(());
             };
+            if app_clone.closing.get() || app_clone.chrome_ctrl.borrow().is_some() {
+                close_controller_safely(&ctrl);
+                return Ok(());
+            }
             set_theme_bg(&app_clone, &ctrl);
             if let Ok(c4) = ctrl.cast::<ICoreWebView2Controller4>() {
                 unsafe {
@@ -1048,9 +1052,7 @@ fn ensure_vtabs_webview(app: &Rc<BrowserApp>) {
                 return Ok(());
             };
             if app_clone.closing.get() || app_clone.vtabs_ctrl.borrow().is_some() {
-                unsafe {
-                    let _ = ctrl.Close();
-                }
+                close_controller_safely(&ctrl);
                 return Ok(());
             }
             set_theme_bg(&app_clone, &ctrl);
@@ -1125,9 +1127,7 @@ fn ensure_sidepanel_webview(app: &Rc<BrowserApp>) {
                 return Ok(());
             };
             if app_clone.closing.get() || app_clone.sidepanel_ctrl.borrow().is_some() {
-                unsafe {
-                    let _ = ctrl.Close();
-                }
+                close_controller_safely(&ctrl);
                 return Ok(());
             }
             set_theme_bg(&app_clone, &ctrl);
@@ -1205,6 +1205,10 @@ fn init_popup_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
             let Some(ctrl) = ctrl_opt else {
                 return Ok(());
             };
+            if app_clone.closing.get() || app_clone.popup_ctrl.borrow().is_some() {
+                close_controller_safely(&ctrl);
+                return Ok(());
+            }
             set_theme_bg(&app_clone, &ctrl);
             if let Ok(c4) = ctrl.cast::<ICoreWebView2Controller4>() {
                 unsafe {
@@ -1275,6 +1279,10 @@ fn init_submenu_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
             let Some(ctrl) = ctrl_opt else {
                 return Ok(());
             };
+            if app_clone.closing.get() || app_clone.submenu_ctrl.borrow().is_some() {
+                close_controller_safely(&ctrl);
+                return Ok(());
+            }
             set_theme_bg(&app_clone, &ctrl);
             if let Ok(c4) = ctrl.cast::<ICoreWebView2Controller4>() {
                 unsafe {
@@ -1540,16 +1548,19 @@ fn ensure_tab_webview_with_popup(
                 }
                 return Ok(());
             };
-            // Check if tab was closed while controller was spinning up
-            if app_clone.state.borrow().tab_by_id(tab_id).is_none() {
+            // Always start hidden until layout_webviews() explicitly shows the active tab(s),
+            // so newly created background/cancelled controllers can never flash or stick over tabs.
+            unsafe {
+                let _ = ctrl.SetIsVisible(false);
+            }
+            // Check if window is closing or tab was closed/transferred while controller was spinning up
+            if app_clone.closing.get() || app_clone.state.borrow().tab_by_id(tab_id).is_none() {
                 if let Some((_, deferral)) = popup_opt {
                     unsafe {
                         let _ = deferral.Complete();
                     }
                 }
-                unsafe {
-                    let _ = ctrl.Close();
-                }
+                close_controller_safely(&ctrl);
                 return Ok(());
             }
 
@@ -1557,35 +1568,46 @@ fn ensure_tab_webview_with_popup(
             let wv = match unsafe { ctrl.CoreWebView2() } {
                 Ok(w) => w,
                 Err(e) => {
+                    if let Some(t) = app_clone.state.borrow_mut().tab_by_id_mut(tab_id) {
+                        t.webview_creating = false;
+                    }
                     if let Some((_, deferral)) = popup_opt {
                         unsafe {
                             let _ = deferral.Complete();
                         }
                     }
+                    close_controller_safely(&ctrl);
                     return Err(e);
                 }
             };
 
             let host_ref = TabHostRef::new(&app_clone, tab_id);
-            let tab_init = {
+            let (tab_init, replaced_ctrl) = {
                 let mut st = app_clone.state.borrow_mut();
                 if let Some(tab) = st.tab_by_id_mut(tab_id) {
-                    tab.controller = Some(ctrl.clone());
-                    tab.webview = Some(wv.clone());
+                    let old_ctrl = tab.controller.replace(ctrl.clone());
+                    let old_wv = tab.webview.replace(wv.clone());
                     tab.host_ref = Some(Rc::clone(&host_ref));
                     tab.webview_creating = false;
                     tab.last_active_ms = now_millis();
-                    Some((tab.url.clone(), tab.muted, tab.mobile_view))
+                    (
+                        Some((tab.url.clone(), tab.muted, tab.mobile_view)),
+                        old_ctrl.map(|c| (c, old_wv)),
+                    )
                 } else {
-                    None
+                    (None, None)
                 }
             };
+            if let Some((old_ctrl, old_wv)) = replaced_ctrl {
+                app_clone.defer_close_webview(old_ctrl, old_wv);
+            }
             let Some((initial_url, muted, mobile)) = tab_init else {
                 if let Some((_, deferral)) = popup_opt {
                     unsafe {
                         let _ = deferral.Complete();
                     }
                 }
+                close_controller_safely(&ctrl);
                 return Ok(());
             };
 
@@ -10278,8 +10300,70 @@ pub fn accept_merged_tab_at(
     push_ui_state(app);
 }
 
+/// Hides, collapses to 0x0, and closes a WebView2 controller so it can never remain
+/// visually orphaned over any window even if COM event handlers hold references.
+fn close_controller_safely(ctrl: &ICoreWebView2Controller) {
+    unsafe {
+        let _ = ctrl.SetIsVisible(false);
+        let _ = ctrl.SetBounds(windows::Win32::Foundation::RECT::default());
+        let _ = ctrl.Close();
+    }
+}
+
+/// Ensures every currently visible tab pane (left + optional right split) has a live WebView.
+fn ensure_visible_tabs_materialized(app: &Rc<BrowserApp>) {
+    let vis: Vec<u64> = {
+        let st = app.state.borrow();
+        [st.left_tab_id, st.right_tab_id]
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    for vid in vis {
+        ensure_tab_webview(app, vid);
+    }
+}
+
+/// Safely reparents a live WebView2 controller from `src_hwnd` to `dst_hwnd`.
+/// Hides before `SetParentWindow`, verifies the new parent HWND, nudges bounds by 1px to force
+/// Chromium/DWM surface re-attachment, notifies parent position, and redraws both windows.
+fn reparent_controller_safely(
+    src_hwnd: windows::Win32::Foundation::HWND,
+    dst_hwnd: windows::Win32::Foundation::HWND,
+    ctrl: &ICoreWebView2Controller,
+    target_bounds: windows::Win32::Foundation::RECT,
+) -> bool {
+    if dst_hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let _ = ctrl.SetIsVisible(false);
+        if ctrl.SetParentWindow(dst_hwnd).is_err() {
+            return false;
+        }
+        let mut actual_parent = windows::Win32::Foundation::HWND::default();
+        if ctrl.ParentWindow(&mut actual_parent).is_ok()
+            && !actual_parent.0.is_null()
+            && actual_parent != dst_hwnd
+        {
+            return false;
+        }
+        if target_bounds.right > target_bounds.left && target_bounds.bottom > target_bounds.top {
+            let mut nudged = target_bounds;
+            nudged.right = nudged.right.saturating_add(1);
+            let _ = ctrl.SetBounds(nudged);
+            let _ = ctrl.SetBounds(target_bounds);
+        }
+        let _ = ctrl.NotifyParentWindowPositionChanged();
+    }
+    crate::window::force_redraw_window(src_hwnd);
+    crate::window::force_redraw_window(dst_hwnd);
+    true
+}
+
 fn init_window_with_existing_env(
     new_app: Rc<BrowserApp>,
+    src_app: &Rc<BrowserApp>,
     env: ICoreWebView2Environment,
     transferred_tab: Tab,
 ) {
@@ -10288,19 +10372,36 @@ fn init_window_with_existing_env(
         let mut st = new_app.state.borrow_mut();
         st.insert_transferred_tab(transferred_tab, Some(0))
     };
-    let (ctrl_opt, host_opt) = {
+    let (ctrl_opt, wv_opt, host_opt) = {
         let st = new_app.state.borrow();
         st.tab_by_id(new_id)
-            .map(|t| (t.controller.clone(), t.host_ref.clone()))
-            .unwrap_or((None, None))
+            .map(|t| (t.controller.clone(), t.webview.clone(), t.host_ref.clone()))
+            .unwrap_or((None, None, None))
     };
-    if let Some(hr) = host_opt {
-        hr.rebind(&new_app, new_id);
-    }
     if let Some(ctrl) = ctrl_opt {
-        unsafe {
-            let _ = ctrl.SetParentWindow(new_app.hwnd.get());
-            let _ = ctrl.NotifyParentWindowPositionChanged();
+        if reparent_controller_safely(
+            src_app.hwnd.get(),
+            new_app.hwnd.get(),
+            &ctrl,
+            new_app.content_rect(),
+        ) {
+            if let Some(hr) = host_opt {
+                hr.rebind(&new_app, new_id);
+            }
+        } else {
+            // Reparenting failed: detach & close the old controller on src so it can NEVER
+            // stay visibly orphaned over src's tabs, then cleanly recreate the tab on new_app.
+            {
+                let mut st = new_app.state.borrow_mut();
+                if let Some(t) = st.tab_by_id_mut(new_id) {
+                    t.controller = None;
+                    t.webview = None;
+                    t.host_ref = None;
+                    t.webview_creating = false;
+                }
+            }
+            src_app.defer_close_webview(ctrl, wv_opt);
+            ensure_tab_webview(&new_app, new_id);
         }
     } else {
         ensure_tab_webview(&new_app, new_id);
@@ -10349,19 +10450,34 @@ fn transfer_live_tab_to_window(
         .state
         .borrow_mut()
         .insert_transferred_tab(tab, insert_index);
-    let (ctrl_opt, host_opt) = {
+    let (ctrl_opt, wv_opt, host_opt) = {
         let st = dst.state.borrow();
         st.tab_by_id(new_id)
-            .map(|t| (t.controller.clone(), t.host_ref.clone()))
-            .unwrap_or((None, None))
+            .map(|t| (t.controller.clone(), t.webview.clone(), t.host_ref.clone()))
+            .unwrap_or((None, None, None))
     };
-    if let Some(hr) = host_opt {
-        hr.rebind(dst, new_id);
-    }
     if let Some(ctrl) = ctrl_opt {
-        unsafe {
-            let _ = ctrl.SetParentWindow(dst.hwnd.get());
-            let _ = ctrl.NotifyParentWindowPositionChanged();
+        if reparent_controller_safely(
+            src.hwnd.get(),
+            dst.hwnd.get(),
+            &ctrl,
+            dst.content_rect(),
+        ) {
+            if let Some(hr) = host_opt {
+                hr.rebind(dst, new_id);
+            }
+        } else {
+            {
+                let mut st = dst.state.borrow_mut();
+                if let Some(t) = st.tab_by_id_mut(new_id) {
+                    t.controller = None;
+                    t.webview = None;
+                    t.host_ref = None;
+                    t.webview_creating = false;
+                }
+            }
+            src.defer_close_webview(ctrl, wv_opt);
+            ensure_tab_webview(dst, new_id);
         }
     } else {
         ensure_tab_webview(dst, new_id);
@@ -10390,7 +10506,9 @@ fn transfer_live_tab_to_window(
     if src_empty {
         src.post_deferred(DeferredAction::CloseWindow);
     } else {
+        ensure_visible_tabs_materialized(src);
         src.layout_webviews();
+        crate::window::force_redraw_window(src.hwnd.get());
         src.update_window_title();
         {
             let mut st = src.state.borrow_mut();
@@ -10480,8 +10598,10 @@ fn detach_tab_to_new_window(app: &Rc<BrowserApp>, tab_id: u64, pos: Option<(i32,
         if crate::window::create_windows(&new_app).is_ok() {
             let moved_opt = app.state.borrow_mut().extract_tab_for_transfer(tab_id);
             if let Some(moved_tab) = moved_opt {
-                init_window_with_existing_env(Rc::clone(&new_app), env, moved_tab);
+                init_window_with_existing_env(Rc::clone(&new_app), app, env, moved_tab);
+                ensure_visible_tabs_materialized(app);
                 app.layout_webviews();
+                crate::window::force_redraw_window(app.hwnd.get());
                 app.update_window_title();
                 {
                     let mut st = app.state.borrow_mut();
@@ -12189,6 +12309,28 @@ mod detach_repro_tests {
                         detach_tab_to_new_window(&app, tid, Some((420, 320)));
                         assert_eq!(crate::window::open_window_count(), 2, "expected 2 live windows after detach");
                         assert_eq!(app.state.borrow().tabs.len(), 1, "source window should have 1 tab left");
+                        // Verify detached controller actually moved to the new window's HWND
+                        for (oh, _) in crate::window::find_other_crbrowser_windows(app.hwnd.get()) {
+                            if let Some(child_app) = crate::window::find_in_process_window(oh) {
+                                if let Some(ctrl) = child_app
+                                    .state
+                                    .borrow()
+                                    .tabs
+                                    .first()
+                                    .and_then(|t| t.controller.clone())
+                                {
+                                    let mut parent = windows::Win32::Foundation::HWND::default();
+                                    unsafe {
+                                        let _ = ctrl.ParentWindow(&mut parent);
+                                    }
+                                    assert_eq!(
+                                        parent,
+                                        child_app.hwnd.get(),
+                                        "detached tab controller must belong to child window HWND"
+                                    );
+                                }
+                            }
+                        }
                         detached = true;
                         detach_at = Some(std::time::Instant::now());
                     }

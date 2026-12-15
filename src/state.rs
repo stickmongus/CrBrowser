@@ -596,7 +596,12 @@ impl BrowserState {
     /// Extracts a tab cleanly for live cross-window transfer (does NOT add to `closed_tabs`).
     pub fn extract_tab_for_transfer(&mut self, tab_id: u64) -> Option<Tab> {
         let pos = self.tabs.iter().position(|t| t.id == tab_id)?;
-        let tab = self.tabs.remove(pos);
+        let mut tab = self.tabs.remove(pos);
+        // Any in-flight controller creation was bound to the source window's HWND and old tab ID,
+        // so its completion handler will discard it; clear the flag so the destination can create one.
+        if tab.controller.is_none() {
+            tab.webview_creating = false;
+        }
 
         if self.left_tab_id == Some(tab_id) {
             let fallback = self
@@ -1036,5 +1041,21 @@ mod tests {
         let new_id = dst.insert_transferred_tab(moved, Some(1));
         assert_eq!(ids(&dst), vec![d1, new_id, d2]);
         assert_eq!(dst.left_tab_id, Some(new_id));
+    }
+
+    #[test]
+    fn extract_tab_for_transfer_clears_inflight_webview_creating() {
+        let mut src = BrowserState::new(true, "default", false);
+        let a = src.alloc_tab("https://a.example".into(), "A".into(), false);
+        let b = src.alloc_tab("https://b.example".into(), "B".into(), false);
+        src.left_tab_id = Some(b);
+        src.tab_by_id_mut(b).unwrap().webview_creating = true;
+
+        let moved = src.extract_tab_for_transfer(b).unwrap();
+        assert!(
+            !moved.webview_creating,
+            "transferring a tab without a controller must clear stale webview_creating flag"
+        );
+        assert_eq!(src.left_tab_id, Some(a));
     }
 }
