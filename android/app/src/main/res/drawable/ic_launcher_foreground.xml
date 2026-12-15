@@ -1,0 +1,18 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- CrBrowser Stylized Shield + Globe Mark -->
+    <path
+        android:fillColor="#4F8CFF"
+        android:pathData="M54,22 L78,31 V53 C78,68 67.5,80.5 54,86 C40.5,80.5 30,68 30,53 V31 L54,22 Z" />
+    <path
+        android:fillColor="#13151B"
+        android:pathData="M54,29 L72,36 V53 C72,64.5 64,74.2 54,78.8 C44,74.2 36,64.5 36,53 V36 L54,29 Z" />
+    <path
+        android:strokeColor="#EEF1F7"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:pathData="M62,46 A11,11 0 1,0 62,62" />
+</vector>
