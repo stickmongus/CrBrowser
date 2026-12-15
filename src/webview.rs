@@ -822,6 +822,9 @@ pub fn init_environment(app: Rc<BrowserApp>) {
                 {
                     ensure_vtabs_webview(&app_clone);
                 }
+                if app_clone.state.borrow().side_panel_open && !app_clone.state.borrow().app_mode {
+                    ensure_sidepanel_webview(&app_clone);
+                }
                 if app_clone.state.borrow().tabs.is_empty() {
                     init_startup_tabs(Rc::clone(&app_clone));
                 } else {
@@ -887,6 +890,8 @@ fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
     app.popup_wv.borrow_mut().take();
     app.submenu_ctrl.borrow_mut().take();
     app.submenu_wv.borrow_mut().take();
+    app.sidepanel_ctrl.borrow_mut().take();
+    app.sidepanel_wv.borrow_mut().take();
     app.env.borrow_mut().take();
     app.extensions_synced.set(false);
     {
@@ -5888,21 +5893,36 @@ fn optimize_memory_now(app: &Rc<BrowserApp>) {
 
 fn suspend_tab_wv(app: &Rc<BrowserApp>, tab_id: u64, wv: &ICoreWebView2) {
     if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
-        let app_c = Rc::clone(app);
+        let host_opt = app
+            .state
+            .borrow()
+            .tab_by_id(tab_id)
+            .and_then(|t| t.host_ref.clone());
+        let app_fallback = Rc::clone(app);
         let wv3_c = wv3.clone();
         let h = TrySuspendCompletedHandler::create(Box::new(move |res, ok| {
             if res.is_ok() && ok {
-                let became_visible = {
+                let Some((app_c, cur_tab_id)) = (match host_opt.as_ref() {
+                    Some(hr) => hr.resolve(),
+                    None => Some((Rc::clone(&app_fallback), tab_id)),
+                }) else {
+                    return Ok(());
+                };
+                let should_resume = {
                     let mut st = app_c.state.borrow_mut();
-                    let vis = st.left_tab_id == Some(tab_id) || st.right_tab_id == Some(tab_id);
-                    if !vis {
-                        if let Some(t) = st.tab_by_id_mut(tab_id) {
+                    let exists = st.tab_by_id(cur_tab_id).is_some();
+                    let vis = st.left_tab_id == Some(cur_tab_id)
+                        || st.right_tab_id == Some(cur_tab_id);
+                    if exists && !vis {
+                        if let Some(t) = st.tab_by_id_mut(cur_tab_id) {
                             t.suspended = true;
                         }
+                        false
+                    } else {
+                        true
                     }
-                    vis
                 };
-                if became_visible {
+                if should_resume {
                     unsafe {
                         let _ = wv3_c.Resume();
                     }
@@ -9603,7 +9623,7 @@ pub fn handle_update_outcome(app: &Rc<BrowserApp>, outcome: crate::updater::Upda
             app.hide_popup();
             let path_str = installer_path.to_string_lossy().to_string();
             app.open_path_in_shell(&path_str, false);
-            app.post_deferred(DeferredAction::CloseWindow);
+            crate::window::request_close_all_windows();
         }
         UpdateCheckOutcome::DownloadFailed {
             reason,
@@ -10849,11 +10869,12 @@ fn handle_tab_drag_end(
     dropped_inside: bool,
     cancelled: bool,
 ) {
+    let is_active_drag = app.drag_active_tab.get() == Some(tab_id);
     let dock_side = app.drag_dock_side.get();
     let prev_hover = app.merge_hover_hwnd.get();
     clear_tab_drag_visuals(app);
 
-    if cancelled || dropped_inside {
+    if cancelled || dropped_inside || !is_active_drag {
         return;
     }
 
@@ -11262,37 +11283,48 @@ fn dedupe_tabs(app: &Rc<BrowserApp>) {
 }
 
 fn suspend_single_tab(app: &Rc<BrowserApp>, tab_id: u64) {
-    let wv_opt = {
+    let (wv_opt, host_opt) = {
         let st = app.state.borrow();
         let is_visible = st.left_tab_id == Some(tab_id) || st.right_tab_id == Some(tab_id);
         if is_visible {
-            None
+            (None, None)
         } else {
             st.tab_by_id(tab_id)
                 .filter(|t| !t.suspended && !t.audible)
-                .and_then(|t| t.webview.clone())
+                .map(|t| (t.webview.clone(), t.host_ref.clone()))
+                .unwrap_or((None, None))
         }
     };
     let Some(wv) = wv_opt else {
         return;
     };
     if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
-        let app_c = Rc::clone(app);
+        let app_fallback = Rc::clone(app);
         let wv3_c = wv3.clone();
         let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
             if hr.is_ok() && ok {
-                let became_visible = {
+                let Some((app_c, cur_tab_id)) = (match host_opt.as_ref() {
+                    Some(hr) => hr.resolve(),
+                    None => Some((Rc::clone(&app_fallback), tab_id)),
+                }) else {
+                    return Ok(());
+                };
+                let should_resume = {
                     let mut st = app_c.state.borrow_mut();
-                    let vis = st.left_tab_id == Some(tab_id) || st.right_tab_id == Some(tab_id);
-                    if !vis {
-                        if let Some(t) = st.tab_by_id_mut(tab_id) {
+                    let exists = st.tab_by_id(cur_tab_id).is_some();
+                    let vis = st.left_tab_id == Some(cur_tab_id)
+                        || st.right_tab_id == Some(cur_tab_id);
+                    if exists && !vis {
+                        if let Some(t) = st.tab_by_id_mut(cur_tab_id) {
                             t.suspended = true;
                         }
                         st.set_toast("탭을 절전 모드로 전환했습니다", "success");
+                        false
+                    } else {
+                        true
                     }
-                    vis
                 };
-                if became_visible {
+                if should_resume {
                     unsafe {
                         let _ = wv3_c.Resume();
                     }

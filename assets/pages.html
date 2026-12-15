@@ -2445,7 +2445,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.11.0 (최신 · 탭 전환/분리 시 이전 페이지가 화면에 굳어 덮이는 WebView2 고아 버그 근본 수정)</h2>
+        <h2>v2.11.1 (최신 · 드래그 분할 도킹 경합·멀티 창 세션/쿠키 보호·사이드 패널/절전 복구 안정화)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>드래그 분할 도킹 이중 실행 경합 수정</b>: Win32 폴링 타이머와 JS <code>pointerup</code>이 연달아 <code>tab_drag_end</code>를 호출해 방금 분할 배치한 탭이 새 창으로 튀어나가던 버그를 활성 드래그 탭 검증으로 차단<br>
+          • <b>멀티 창 종료 시 쿠키·세션 보호</b>: 같은 프로필의 다른 창이 열려 있을 때 보조 창을 닫아도 <code>종료 시 쿠키/캐시 삭제</code>가 조기 실행되거나 메인 창의 <code>session.json</code>을 덮어쓰지 않도록 보호<br>
+          • <b>WebView2 엔진 복구·절전·자동 업데이트 다중 창 안정화</b>: 엔진 자동 복구 시 우측 사이드 패널 WebView를 정상 재생성하고, 절전(<code>TrySuspend</code>) 콜백이 <code>TabHostRef</code>로 현재 소속 창을 추적하도록 개선했으며, 인앱 업데이트 실행 시 열린 모든 창을 깔끔하게 종료하도록 수정
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.11.0 (탭 전환/분리 시 이전 페이지가 화면에 굳어 덮이는 WebView2 고아 버그 근본 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>탭 분리·합치기(<code>SetParentWindow</code>) 안전화 및 DWM 잔상 차단</b>: <code>SetIsVisible(false)</code> 선행 숨김 → <code>SetParentWindow</code> 결과·부모 HWND 검증 → 1px bounds 컴포지터 강제 갱신 + <code>NotifyParentWindowPositionChanged</code> → 양쪽 창 <code>RedrawWindow</code> 순서로 안전하게 이동하며, 이동 실패 시 기존 컨트롤러를 즉시 안전 종료하고 대상 창에 재생성해 고아 WebView가 원래 창에 남는 현상 원천 차단<br>
           • <b>분리/이동 후 원래 창 활성 탭 자동 생성 &amp; <code>webview_creating</code> 초기화</b>: 지연 복원 탭이 활성 탭이 되었을 때 WebView를 즉시 생성하고, 생성 중이던 탭이 이동될 때 <code>webview_creating</code> 플래그가 굳어 새 창에서 열리지 않던 경합 버그 수정<br>

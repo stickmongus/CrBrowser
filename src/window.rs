@@ -706,6 +706,34 @@ pub fn open_window_count() -> usize {
     OPEN_WINDOWS.with(|list| list.borrow().len())
 }
 
+/// Returns true if another non-closing in-process window exists for the same profile/mode.
+pub fn has_other_open_windows(exclude_hwnd: HWND, incognito: bool, profile_id: &str) -> bool {
+    OPEN_WINDOWS.with(|list| {
+        list.borrow().iter().any(|w| {
+            w.hwnd.get() != exclude_hwnd
+                && !w.closing.get()
+                && {
+                    let st = w.state.borrow();
+                    st.storage.incognito == incognito && st.storage.profile_id == profile_id
+                }
+        })
+    })
+}
+
+/// Posts `DeferredAction::CloseWindow` to every open non-closing window in this process.
+pub fn request_close_all_windows() {
+    let windows: Vec<Rc<BrowserApp>> = OPEN_WINDOWS.with(|list| {
+        list.borrow()
+            .iter()
+            .filter(|w| !w.closing.get())
+            .cloned()
+            .collect()
+    });
+    for w in windows {
+        w.post_deferred(DeferredAction::CloseWindow);
+    }
+}
+
 /// Forces an immediate Win32 + child HWND redraw so DWM never retains stale WebView2 pixels
 /// after a tab controller is hidden, closed, or reparented to another window.
 pub fn force_redraw_window(hwnd: HWND) {
@@ -2365,13 +2393,15 @@ impl BrowserApp {
         if self.closing.get() || self.confirming_close.get() {
             return;
         }
-        let (in_progress, tab_count, confirm_multi, clear_on_exit) = {
+        let (in_progress, tab_count, confirm_multi, clear_on_exit, incognito, profile_id) = {
             let st = self.state.borrow();
             (
                 st.in_progress_downloads_count(),
                 st.tabs.len(),
                 st.storage.settings.confirm_close_multiple_tabs,
                 st.storage.settings.clear_on_exit && !st.storage.incognito,
+                st.storage.incognito,
+                st.storage.profile_id.clone(),
             )
         };
         if in_progress > 0 {
@@ -2408,10 +2438,15 @@ impl BrowserApp {
             }
         }
         self.closing.set(true);
+        let has_other_same_profile =
+            has_other_open_windows(self.hwnd.get(), incognito, &profile_id);
         // Save bounds & session while the window is still placed, then hide immediately (<1ms!)
         // so closing feels instantaneous even with many tabs open.
+        // Skip overwriting session.json when another window of the same profile is still open.
         self.save_window_bounds();
-        self.state.borrow().save_session();
+        if !has_other_same_profile {
+            self.state.borrow().save_session();
+        }
         self.hide_popup();
 
         let popup_hwnd = self.popup_hwnd.get();
@@ -2437,8 +2472,14 @@ impl BrowserApp {
         // Persist queued JSON writes before tearing down WebView2 controllers
         crate::storage::flush_disk_writes();
 
-        // If clear-on-exit is enabled, kick off async cache+cookie clear with a 1200ms safety timer
-        if clear_on_exit && !main_hwnd.0.is_null() && webview::clear_cache_cookies_on_exit(self) {
+        // If clear-on-exit is enabled and this is the last window for this profile,
+        // kick off async cache+cookie clear with a 1200ms safety timer (never wipe cookies
+        // while another window in the same profile is still open!).
+        if clear_on_exit
+            && !has_other_same_profile
+            && !main_hwnd.0.is_null()
+            && webview::clear_cache_cookies_on_exit(self)
+        {
             unsafe {
                 let _ = SetTimer(main_hwnd, TIMER_CLOSE_FINISH, 1200, None);
             }
@@ -3900,5 +3941,28 @@ mod tests {
     fn sanitize_dialog_name_handles_invalid_chars() {
         assert_eq!(sanitize_dialog_default_name("a:b*c?.pdf", "page.pdf"), "a_b_c_.pdf");
         assert_eq!(sanitize_dialog_default_name("CON", "page.pdf"), "page.pdf");
+    }
+
+    #[test]
+    fn has_other_open_windows_scopes_by_profile_and_closing() {
+        clear_all_windows();
+        let a = BrowserApp::new(false, "default", false, None, None);
+        let b = BrowserApp::new(false, "default", false, None, None);
+        let c = BrowserApp::new(true, "default", false, None, None);
+        let mut h_slots = [0u8; 3];
+        a.hwnd.set(HWND(std::ptr::addr_of_mut!(h_slots[0]).cast()));
+        b.hwnd.set(HWND(std::ptr::addr_of_mut!(h_slots[1]).cast()));
+        c.hwnd.set(HWND(std::ptr::addr_of_mut!(h_slots[2]).cast()));
+        register_window(&a);
+        register_window(&b);
+        register_window(&c);
+
+        assert!(has_other_open_windows(a.hwnd.get(), false, "default"));
+        assert!(!has_other_open_windows(c.hwnd.get(), true, "default"));
+
+        // Once b is marked closing, a is the last active window for ("default", normal)
+        b.closing.set(true);
+        assert!(!has_other_open_windows(a.hwnd.get(), false, "default"));
+        clear_all_windows();
     }
 }
