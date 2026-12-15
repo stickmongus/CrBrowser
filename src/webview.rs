@@ -2148,7 +2148,7 @@ fn configure_content_webview(
                     } else {
                         Vec::new()
                     },
-                    !internal && s.ext_youtube_enhancer,
+                    !internal && ad && s.ext_youtube_enhancer,
                     !internal && s.ext_youtube_hide_shorts,
                     !internal && s.ext_cookie_blocker,
                     !internal && s.ext_inline_translate,

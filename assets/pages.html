@@ -2445,7 +2445,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.10.8 (최신 · 유튜브 "문제가 발생했습니다" 재생 오류 수정 및 uBlock급 복구 엔진 적용)</h2>
+        <h2>v2.10.9 (최신 · 유튜브 282054944 오류 근본 수정 — 광고 강제 배속 제거 &amp; 광고 차단 해제 완전 연동)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>광고 차단 OFF/예외 시 YouTube Enhancer 완전 중단</b>: 광고 차단을 껐는데도 <code>YOUTUBE_ENHANCER_JS</code>가 계속 주입되어 유튜브 광고 영상을 조작하던 버그를 수정해, 광고 차단을 끄거나 <code>youtube.com</code> 예외 시 순정 유튜브로 100% 동작<br>
+          • <b><code>282054944</code> 유발 16배속/강제 점프 제거 &amp; <code>282054944</code> 자동 복구 연동</b>: 유튜브가 오류 <code>282054944</code>로 즉시 차단하는 <code>playbackRate=16</code>·<code>currentTime</code> 강제 조작을 제거하고 안전한 스킵 버튼 클릭/음소거만 유지하며, <code>#error-screen</code>의 <code>282054944</code> 감지 및 SPA 이동(<code>yt-navigate-finish</code>) 자동 복구 추가
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.10.8 (유튜브 "문제가 발생했습니다" 재생 오류 수정 및 uBlock급 복구 엔진 적용)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>유튜브 안티 애드블록 미끼(<code>#player-ads</code>) 숨김 해제 &amp; 필수 재생 API 보호</b>: <code>#player-ads</code> 코스메틱 차단을 제거(<code>youtube.com#@##player-ads</code>)하고, <code>jnn-pa.googleapis.com</code>(PoToken/BotGuard)·<code>googlevideo.com/videoplayback</code>·<code>api/stats/qoe</code> 등 재생 필수 엔드포인트가 외부 필터에 오차단되지 않도록 보호<br>
           • <b>유튜브 <code>fetch</code>/JSON 프루닝 정밀화 &amp; <code>onAbnormalityDetected</code> 무력화</b>: <code>adPlacements</code>/<code>playerAds</code>/<code>adSlots</code>를 빈 배열 치환 대신 안전 삭제(<code>delete</code>)하고, <code>Proxy</code> 기반 <code>fetch</code> 래핑으로 원본 <code>Response.url</code>·<code>type</code>·<code>toString()</code>을 보존하며 <code>/youtubei/v1/get_watch</code>·<code>/playlist</code>까지 확대 적용<br>
