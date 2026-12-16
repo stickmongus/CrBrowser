@@ -235,13 +235,15 @@ fn apply_content_color_scheme(
 struct CdpFetchPaused {
     #[serde(rename = "requestId")]
     request_id: String,
+    #[serde(default)]
     request: CdpFetchRequest,
     #[serde(rename = "resourceType", default)]
     resource_type: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 struct CdpFetchRequest {
+    #[serde(default)]
     url: String,
     #[serde(default)]
     headers: std::collections::HashMap<String, String>,
@@ -272,6 +274,26 @@ fn sync_tab_fetch_adblock(app: &BrowserApp, tab_id: u64, wv: &ICoreWebView2, des
             } else {
                 let _ = wv.CallDevToolsProtocolMethod(w!("Fetch.disable"), w!("{}"), None);
             }
+        }
+    }
+}
+
+/// Flushes any potentially wedged CDP Fetch paused requests on a tab before reload.
+fn reset_tab_fetch_adblock(app: &BrowserApp, tab_id: u64, wv: &ICoreWebView2) {
+    let was_active = app
+        .state
+        .borrow()
+        .tab_by_id(tab_id)
+        .and_then(|t| t.fetch_adblock_active)
+        .unwrap_or(false);
+    if was_active {
+        unsafe {
+            let _ = wv.CallDevToolsProtocolMethod(w!("Fetch.disable"), w!("{}"), None);
+            let _ = wv.CallDevToolsProtocolMethod(
+                w!("Fetch.enable"),
+                w!(r#"{"patterns":[{"urlPattern":"http://*","requestStage":"Request"},{"urlPattern":"https://*","requestStage":"Request"}]}"#),
+                None,
+            );
         }
     }
 }
@@ -906,6 +928,7 @@ fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
             t.early_yt_script_id = None;
             t.early_yt_desired = false;
             t.suspended = false;
+            t.renderer_unresponsive = false;
             t.loading = false;
             t.pending_internal_load = false;
             t.internal_page_ready = false;
@@ -1739,21 +1762,27 @@ fn configure_content_webview(
                     }
                     let payload = take_pwstr(json_raw);
                     let Ok(paused) = serde_json::from_str::<CdpFetchPaused>(&payload) else {
-                        // Safety fallback: never leave a paused request hanging
-                        if let Some(idx) = payload.find("\"requestId\":\"") {
-                            let rest = &payload[idx + 13..];
-                            if let Some(end) = rest.find('"') {
-                                let rid_json = serde_json::to_string(&rest[..end])
-                                    .unwrap_or_else(|_| "\"\"".to_string());
-                                let p = format!(r#"{{"requestId":{rid_json}}}"#);
-                                let pw = to_wide(&p);
-                                unsafe {
-                                    let _ = wv_c.CallDevToolsProtocolMethod(
-                                        w!("Fetch.continueRequest"),
-                                        PCWSTR(pw.as_ptr()),
-                                        None,
-                                    );
-                                }
+                        // Bulletproof fallback: extract requestId via Value parser so no paused request can ever deadlock the tab
+                        let rid_opt = serde_json::from_str::<serde_json::Value>(&payload)
+                            .ok()
+                            .and_then(|v| v["requestId"].as_str().map(str::to_string))
+                            .or_else(|| {
+                                payload.find("\"requestId\":\"").and_then(|idx| {
+                                    let rest = &payload[idx + 13..];
+                                    rest.find('"').map(|end| rest[..end].to_string())
+                                })
+                            });
+                        if let Some(rid) = rid_opt {
+                            let rid_json =
+                                serde_json::to_string(&rid).unwrap_or_else(|_| "\"\"".to_string());
+                            let p = format!(r#"{{"requestId":{rid_json}}}"#);
+                            let pw = to_wide(&p);
+                            unsafe {
+                                let _ = wv_c.CallDevToolsProtocolMethod(
+                                    w!("Fetch.continueRequest"),
+                                    PCWSTR(pw.as_ptr()),
+                                    None,
+                                );
                             }
                         }
                         return Ok(());
@@ -2287,6 +2316,7 @@ fn configure_content_webview(
                 let mut st = app_c.state.borrow_mut();
                 if let Some(tab) = st.tab_by_id_mut(tab_id) {
                     tab.loading = false;
+                    tab.renderer_unresponsive = false;
                     tab.can_go_back = can_back;
                     tab.can_go_forward = can_fwd;
                     let keep_internal_url = is_about_blank
@@ -3451,21 +3481,37 @@ fn configure_content_webview(
                 // Transient GPU / Utility / Subframe process restarts automatically without wiping the page
                 return Ok(());
             }
-            let failed_url = {
+            let (failed_url, auto_recreate) = {
+                let now = now_millis();
                 let mut st = app_c.state.borrow_mut();
-                st.set_toast("탭 렌더링 프로세스가 예기치 않게 종료되었습니다", "warn");
-                st.tab_by_id_mut(tab_id)
+                let mut can_recreate = false;
+                let url = st
+                    .tab_by_id_mut(tab_id)
                     .map(|t| {
                         t.loading = false;
+                        t.renderer_unresponsive = true;
                         t.pending_internal_load = false;
                         t.internal_page_ready = false;
-                        if !pages::is_internal_url(&t.url) {
+                        if now.saturating_sub(t.last_crash_recovery_ms) >= 15_000 {
+                            t.last_crash_recovery_ms = now;
+                            can_recreate = true;
+                        } else if !pages::is_internal_url(&t.url) {
                             t.pending_error_html = true;
                         }
                         t.url.clone()
                     })
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                if can_recreate {
+                    st.set_toast("응답 없는 탭을 자동으로 복구했습니다", "warn");
+                } else {
+                    st.set_toast("탭 렌더링 프로세스가 예기치 않게 종료되었습니다", "warn");
+                }
+                (url, can_recreate)
             };
+            if auto_recreate {
+                recreate_tab_webview(&app_c, tab_id);
+                return Ok(());
+            }
             if pages::is_internal_url(&failed_url) {
                 load_internal_page(&app_c, tab_id, &wv_c, &failed_url);
             } else {
@@ -4480,6 +4526,17 @@ pub fn navigate_tab(app: &Rc<BrowserApp>, tab_id: u64, display_url: &str) {
             (None, None, false)
         }
     };
+    resume_tab_if_suspended(app, tab_id);
+    let needs_recreate = app
+        .state
+        .borrow()
+        .tab_by_id(tab_id)
+        .map(|t| t.renderer_unresponsive)
+        .unwrap_or(false);
+    if needs_recreate {
+        recreate_tab_webview(app, tab_id);
+        return;
+    }
     if let Some(wv) = wv_opt {
         if is_int {
             if let Some(ctrl) = ctrl_opt {
@@ -4495,8 +4552,10 @@ pub fn navigate_tab(app: &Rc<BrowserApp>, tab_id: u64, display_url: &str) {
             app.update_window_title();
         } else {
             let w = to_wide(&norm);
-            unsafe {
-                let _ = wv.Navigate(PCWSTR(w.as_ptr()));
+            let nav_ok = unsafe { wv.Navigate(PCWSTR(w.as_ptr())).is_ok() };
+            if !nav_ok {
+                recreate_tab_webview(app, tab_id);
+                return;
             }
         }
     } else {
@@ -4518,6 +4577,10 @@ fn open_or_focus_internal(app: &Rc<BrowserApp>, internal_url: &str) {
 }
 
 pub fn go_back(app: &Rc<BrowserApp>) {
+    let focused = app.state.borrow().focused_tab_id();
+    if let Some(id) = focused {
+        resume_tab_if_suspended(app, id);
+    }
     let wv_opt = app.state.borrow().focused_tab().and_then(|t| t.webview.clone());
     if let Some(wv) = wv_opt {
         unsafe {
@@ -4527,6 +4590,10 @@ pub fn go_back(app: &Rc<BrowserApp>) {
 }
 
 pub fn go_forward(app: &Rc<BrowserApp>) {
+    let focused = app.state.borrow().focused_tab_id();
+    if let Some(id) = focused {
+        resume_tab_if_suspended(app, id);
+    }
     let wv_opt = app.state.borrow().focused_tab().and_then(|t| t.webview.clone());
     if let Some(wv) = wv_opt {
         unsafe {
@@ -5057,10 +5124,50 @@ fn register_download_operation(
     sync_dl_operation_state(app, &dl_id, &op);
 }
 
+/// Cleanly replaces a tab's WebView2 controller/renderer with a fresh one preserving its URL.
+/// Used to revive frozen/unresponsive tabs where `wv.Reload()` or `NavigateToString` cannot run.
+fn recreate_tab_webview(app: &Rc<BrowserApp>, tab_id: u64) {
+    let old_pair = {
+        let mut st = app.state.borrow_mut();
+        let Some(t) = st.tab_by_id_mut(tab_id) else {
+            return;
+        };
+        let old_ctrl = t.controller.take();
+        let old_wv = t.webview.take();
+        t.host_ref = None;
+        t.webview_creating = false;
+        t.fetch_adblock_active = None;
+        t.early_adblock_script_id = None;
+        t.early_adblock_desired = false;
+        t.early_yt_script_id = None;
+        t.early_yt_desired = false;
+        t.suspended = false;
+        t.renderer_unresponsive = false;
+        t.loading = false;
+        t.pending_internal_load = false;
+        t.internal_page_ready = false;
+        t.pending_error_html = false;
+        old_ctrl.map(|c| (c, old_wv))
+    };
+    if let Some((ctrl, wv)) = old_pair {
+        app.defer_close_webview(ctrl, wv);
+    }
+    ensure_tab_webview(app, tab_id);
+    app.layout_webviews();
+    push_ui_state(app);
+}
+
 pub fn reload_active(app: &Rc<BrowserApp>) {
     let focused = app.state.borrow().focused_tab_id();
     if let Some(id) = focused {
-        reload_tab(app, id);
+        reload_tab_ex(app, id, false);
+    }
+}
+
+fn reload_or_stop_active(app: &Rc<BrowserApp>) {
+    let focused = app.state.borrow().focused_tab_id();
+    if let Some(id) = focused {
+        reload_tab_ex(app, id, true);
     }
 }
 
@@ -5072,45 +5179,88 @@ pub fn hard_reload_active(app: &Rc<BrowserApp>) {
 }
 
 fn hard_reload_tab(app: &Rc<BrowserApp>, tab_id: u64) {
-    let (wv_opt, tab_url) = {
-        let st = app.state.borrow();
-        st.tab_by_id(tab_id)
-            .map(|t| (t.webview.clone(), t.url.clone()))
-            .unwrap_or((None, String::new()))
+    resume_tab_if_suspended(app, tab_id);
+    let (wv_opt, tab_url, unresponsive) = {
+        let mut st = app.state.borrow_mut();
+        st.tab_by_id_mut(tab_id)
+            .map(|t| {
+                t.loading = false;
+                (t.webview.clone(), t.url.clone(), t.renderer_unresponsive)
+            })
+            .unwrap_or((None, String::new(), false))
     };
-    if let Some(wv) = wv_opt {
-        if pages::is_internal_url(&tab_url) {
-            load_internal_page(app, tab_id, &wv, &tab_url);
-        } else {
-            unsafe {
-                let _ = wv.CallDevToolsProtocolMethod(
-                    w!("Page.reload"),
-                    w!(r#"{"ignoreCache":true}"#),
-                    None,
-                );
-            }
+    if unresponsive {
+        recreate_tab_webview(app, tab_id);
+        return;
+    }
+    let Some(wv) = wv_opt else {
+        ensure_tab_webview(app, tab_id);
+        return;
+    };
+    if pages::is_internal_url(&tab_url) {
+        load_internal_page(app, tab_id, &wv, &tab_url);
+    } else {
+        reset_tab_fetch_adblock(app, tab_id, &wv);
+        let ok = unsafe {
+            wv.CallDevToolsProtocolMethod(
+                w!("Page.reload"),
+                w!(r#"{"ignoreCache":true}"#),
+                None,
+            )
+            .is_ok()
+        };
+        if !ok {
+            recreate_tab_webview(app, tab_id);
         }
     }
 }
 
 fn reload_tab(app: &Rc<BrowserApp>, tab_id: u64) {
-    let (wv_opt, loading, tab_url) = {
+    reload_tab_ex(app, tab_id, false);
+}
+
+fn reload_tab_ex(app: &Rc<BrowserApp>, tab_id: u64, allow_stop_if_loading: bool) {
+    resume_tab_if_suspended(app, tab_id);
+    let (wv_opt, loading, tab_url, unresponsive) = {
         let st = app.state.borrow();
         st.tab_by_id(tab_id)
-            .map(|t| (t.webview.clone(), t.loading, t.url.clone()))
-            .unwrap_or((None, false, String::new()))
+            .map(|t| {
+                (
+                    t.webview.clone(),
+                    t.loading,
+                    t.url.clone(),
+                    t.renderer_unresponsive,
+                )
+            })
+            .unwrap_or((None, false, String::new(), false))
     };
-    if let Some(wv) = wv_opt {
-        if pages::is_internal_url(&tab_url) {
-            load_internal_page(app, tab_id, &wv, &tab_url);
-        } else if loading {
-            unsafe {
-                let _ = wv.Stop();
-            }
-        } else {
-            unsafe {
-                let _ = wv.Reload();
-            }
+    if unresponsive {
+        recreate_tab_webview(app, tab_id);
+        return;
+    }
+    let Some(wv) = wv_opt else {
+        ensure_tab_webview(app, tab_id);
+        return;
+    };
+    if pages::is_internal_url(&tab_url) {
+        load_internal_page(app, tab_id, &wv, &tab_url);
+    } else if allow_stop_if_loading && loading {
+        unsafe {
+            let _ = wv.Stop();
+        }
+        // Always clear `loading` immediately on Stop so a stalled navigation can never trap Reload in a Stop loop!
+        if let Some(t) = app.state.borrow_mut().tab_by_id_mut(tab_id) {
+            t.loading = false;
+        }
+        push_ui_state(app);
+    } else {
+        if let Some(t) = app.state.borrow_mut().tab_by_id_mut(tab_id) {
+            t.loading = false;
+        }
+        reset_tab_fetch_adblock(app, tab_id, &wv);
+        let ok = unsafe { wv.Reload().is_ok() };
+        if !ok {
+            recreate_tab_webview(app, tab_id);
         }
     }
 }
@@ -5940,23 +6090,25 @@ fn suspend_tab_wv(app: &Rc<BrowserApp>, tab_id: u64, wv: &ICoreWebView2) {
 }
 
 fn resume_tab_if_suspended(app: &Rc<BrowserApp>, tab_id: u64) {
-    let wv_opt = {
+    let (wv_opt, was_flagged) = {
         let mut st = app.state.borrow_mut();
         if let Some(t) = st.tab_by_id_mut(tab_id) {
-            if t.suspended {
-                t.suspended = false;
-                t.webview.clone()
-            } else {
-                None
-            }
+            let flagged = t.suspended;
+            t.suspended = false;
+            (t.webview.clone(), flagged)
         } else {
-            None
+            (None, false)
         }
     };
     if let Some(wv) = wv_opt {
         if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
-            unsafe {
-                let _ = wv3.Resume();
+            let mut is_wv_susp = windows::Win32::Foundation::BOOL(0);
+            let live_susp = unsafe { wv3.IsSuspended(&mut is_wv_susp).is_ok() }
+                && is_wv_susp.as_bool();
+            if was_flagged || live_susp {
+                unsafe {
+                    let _ = wv3.Resume();
+                }
             }
         }
     }
@@ -6208,7 +6360,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
         }
         "back" => go_back(app),
         "forward" => go_forward(app),
-        "reload" => reload_active(app),
+        "reload" => reload_or_stop_active(app),
         "home" => {
             let home = app.state.borrow().storage.settings.home_url.clone();
             navigate_active(app, &home);

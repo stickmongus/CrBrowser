@@ -2445,7 +2445,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.11.2 (최신 · 유튜브 282054944 재생 오류 근본 해결 — 최신 uBlock quick-fixes 완전 동기화)</h2>
+        <h2>v2.11.3 (최신 · 특정 탭 멈춤 및 새로고침 무반응 버그 근본 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>유튜브 전역 프로토타입 Proxy 멈춤 원천 제거</b>: V8 성능 저하와 재귀 멈춤을 유발하던 <code>Array.prototype.push</code>·<code>Map.prototype.has</code>·<code>Node.prototype.appendChild</code> 전역 Proxy 및 과도한 <code>MutationObserver</code>를 제거하고 경량 1초 주기 복구 루프로 전환<br>
+          • <b>새로고침 먹통(Stop 루프) 및 CDP Fetch 정체 해결</b>: <code>tab.loading</code>이 <code>true</code>로 굳어 <code>F5</code>/<code>Ctrl+R</code>/새로고침이 <code>Stop()</code>만 반복하던 버그를 수정(단축키는 항상 강제 새로고침, 중지 클릭 시 즉시 <code>loading=false</code> 해제)하고, 새로고침 시 정체된 CDP <code>Fetch</code> 세션을 자동 초기화하며 <code>requestId</code> 파싱 폴백을 JSON 기반으로 보강<br>
+          • <b>절전 동기화 및 응답 없는 탭 자동 복구</b>: <code>IsSuspended()</code> 실제 상태를 검사해 새로고침·이동·뒤로/앞으로 시 즉시 깨우며, 렌더러가 응답 없음(<code>RENDER_PROCESS_UNRESPONSIVE</code>) 상태가 되면 새 WebView2 컨트롤러로 자동 재생성해 즉시 복구
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.11.2 (유튜브 282054944 재생 오류 근본 해결 — 최신 uBlock quick-fixes 완전 동기화)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>유튜브 <code>document_start</code> 미끼(Bait) CSS 원천 차단</b>: 초기 주입 CSS(<code>COSMETIC_ADBLOCK_SCRIPT</code>)가 <code>@@||www.youtube.com^$generichide</code>를 우회해 <code>.adsbox</code>·<code>.adsbygoogle</code>·<code>.ad-banner</code>를 미리 숨겨 유튜브 광고차단 감지에 걸리던 원인을 제거<br>
           • <b>유튜브 무결성·재생 필수 엔드포인트 보호 확대</b>: EasyPrivacy/내장 규칙이 차단하던 <code>api/stats/atr</code>·<code>generate_204</code>·<code>ptracking</code>·<code>pcs/activeview</code>·<code>get_video</code>·<code>log_event</code>를 유튜브 재생 시 안전 허용 (실제 광고 엔드포인트 차단 유지)<br>

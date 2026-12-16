@@ -958,25 +958,6 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
 
   if (typeof window.fetch === 'function') {
     window.fetch = makeFetchProxy(window.fetch);
-    // Propagate fetch proxy into blank same-origin helper iframes (mirrors uBlock `trusted-prevent-dom-bypass`)
-    try {
-      const origAppend = Node.prototype.appendChild;
-      Node.prototype.appendChild = new Proxy(origAppend, {
-        apply(target, thisArg, args) {
-          const node = Reflect.apply(target, thisArg, args);
-          try {
-            if (node && node.tagName === 'IFRAME' && node.contentWindow && typeof node.contentWindow.fetch === 'function') {
-              const cw = node.contentWindow;
-              if (!cw.__crFetchPatched) {
-                cw.__crFetchPatched = true;
-                cw.fetch = makeFetchProxy(cw.fetch);
-              }
-            }
-          } catch {}
-          return node;
-        },
-      });
-    } catch {}
   }
 
   // 4. Intercept XMLHttpRequest JSON responses for player/watch APIs
@@ -1028,16 +1009,15 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
     }
   }
 
-  // 5. Full live uBlock Origin `quick-fixes` recovery engine:
-  //    - `Map.prototype.has('onSnackbarMessage')` + `Array.prototype.push(Uint8Array(104|105))`
-  //    - `0.00 s` / `0x0` buffering stall detection
+  // 5. Lightweight YouTube playback recovery engine (zero global Array/Map prototype Proxies):
+  //    - Sustained `0.00 s` / `0x0` buffering stall detection (2 consecutive checks)
   //    - `UNPLAYABLE` / `answer/3037019` / error `282054944` recovery (watch, embed, and shorts)
   //    - SSAP server-side ad seek skip
   try {
     let baseClientUa = null;
     const defaultQueue = () => location.pathname.startsWith('/embed/') ? ['channel', 'eafg'] : ['channel', 'oaeb', 'eafg'];
     let fallbackQueue = defaultQueue();
-    let stallArmed = false;
+    let zeroBufferTicks = 0;
     let lastRecoveredKey = '';
     let lastRecoverAt = 0;
 
@@ -1067,44 +1047,6 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
 
     const isZeroBufferStall = (isBuffering, stats, queue) =>
       isBuffering && stats && stats.buffer_health_seconds === '0.00 s' && stats.resolution === '0x0' && queue.length > 0;
-
-    const armStallRecovery = () => {
-      try {
-        const { player, response, stats, isBuffering } = getPlayerSnapshot();
-        if (!stallArmed && player && isZeroBufferStall(isBuffering, stats, fallbackQueue)) {
-          const baseUrl = response && response.playbackTracking && response.playbackTracking.videostatsPlaybackUrl && response.playbackTracking.videostatsPlaybackUrl.baseUrl;
-          if (typeof baseUrl === 'string' && baseUrl.includes('reloadxhr')) {
-            fallbackQueue = fallbackQueue.slice(1);
-          }
-          stallArmed = true;
-        }
-      } catch {}
-    };
-
-    // Hook YouTube's internal stall/enforcement signals (exact uBlock quick-fixes hooks)
-    try {
-      window.Map.prototype.has = new Proxy(window.Map.prototype.has, {
-        apply(target, thisArg, args) {
-          if (args && args[0] === 'onSnackbarMessage' && !stallArmed) {
-            armStallRecovery();
-          }
-          return Reflect.apply(target, thisArg, args);
-        },
-      });
-    } catch {}
-    try {
-      window.Array.prototype.push = new Proxy(window.Array.prototype.push, {
-        apply(target, thisArg, args) {
-          const item = args && args[0];
-          if (item && typeof item === 'object' && item.constructor && item.constructor.name === 'Uint8Array'
-            && item.buffer && item.buffer.byteLength === item.length
-            && (item.length === 104 || item.length === 105)) {
-            armStallRecovery();
-          }
-          return Reflect.apply(target, thisArg, args);
-        },
-      });
-    } catch {}
 
     // Inject fallback clientScreen/params on outbound YouTube player/attestation/embed payloads when tagged
     JSON.stringify = new Proxy(JSON.stringify, {
@@ -1170,7 +1112,7 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
       if (key === lastRecoveredKey && now - lastRecoverAt < 8000) return;
       lastRecoveredKey = key;
       lastRecoverAt = now;
-      stallArmed = false;
+      zeroBufferTicks = 0;
       setFallbackTag(tag || '');
       if (player && typeof player.loadVideoById === 'function' && vid) {
         player.loadVideoById(vid, startSec);
@@ -1179,6 +1121,7 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
 
     const checkPlayerRecovery = () => {
       try {
+        if (document.hidden) return;
         if (location.href.startsWith('https://www.youtube.com/tv#/')) return;
         const masthead = document.getElementById('masthead');
         if (masthead && masthead.getAttribute('logo-type') === 'YOUTUBE_PREMIUM_LOGO') return;
@@ -1186,7 +1129,7 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
         const isWatch = path === '/watch' || path.startsWith('/embed/') || path.startsWith('/shorts/');
         if (!isWatch) {
           fallbackQueue = defaultQueue();
-          stallArmed = false;
+          zeroBufferTicks = 0;
           setFallbackTag('');
           return;
         }
@@ -1225,35 +1168,31 @@ pub const YOUTUBE_ADBLOCK_EARLY_JS: &str = r#"
         }
 
         if (fallbackQueue.length === 0) {
-          stallArmed = false;
+          zeroBufferTicks = 0;
           setFallbackTag('');
           return;
         }
 
-        if (isZeroBufferStall(isBuffering, stats, fallbackQueue) && stallArmed && vid) {
-          const tag = fallbackQueue[0];
-          triggerReload(player, vid, startSec, tag);
+        if (isZeroBufferStall(isBuffering, stats, fallbackQueue) && vid) {
+          zeroBufferTicks += 1;
+          if (zeroBufferTicks >= 2) {
+            const tag = fallbackQueue.shift();
+            triggerReload(player, vid, startSec, tag || '');
+          }
+        } else {
+          zeroBufferTicks = 0;
         }
       } catch {}
     };
 
     const startRecoveryLoop = () => {
       checkPlayerRecovery();
-      setInterval(checkPlayerRecovery, 800);
-      try {
-        let moTimer = 0;
-        const mo = new MutationObserver(() => {
-          if (!moTimer) {
-            moTimer = setTimeout(() => { moTimer = 0; checkPlayerRecovery(); }, 180);
-          }
-        });
-        mo.observe(document.documentElement || document, { childList: true, subtree: true });
-      } catch {}
+      setInterval(checkPlayerRecovery, 1000);
       window.addEventListener('yt-navigate-finish', () => {
         fallbackQueue = defaultQueue();
-        stallArmed = false;
+        zeroBufferTicks = 0;
         lastRecoveredKey = '';
-        setTimeout(checkPlayerRecovery, 350);
+        setTimeout(checkPlayerRecovery, 450);
       });
     };
     if (document.readyState === 'loading') {
@@ -2164,5 +2103,13 @@ mod tests {
             clean_tracking_url("HTTPS://example.com/a?utm_source=x&id=1").as_deref(),
             Some("https://example.com/a?id=1")
         );
+    }
+
+    #[test]
+    fn youtube_early_js_avoids_hot_global_prototype_proxies() {
+        assert!(!YOUTUBE_ADBLOCK_EARLY_JS.contains("Array.prototype.push"));
+        assert!(!YOUTUBE_ADBLOCK_EARLY_JS.contains("Map.prototype.has"));
+        assert!(!YOUTUBE_ADBLOCK_EARLY_JS.contains("Node.prototype.appendChild"));
+        assert!(YOUTUBE_ADBLOCK_EARLY_JS.contains("282054944"));
     }
 }
