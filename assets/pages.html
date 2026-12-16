@@ -2454,7 +2454,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.11.5 (최신 · 멀티바이트 URL 패닉 차단·사이드 패널/멀티 창 실시간 동기화·HTML5 전체화면 보호)</h2>
+        <h2>v2.11.6 (최신 · 유튜브 282054944 원천 해결 &amp; Gemini 웹 애니메이션 멈춤 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>유튜브 <code>282054944</code> 재생 차단 오류 원천 해결</b>: <code>ytInitialPlayerResponse</code>·<code>fetch</code>·<code>XMLHttpRequest</code>·<code>Promise</code>·<code>JSON.stringify</code>를 변조하던 초기 스크립트 주입을 전면 제거하고, 유튜브 내 1차/Google 검증 요청에 <code>ERR_BLOCKED_BY_CLIENT</code>가 발생하지 않도록 보호(타 사이트 광고 차단은 100% 유지)하며, <code>.ytp-ad-player-overlay-layout</code> 숨김으로 가려지던 <b>건너뛰기</b> 버튼과 방패 예외(<code>www.youtube.com</code>) 토글 버그를 함께 수정<br>
+          • <b>Gemini 웹 사고 과정 3점 애니메이션 멈춤 해결</b>: Windows 성능 설정에서 창 애니메이션이 꺼져 있을 때(<code>SPI_GETCLIENTAREAANIMATION=FALSE</code>) WebView2가 모든 웹 사이트에 <code>prefers-reduced-motion: reduce</code>를 강제 적용해 Gemini 사고 과정 점 3개 애니메이션이 정지하던 문제를 <code>--force-prefers-no-reduced-motion</code> 및 CDP 미디어 에뮬레이션으로 해결
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.11.5 (멀티바이트 URL 패닉 차단·사이드 패널/멀티 창 실시간 동기화·HTML5 전체화면 보호)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>한글/유니코드 URL 바이트 슬라이싱 패닉 원천 차단</b>: WebView2 네비게이션·소스·메시지 검사 4곳의 바이트 경계 슬라이싱(<code>[..5]</code>/<code>[..14]</code>)을 안전한 <code>str::get</code>으로 교체해 비ASCII URL 진입 시 크래시 방지<br>
           • <b>우측 사이드 패널 &amp; 멀티 창 실시간 동기화</b>: 사이드 패널이 열려 있을 때 포커스 빼앗김이나 작성 중인 메모 손실 없이 현재 탭 링크·북마크·방문 기록·스크랩을 실시간 갱신(기록 탭 휠 클릭 새 탭 열기 추가)하며, 같은 프로필의 여러 창 간 북마크·설정·메모·스크랩·워크스페이스가 구버전 메모리로 덮어써지던 데이터 유실 해결<br>

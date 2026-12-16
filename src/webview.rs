@@ -228,6 +228,13 @@ fn apply_content_color_scheme(
     };
     unsafe {
         let _ = wv.CallDevToolsProtocolMethod(w!("Emulation.setAutoDarkModeOverride"), params, None);
+        // Ensure web app animations (e.g. Gemini thinking dots) stay active even when Windows
+        // disables OS client-area animations (`SPI_GETCLIENTAREAANIMATION = FALSE`).
+        let _ = wv.CallDevToolsProtocolMethod(
+            w!("Emulation.setEmulatedMedia"),
+            w!(r#"{"features":[{"name":"prefers-reduced-motion","value":"no-preference"}]}"#),
+            None,
+        );
     }
 }
 
@@ -315,16 +322,15 @@ fn should_enable_adblock_for_url(app: &BrowserApp, url: &str) -> bool {
 }
 
 /// Synchronizes `AddScriptToExecuteOnDocumentCreated` / `RemoveScriptToExecuteOnDocumentCreated`
-/// for early cosmetic adblock CSS and YouTube JSON pre-roll stripping on a tab so toggling
-/// Adblock, site whitelist, or YouTube Enhancer takes effect on already-open tabs too.
+/// for early cosmetic adblock CSS and Spotify silent-media helper on a tab so toggling
+/// Adblock or site whitelist takes effect on already-open tabs too.
 fn sync_tab_early_scripts(
     app: &Rc<BrowserApp>,
     tab_id: u64,
     wv: &ICoreWebView2,
     want_ad: bool,
-    want_yt: bool,
 ) {
-    let (add_ad, rm_ad, add_yt, rm_yt) = {
+    let (add_ad, rm_ad) = {
         let mut st = app.state.borrow_mut();
         let Some(tab) = st.tab_by_id_mut(tab_id) else {
             return;
@@ -336,23 +342,11 @@ fn sync_tab_early_scripts(
             None
         };
         tab.early_adblock_desired = want_ad;
-
-        let add_yt = want_yt && !tab.early_yt_desired && tab.early_yt_script_id.is_none();
-        let rm_yt = if !want_yt {
-            tab.early_yt_script_id.take()
-        } else {
-            None
-        };
-        tab.early_yt_desired = want_yt;
-        (add_ad, rm_ad, add_yt, rm_yt)
+        (add_ad, rm_ad)
     };
 
     unsafe {
         if let Some(id) = rm_ad {
-            let id_w = to_wide(&id);
-            let _ = wv.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id_w.as_ptr()));
-        }
-        if let Some(id) = rm_yt {
             let id_w = to_wide(&id);
             let _ = wv.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id_w.as_ptr()));
         }
@@ -397,41 +391,6 @@ fn sync_tab_early_scripts(
             let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(early_w.as_ptr()), &handler);
         }
     }
-
-    if add_yt {
-        let yt_early_w = to_wide(extensions::YOUTUBE_ADBLOCK_EARLY_JS);
-        let app_c = Rc::clone(app);
-        let wv_c = wv.clone();
-        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-            move |res, script_id| {
-                if res.is_ok() && !script_id.is_empty() {
-                    let remove_now = {
-                        let mut st = app_c.state.borrow_mut();
-                        if let Some(t) = st.tab_by_id_mut(tab_id) {
-                            if t.early_yt_desired {
-                                t.early_yt_script_id = Some(script_id.clone());
-                                false
-                            } else {
-                                true
-                            }
-                        } else {
-                            true
-                        }
-                    };
-                    if remove_now {
-                        let id_w = to_wide(&script_id);
-                        unsafe {
-                            let _ = wv_c.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id_w.as_ptr()));
-                        }
-                    }
-                }
-                Ok(())
-            },
-        ));
-        unsafe {
-            let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(yt_early_w.as_ptr()), &handler);
-        }
-    }
 }
 
 fn sync_adblock_to_all_tabs(app: &Rc<BrowserApp>) {
@@ -443,14 +402,11 @@ fn force_sync_adblock_to_all_tabs(app: &Rc<BrowserApp>) {
 }
 
 fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cosmetic: bool) {
-    let (items, yt_global_on) = {
+    let items = {
         let st = app.state.borrow();
         let enabled_global = st.storage.settings.adblock_enabled;
         let wl = st.storage.settings.adblock_whitelist.clone();
         let custom_css = st.storage.settings.adblock_custom_cosmetic.clone();
-        let yt_on = enabled_global
-            && st.storage.settings.ext_youtube_enhancer
-            && !adblock::is_host_whitelisted("youtube.com", &wl);
         let items: Vec<(u64, ICoreWebView2, bool, String, Vec<String>)> = st
             .tabs
             .iter()
@@ -464,7 +420,7 @@ fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cosmetic: bool) {
                 Some((t.id, wv, en, host, custom_css.clone()))
             })
             .collect();
-        (items, yt_on)
+        items
     };
     let global_ad = app.state.borrow().storage.settings.adblock_enabled;
     for (id, wv, en, host, custom_css) in items {
@@ -472,7 +428,7 @@ fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cosmetic: bool) {
         // so navigating to external sites never races; disable on whitelisted external sites or global OFF.
         let want_armed = global_ad && (host.is_empty() || en);
         sync_tab_fetch_adblock(app, id, &wv, want_armed);
-        sync_tab_early_scripts(app, id, &wv, want_armed, yt_global_on);
+        sync_tab_early_scripts(app, id, &wv, want_armed);
         if force_cosmetic && !host.is_empty() {
             unsafe {
                 if en {
@@ -785,7 +741,9 @@ pub fn init_environment(app: Rc<BrowserApp>) {
     let options = CoreWebView2EnvironmentOptions::default();
     if attempt < 2 || use_recovery_dir {
         unsafe {
-            options.set_additional_browser_arguments("--process-per-site".to_string());
+            options.set_additional_browser_arguments(
+                "--process-per-site --force-prefers-no-reduced-motion".to_string(),
+            );
             options.set_are_browser_extensions_enabled(true);
         }
     }
@@ -925,8 +883,6 @@ fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
             t.fetch_adblock_active = None;
             t.early_adblock_script_id = None;
             t.early_adblock_desired = false;
-            t.early_yt_script_id = None;
-            t.early_yt_desired = false;
             t.suspended = false;
             t.renderer_unresponsive = false;
             t.loading = false;
@@ -1718,20 +1674,18 @@ fn configure_content_webview(
         }
     }
 
-    // Early document_start cosmetic adblock CSS + YouTube JSON pre-roll stripper (tracked for live sync)
+    // Early document_start cosmetic adblock CSS + Spotify helper (tracked for live sync)
     {
-        let (early_ad_on, early_yt_on) = {
+        let early_ad_on = {
             let st = app.state.borrow();
             let s = &st.storage.settings;
             let url = st.tab_by_id(tab_id).map(|t| t.url.clone()).unwrap_or_default();
             let is_int = pages::is_internal_url(&url) || url.is_empty();
             let host = adblock::extract_host(&url).unwrap_or_default();
-            let site_ad = s.adblock_enabled
-                && (is_int || !adblock::is_host_whitelisted(&host, &s.adblock_whitelist));
-            let yt_allowed = !adblock::is_host_whitelisted("youtube.com", &s.adblock_whitelist);
-            (site_ad, s.adblock_enabled && s.ext_youtube_enhancer && yt_allowed)
+            s.adblock_enabled
+                && (is_int || !adblock::is_host_whitelisted(&host, &s.adblock_whitelist))
         };
-        sync_tab_early_scripts(app, tab_id, wv, early_ad_on, early_yt_on);
+        sync_tab_early_scripts(app, tab_id, wv, early_ad_on);
     }
 
     if !app.extensions_synced.replace(true) {
@@ -2143,17 +2097,12 @@ fn configure_content_webview(
             if let Some(is_int) = next_internal {
                 apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, is_int);
                 let ad_en = !is_int && should_enable_adblock_for_url(&app_c, &effective_url);
-                let (early_ad_en, yt_en) = {
+                let early_ad_en = {
                     let st = app_c.state.borrow();
-                    let s = &st.storage.settings;
-                    let early_ad = s.adblock_enabled && (is_int || ad_en);
-                    let yt = s.adblock_enabled
-                        && s.ext_youtube_enhancer
-                        && !adblock::is_host_whitelisted("youtube.com", &s.adblock_whitelist);
-                    (early_ad, yt)
+                    st.storage.settings.adblock_enabled && (is_int || ad_en)
                 };
                 sync_tab_fetch_adblock(&app_c, tab_id, &wv_c, early_ad_en);
-                sync_tab_early_scripts(&app_c, tab_id, &wv_c, early_ad_en, yt_en);
+                sync_tab_early_scripts(&app_c, tab_id, &wv_c, early_ad_en);
                 apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &effective_url);
             }
             push_ui_state(&app_c);
@@ -5268,8 +5217,6 @@ fn recreate_tab_webview(app: &Rc<BrowserApp>, tab_id: u64) {
         t.fetch_adblock_active = None;
         t.early_adblock_script_id = None;
         t.early_adblock_desired = false;
-        t.early_yt_script_id = None;
-        t.early_yt_desired = false;
         t.suspended = false;
         t.renderer_unresponsive = false;
         t.loading = false;
@@ -6035,14 +5982,10 @@ fn toggle_site_adblock(app: &Rc<BrowserApp>) {
     }
     {
         let mut st = app.state.borrow_mut();
-        if let Some(pos) = st
-            .storage
-            .settings
-            .adblock_whitelist
-            .iter()
-            .position(|h| h.eq_ignore_ascii_case(&host))
-        {
-            st.storage.settings.adblock_whitelist.remove(pos);
+        if adblock::remove_matching_whitelist_entries(
+            &host,
+            &mut st.storage.settings.adblock_whitelist,
+        ) {
             st.set_toast(format!("'{host}' 광고 차단 활성화됨"), "success");
         } else {
             st.storage.settings.adblock_whitelist.push(host.clone());
@@ -6072,14 +6015,10 @@ fn toggle_site_popup_whitelist(app: &Rc<BrowserApp>) {
     }
     {
         let mut st = app.state.borrow_mut();
-        if let Some(pos) = st
-            .storage
-            .settings
-            .popup_whitelist
-            .iter()
-            .position(|h| h.eq_ignore_ascii_case(&host))
-        {
-            st.storage.settings.popup_whitelist.remove(pos);
+        if adblock::remove_matching_whitelist_entries(
+            &host,
+            &mut st.storage.settings.popup_whitelist,
+        ) {
             st.set_toast(format!("'{host}' 팝업 차단으로 변경됨"), "info");
         } else {
             st.storage.settings.popup_whitelist.push(host.clone());
@@ -12733,6 +12672,67 @@ mod detach_repro_tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert!(detached, "never reached detach state");
+            app.finish_close();
+            crate::window::clear_all_windows();
+        }
+        if com {
+            unsafe { CoUninitialize(); }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_no_reduced_motion_and_dark_scheme() {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        {
+            let app = BrowserApp::new(true, "default", false, Some("crbrowser://newtab".into()), None);
+            crate::window::create_windows(&app).expect("create_windows");
+            init_environment(Rc::clone(&app));
+
+            let start = std::time::Instant::now();
+            let mut queried = false;
+            let result_slot: Rc<std::cell::RefCell<Option<String>>> =
+                Rc::new(std::cell::RefCell::new(None));
+            let mut msg = MSG::default();
+            while start.elapsed() < std::time::Duration::from_secs(8) {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if !queried {
+                    let ready_wv = {
+                        let st = app.state.borrow();
+                        st.tabs
+                            .first()
+                            .filter(|t| t.internal_page_ready)
+                            .and_then(|t| t.webview.clone())
+                    };
+                    if let Some(wv) = ready_wv {
+                        queried = true;
+                        let slot = Rc::clone(&result_slot);
+                        let cb = ExecuteScriptCompletedHandler::create(Box::new(move |_, res_json| {
+                            *slot.borrow_mut() = Some(res_json);
+                            Ok(())
+                        }));
+                        let js = w!("[window.matchMedia('(prefers-reduced-motion: reduce)').matches, window.matchMedia('(prefers-reduced-motion: no-preference)').matches, window.matchMedia('(prefers-color-scheme: dark)').matches]");
+                        unsafe {
+                            let _ = wv.ExecuteScript(js, &cb);
+                        }
+                    }
+                }
+                if result_slot.borrow().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let got = result_slot.borrow().clone();
+            assert_eq!(
+                got.as_deref(),
+                Some("[false,true,true]"),
+                "expected prefers-reduced-motion:no-preference & dark color scheme, got {got:?}"
+            );
             app.finish_close();
             crate::window::clear_all_windows();
         }

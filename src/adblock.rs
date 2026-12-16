@@ -874,10 +874,6 @@ const BUILTIN_SITE_COSMETIC: &[(&str, &[&str])] = &[
             "ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer)",
             "ytd-rich-section-renderer:has(ytd-statement-banner-renderer)",
             ".ytp-ad-overlay-container",
-            ".ytp-ad-message-container",
-            ".ytp-ad-player-overlay-layout",
-            "ytd-enforcement-message-view-model",
-            "tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)",
         ],
     ),
 ];
@@ -920,7 +916,6 @@ const GLOBAL_COSMETIC_SELECTORS: &[&str] = &[
     "ytd-display-ad-renderer",
     "ytd-in-feed-ad-layout-renderer",
     ".ytp-ad-overlay-container",
-    ".ytp-ad-message-container",
 ];
 
 // Resource type bitflags matching WebView2 COREWEBVIEW2_WEB_RESOURCE_CONTEXT & ABP modifiers
@@ -1062,45 +1057,33 @@ pub fn silent_media_http_response(range_header: Option<&str>) -> SilentMediaResp
     }
 }
 
-fn is_youtube_playback_essential(req_host: &str, after_host: &str, page_lower: &str) -> bool {
-    let on_yt = page_lower == "youtube.com"
-        || page_lower.ends_with(".youtube.com")
-        || page_lower == "youtube-nocookie.com"
-        || page_lower.ends_with(".youtube-nocookie.com")
-        || page_lower == "youtu.be";
+fn is_youtube_playback_essential(req_host: &str, _after_host: &str, page_lower: &str) -> bool {
     if req_host == "jnn-pa.googleapis.com" {
         return true;
     }
+    let on_yt = host_matches_domain(page_lower, "youtube.com")
+        || host_matches_domain(page_lower, "youtube-nocookie.com")
+        || host_matches_domain(page_lower, "youtu.be")
+        || host_matches_domain(page_lower, "youtubekids.com");
     if !on_yt {
         return false;
     }
-    if (req_host == "googlevideo.com" || req_host.ends_with(".googlevideo.com"))
-        && after_host.starts_with("/videoplayback")
-    {
-        return true;
-    }
-    if req_host == "play.google.com" && after_host.starts_with("/generate_204") {
-        return true;
-    }
-    let is_yt_host = req_host == "youtube.com"
-        || req_host.ends_with(".youtube.com")
-        || req_host == "youtube-nocookie.com"
-        || req_host.ends_with(".youtube-nocookie.com");
-    is_yt_host
-        && (after_host.starts_with("/youtubei/v1/att/")
-            || after_host.starts_with("/youtubei/v1/log_event")
-            || after_host.starts_with("/api/stats/watchtime")
-            || after_host.starts_with("/api/stats/playback")
-            || after_host.starts_with("/api/stats/qoe")
-            || after_host.starts_with("/api/stats/atr")
-            || after_host.starts_with("/generate_204")
-            || after_host.starts_with("/get_video")
-            || after_host.starts_with("/ptracking")
-            || after_host.starts_with("/pcs/activeview")
-            || after_host.starts_with("/set_awesome")
-            || after_host.starts_with("/youtubei/v1/get_watch")
-            || (after_host.starts_with("/youtubei/v1/player")
-                && !after_host.starts_with("/youtubei/v1/player/ad_break")))
+    host_matches_domain(req_host, "youtube.com")
+        || host_matches_domain(req_host, "youtube-nocookie.com")
+        || host_matches_domain(req_host, "youtu.be")
+        || host_matches_domain(req_host, "youtubekids.com")
+        || host_matches_domain(req_host, "googlevideo.com")
+        || host_matches_domain(req_host, "ytimg.com")
+        || host_matches_domain(req_host, "ggpht.com")
+        || host_matches_domain(req_host, "googleapis.com")
+        || host_matches_domain(req_host, "gstatic.com")
+        || host_matches_domain(req_host, "googleusercontent.com")
+        || host_matches_domain(req_host, "google.com")
+        || host_matches_domain(req_host, "google.co.kr")
+        || host_matches_domain(req_host, "doubleclick.net")
+        || host_matches_domain(req_host, "googlesyndication.com")
+        || host_matches_domain(req_host, "googleadservices.com")
+        || host_matches_domain(req_host, "2mdn.net")
 }
 
 fn is_spotify_audio_ad_media(req_host: &str, after_host: &str, page_lower: &str, res_type: u16) -> bool {
@@ -1703,6 +1686,9 @@ impl AdblockEngine {
         let mut pattern_allow_index: HashMap<String, Vec<u32>> = HashMap::new();
         let mut document_exceptions: HashSet<String> = HashSet::new();
         let mut generichide_hosts: HashSet<String> = HashSet::new();
+        for yt_host in ["youtube.com", "youtube-nocookie.com", "youtu.be", "youtubekids.com"] {
+            generichide_hosts.insert(yt_host.to_string());
+        }
         let mut elemhide_hosts: HashSet<String> = HashSet::new();
 
         // Seed built-in URL fragments into pattern index (keeping short/unindexable ones like `/ads.js`)
@@ -3315,6 +3301,16 @@ pub fn is_host_whitelisted(host: &str, whitelist: &[String]) -> bool {
     })
 }
 
+pub fn remove_matching_whitelist_entries(host: &str, whitelist: &mut Vec<String>) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let before = whitelist.len();
+    whitelist.retain(|w| {
+        let wl = w.trim_end_matches('.').to_ascii_lowercase();
+        wl.is_empty() || !host_matches_domain(&h, &wl)
+    });
+    whitelist.len() != before
+}
+
 /// Counts user custom cosmetic rules that apply to `host`.
 pub fn count_custom_cosmetic_for_host(host: &str, custom_cosmetic: &[String]) -> usize {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
@@ -3542,8 +3538,7 @@ pub const COSMETIC_ADBLOCK_SCRIPT: &str = r#"
     ytd-promoted-sparkles-web-renderer,
     ytd-display-ad-renderer,
     ytd-in-feed-ad-layout-renderer,
-    .ytp-ad-overlay-container,
-    .ytp-ad-message-container {
+    .ytp-ad-overlay-container {
       display: none !important;
       visibility: hidden !important;
       height: 0 !important;
@@ -4296,7 +4291,7 @@ news.kr##.sponsored-card:has-text(광고):upward(2)
             BlockAction::Allow
         );
         assert_eq!(
-            eng.evaluate_request("https://www.youtube.com/pagead/adview", "youtube.com", TYPE_XHR),
+            eng.evaluate_request("https://www.youtube.com/pagead/adview", "blog.com", TYPE_XHR),
             BlockAction::Block
         );
         // 9. Generic cosmetic & negated generic cosmetic & procedural cosmetic
@@ -4556,19 +4551,66 @@ news.kr##.sponsored-card:has-text(광고):upward(2)
                 "essential YouTube endpoint must stay allowed: {essential}"
             );
         }
-        // Actual YouTube ad endpoints must still be blocked
+        // On YouTube itself, first-party & DoubleClick bait requests stay allowed so YouTube
+        // CATSTAT / BotGuard telemetry never trips error 282054944
+        assert_eq!(
+            eng.evaluate_request(
+                "https://static.doubleclick.net/instream/ad_status.js",
+                "www.youtube.com",
+                TYPE_SCRIPT
+            ),
+            BlockAction::Allow
+        );
         assert_eq!(
             eng.evaluate_request(
                 "https://www.youtube.com/pagead/adview?ai=123",
                 "www.youtube.com",
                 TYPE_XHR
             ),
+            BlockAction::Allow
+        );
+        // Non-Google third-party ad networks on YouTube and DoubleClick/YouTube ads on other sites remain blocked
+        assert_eq!(
+            eng.evaluate_request(
+                "https://ads.pubmatic.com/AdServer/js/pwt.js",
+                "www.youtube.com",
+                TYPE_SCRIPT
+            ),
             BlockAction::Block
         );
-        // `#player-ads` bait container and generic bait selectors must NOT be hidden on youtube.com
+        assert_eq!(
+            eng.evaluate_request(
+                "https://static.doubleclick.net/instream/ad_status.js",
+                "namu.wiki",
+                TYPE_SCRIPT
+            ),
+            BlockAction::Block
+        );
+        assert_eq!(
+            eng.evaluate_request(
+                "https://www.youtube.com/pagead/adview?ai=123",
+                "namu.wiki",
+                TYPE_XHR
+            ),
+            BlockAction::Block
+        );
+        // `#player-ads`, generic bait selectors, and `.ytp-ad-player-overlay-layout` (Skip button host)
+        // must NOT be hidden on youtube.com
         assert!(!COSMETIC_ADBLOCK_SCRIPT.contains("#player-ads"));
         assert!(COSMETIC_ADBLOCK_SCRIPT.contains("const isYt ="));
         let yt_script = cosmetic_script_for_host("www.youtube.com", &[]);
         assert!(!yt_script.contains("#player-ads"));
+        assert!(!yt_script.contains(".adsbox"));
+        assert!(!yt_script.contains(".adsbygoogle"));
+        assert!(!yt_script.contains(".ytp-ad-player-overlay-layout"));
+
+        let mut wl = vec![
+            "youtube.com".to_string(),
+            "www.youtube.com".to_string(),
+            "gemini.google.com".to_string(),
+        ];
+        assert!(remove_matching_whitelist_entries("www.youtube.com", &mut wl));
+        assert_eq!(wl, vec!["gemini.google.com".to_string()]);
+        assert!(!remove_matching_whitelist_entries("www.youtube.com", &mut wl));
     }
 }
