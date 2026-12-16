@@ -1644,6 +1644,70 @@ impl BrowserApp {
         }
     }
 
+    /// Smoothly resizes the currently open floating popup without stealing focus or re-showing
+    /// when its content height changes (e.g. download cards added/completed).
+    pub fn resize_popup_if_needed(&self, logical_w: i32, logical_h: i32) {
+        let popup_hwnd = self.popup_hwnd.get();
+        if popup_hwnd.0.is_null() {
+            return;
+        }
+        let (cur_l, cur_t, cur_r, cur_b) = self.popup_screen_rect.get();
+        if cur_r <= cur_l {
+            return;
+        }
+        let main_hwnd = self.hwnd.get();
+        let mon = unsafe { MonitorFromWindow(main_hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = GetMonitorInfoW(mon, &mut mi);
+        }
+        let work = mi.rcWork;
+        let pw = self
+            .scale(logical_w)
+            .max(120)
+            .min((work.right - work.left - 16).max(160));
+        let ph = self
+            .scale(logical_h)
+            .max(40)
+            .min((work.bottom - work.top - 16).max(120));
+        let final_x = cur_l.clamp(work.left + 4, (work.right - pw - 4).max(work.left + 4));
+        let final_y = cur_t.clamp(work.top + 4, (work.bottom - ph - 4).max(work.top + 4));
+        if final_x == cur_l && final_y == cur_t && (cur_r - cur_l) == pw && (cur_b - cur_t) == ph {
+            return;
+        }
+        self.popup_screen_rect
+            .set((final_x, final_y, final_x + pw, final_y + ph));
+        if let Some(ctrl) = self.popup_ctrl.borrow().clone() {
+            unsafe {
+                let _ = ctrl.SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: pw,
+                    bottom: ph,
+                });
+            }
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                popup_hwnd,
+                HWND_TOP,
+                final_x,
+                final_y,
+                pw,
+                ph,
+                SWP_NOACTIVATE,
+            );
+        }
+        if let Some(ctrl) = self.popup_ctrl.borrow().clone() {
+            unsafe {
+                let _ = ctrl.NotifyParentWindowPositionChanged();
+            }
+        }
+    }
+
     /// Shows the dedicated floating hover submenu window right next to the 3-dot Main Menu
     /// without moving or resizing `popup_hwnd` (zero flicker, zero cursor coordinate shift).
     pub fn show_submenu(

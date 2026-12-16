@@ -797,7 +797,7 @@ fn direct_download_worker(
             }
         }
 
-        if total > 0 && received != total {
+        if total > 0 && received < total {
             return Err((
                 format!("다운로드가 불완전합니다 ({received}/{total} 바이트)"),
                 false,

@@ -2842,6 +2842,7 @@ fn configure_content_webview(
             // 13. Custom Download Manager (supports custom download folder + ask-where-to-save deferral)
     if let Ok(wv4) = wv.cast::<ICoreWebView2_4>() {
         let host_c = Rc::clone(&host);
+        let wv_dl = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
             let Some((app_c, _tab_id)) = host_c.resolve() else { return Ok(()); };
@@ -2891,7 +2892,7 @@ fn configure_content_webview(
                 }
             }
 
-            register_download_operation(&app_c, &args);
+            register_download_operation(&app_c, &args, Some(wv_dl.clone()));
             Ok(())
         }));
         unsafe {
@@ -4672,8 +4673,10 @@ fn close_native_download_dialog(app: &BrowserApp) {
     }
 }
 
-fn open_downloads_popup_auto(app: &BrowserApp) {
-    close_native_download_dialog(app);
+fn open_downloads_popup_auto(app: &BrowserApp, keep_native_confirm: bool) {
+    if !keep_native_confirm {
+        close_native_download_dialog(app);
+    }
     let (can_show, dls, theme, accent, chrome_h) = {
         let st = app.state.borrow();
         let ok = matches!(
@@ -4693,7 +4696,7 @@ fn open_downloads_popup_auto(app: &BrowserApp) {
     }
     let (cw, _) = app.client_logical_size();
     let pw = 360;
-    let ph = (82 + dls.len() * 90).min(480) as i32;
+    let ph = crate::state::downloads_popup_height_logical(&dls);
     let x = (cw - pw - 12).max(12);
     let y = chrome_h + 6;
     let payload = json!({
@@ -4707,12 +4710,19 @@ fn open_downloads_popup_auto(app: &BrowserApp) {
     }
 }
 
-fn open_native_download_dialog(app: &BrowserApp) {
+fn open_native_download_dialog(app: &BrowserApp, dl_id: Option<&str>) {
+    // Prefer a currently visible content WebView so the native Keep/Discard dialog renders on-screen,
+    // falling back to the download's origin WebView or any live WebView in the profile.
     let wv_opt = {
         let st = app.state.borrow();
         st.focused_tab_id()
             .and_then(|id| st.tab_by_id(id))
             .and_then(|t| t.webview.clone())
+            .or_else(|| {
+                dl_id
+                    .and_then(|id| st.active_downloads.get(id))
+                    .and_then(|tr| tr.origin_wv.clone())
+            })
     }
     .or_else(|| any_content_webview(app));
     if let Some(wv) = wv_opt {
@@ -4826,19 +4836,19 @@ fn sync_dl_operation_state(
                     tr.last_sample_at = now;
                 }
 
-                // Chromium marks `blob:` / unverified executables as `DANGEROUS_FILE` and holds
-                // them at 100% `IN_PROGRESS` awaiting native "Keep" validation. Detect that stall
-                // after 1.5s and surface WebView2's native confirm dialog automatically once.
-                if tot_u > 0 && rec_u >= tot_u {
+                // Chromium marks `blob:` / `.jar` / unverified executables as `DANGEROUS_FILE` and holds
+                // them at exact 100% `IN_PROGRESS` with zero byte movement awaiting native "Keep" validation.
+                // Never trigger when `rec_u > tot_u` (compressed/gzipped streams still actively growing!).
+                if tot_u > 0 && rec_u == tot_u && now.saturating_sub(tr.last_progress_at) >= 1500 {
                     let since = *tr.full_since.get_or_insert(now);
-                    if now.saturating_sub(since) >= 1500 {
+                    if now.saturating_sub(since) >= 300 {
                         mark_needs_confirm = true;
                         if !tr.confirm_prompted {
                             tr.confirm_prompted = true;
                             open_confirm_dialog = true;
                         }
                     }
-                } else {
+                } else if tot_u == 0 || rec_u != tot_u {
                     tr.full_since = None;
                     clear_needs_confirm = true;
                 }
@@ -4864,7 +4874,11 @@ fn sync_dl_operation_state(
             let prev_spd = d.speed_bps;
 
             d.received_bytes = rec_u;
-            if tot_u > 0 {
+            if new_state == "in_progress" && tot_u > 0 && rec_u > tot_u {
+                // Compressed/chunked response where uncompressed BytesReceived exceeds compressed Content-Length:
+                // switch to unknown-total streaming mode so progress never freezes at fake 100%.
+                d.total_bytes = 0;
+            } else if tot_u > 0 {
                 d.total_bytes = tot_u;
             }
             if !op_path.is_empty() && d.save_path != op_path {
@@ -4966,8 +4980,10 @@ fn sync_dl_operation_state(
         broadcast_internal_pages(app_s);
         refresh_downloads_popup_if_open(app_s);
     }
-    if open_confirm_dialog || open_blocked_popup {
-        open_downloads_popup_auto(app_s);
+    if open_confirm_dialog {
+        open_downloads_popup_auto(app_s, true);
+    } else if open_blocked_popup {
+        open_downloads_popup_auto(app_s, false);
     }
     if let Some((fname, spath, tbytes)) = completed_info {
         close_native_download_dialog(app_s);
@@ -5006,6 +5022,7 @@ pub fn poll_active_downloads(app: &Rc<BrowserApp>) {
 fn register_download_operation(
     app: &Rc<BrowserApp>,
     args: &ICoreWebView2DownloadStartingEventArgs,
+    origin_wv: Option<ICoreWebView2>,
 ) {
     let Ok(op) = (unsafe { args.DownloadOperation() }) else {
         return;
@@ -5058,6 +5075,7 @@ fn register_download_operation(
             dl_id.clone(),
             ActiveDownloadTracker {
                 op: op.clone(),
+                origin_wv,
                 last_sample_bytes: init_rec_u,
                 last_sample_at: now,
                 last_progress_at: now,
@@ -6758,11 +6776,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
                     st.storage.settings.accent_color.clone(),
                 )
             };
-            let h = if dls.is_empty() {
-                170
-            } else {
-                (82 + dls.len() * 90).min(480) as i32
-            };
+            let h = crate::state::downloads_popup_height_logical(&dls);
             let payload = json!({ "kind": "downloads", "downloads": dls, "theme": theme, "accent": accent });
             if let Ok(s) = serde_json::to_string(&payload) {
                 app.show_popup(PopupKind::Downloads, x - 330, y, 360, h, false, &s);
@@ -7709,8 +7723,9 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             }
         }
         "download_confirm_dialog" => {
+            let id = v["id"].as_str().map(str::to_string);
             app.hide_popup();
-            open_native_download_dialog(app);
+            open_native_download_dialog(app, id.as_deref());
         }
         "download_direct" => {
             if let Some(id) = v["id"].as_str() {
@@ -7847,6 +7862,11 @@ fn start_direct_download_by_id(app: &Rc<BrowserApp>, id: &str) {
         }
     };
     let target_path = unique_download_path(&dest_dir, &safe_name);
+    let final_display_name = target_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| safe_name.clone());
 
     let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (old_op, old_direct) = {
@@ -7856,6 +7876,7 @@ fn start_direct_download_by_id(app: &Rc<BrowserApp>, id: &str) {
             .direct_downloads
             .insert(id.to_string(), std::sync::Arc::clone(&cancel_flag));
         if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
+            d.filename = final_display_name.clone();
             d.save_path = target_path.to_string_lossy().to_string();
             d.state = "in_progress".to_string();
             d.paused = false;
@@ -7863,11 +7884,11 @@ fn start_direct_download_by_id(app: &Rc<BrowserApp>, id: &str) {
             d.security_blocked = false;
             d.direct_mode = true;
             d.received_bytes = 0;
-            d.total_bytes = 0;
+            // Preserve previously known total_bytes until WinHTTP response headers arrive
             d.speed_bps = 0;
             d.started_at = now_millis();
         }
-        st.set_toast(format!("직접 다운로드 시작: {safe_name}"), "info");
+        st.set_toast(format!("직접 다운로드 시작: {final_display_name}"), "info");
         st.storage.save_downloads();
         (old_op, old_direct)
     };
@@ -7966,10 +7987,16 @@ pub fn handle_direct_download_event(
                         false
                     } else {
                         d.received_bytes = received;
-                        if total > 0 {
+                        if total > 0 && received > total {
+                            d.total_bytes = 0;
+                        } else if total > 0 {
                             d.total_bytes = total;
                         }
-                        d.speed_bps = speed_bps;
+                        d.speed_bps = if speed_bps == 0 || d.speed_bps == 0 {
+                            speed_bps
+                        } else {
+                            (d.speed_bps * 2 + speed_bps) / 3
+                        };
                         true
                     }
                 } else {
@@ -8434,7 +8461,8 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             }
         }
         "download_confirm_dialog" => {
-            open_native_download_dialog(app);
+            let id = v["id"].as_str();
+            open_native_download_dialog(app, id);
         }
         "download_direct" => {
             if let Some(id) = v["id"].as_str() {
@@ -8449,6 +8477,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             }
             push_ui_state(app);
             broadcast_internal_pages(app);
+            refresh_downloads_popup_if_open(app);
         }
         "update_settings" => {
             let (need_layout, need_vtabs, theme_changed, autofill_changed, adblock_changed) = {
@@ -10040,7 +10069,7 @@ pub fn handle_deferred_action(app: &Rc<BrowserApp>, action: DeferredAction) {
                 unsafe {
                     let _ = args.SetResultFilePath(PCWSTR(w_path.as_ptr()));
                 }
-                register_download_operation(app, &args);
+                register_download_operation(app, &args, None);
             } else {
                 unsafe {
                     let _ = args.SetCancel(true);
@@ -11505,6 +11534,7 @@ fn refresh_downloads_popup_if_open(app: &BrowserApp) {
             st.storage.settings.accent_color.clone(),
         )
     };
+    app.resize_popup_if_needed(360, crate::state::downloads_popup_height_logical(&dls));
     let payload = json!({
         "kind": "downloads",
         "downloads": dls,
@@ -11566,10 +11596,20 @@ fn resume_download(app: &Rc<BrowserApp>, id: &str) {
             .iter()
             .find(|d| d.id == id)
             .map(|d| d.url.clone())
-            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+            .filter(|u| crate::storage::is_http_or_https_url(u));
         if let Some(url) = retry_url {
-            app.hide_popup();
-            create_tab(app, &url, "다운로드", false, false, false);
+            if updater::is_safe_direct_download_url(&url) {
+                start_direct_download_by_id(app, id);
+            } else {
+                app.hide_popup();
+                create_tab(app, &url, "다운로드", false, true, false);
+            }
+        } else {
+            app.state.borrow_mut().set_toast(
+                "임시(blob:) 다운로드는 원본 페이지에서 다시 받아 주세요",
+                "warn",
+            );
+            push_ui_state(app);
         }
     }
 }

@@ -1061,7 +1061,7 @@ function fmtDlEtaPage(rem, bps) {
 }
 
 function fmtDlPageMeta(d) {
-  const hasTot = d.total_bytes > 0;
+  const hasTot = d.total_bytes > 0 && (d.state === 'completed' || d.received_bytes <= d.total_bytes);
   const isFull = hasTot && d.received_bytes >= d.total_bytes;
   const pct = hasTot
     ? (d.state === 'completed' || isFull ? 100 : Math.min(99, Math.floor((d.received_bytes / d.total_bytes) * 100)))
@@ -1072,9 +1072,9 @@ function fmtDlPageMeta(d) {
   if (d.state === 'completed') stText = '완료됨';
   else if (d.state === 'cancelled') stText = '취소됨';
   else if (d.state === 'in_progress') {
-    if (d.needs_confirm) stText = '보안 확인 대기';
+    if (d.needs_confirm) stText = '보안 확인 필요 (100% 수신됨)';
     else if (d.paused) stText = pct !== null ? `${pct}% · 일시정지됨` : '일시정지됨';
-    else if (isFull && !d.direct_mode) stText = '마무리 중...';
+    else if (isFull && !d.direct_mode && d.speed_bps === 0) stText = '마무리 중...';
     else if (pct !== null) {
       const extra = [spd, eta].filter(Boolean).join(' · ');
       const prefix = d.direct_mode ? '직접 받기 ' : '';
@@ -1166,9 +1166,13 @@ function renderDownloads() {
         b1.onclick = () => post('download_cancel', { id: d.id });
         acts.append(b1);
       } else if (d.needs_confirm) {
+        const bc = document.createElement('button');
+        bc.className = 'btn btn-primary'; bc.textContent = '유지 확인';
+        bc.onclick = () => post('download_confirm_dialog', { id: d.id });
+        acts.append(bc);
         if (canDirect) {
           const bd = document.createElement('button');
-          bd.className = 'btn btn-primary'; bd.textContent = '직접 받기';
+          bd.className = 'btn btn-ghost'; bd.textContent = '직접 받기';
           bd.onclick = () => post('download_direct', { id: d.id });
           acts.append(bd);
         }
@@ -1206,6 +1210,11 @@ function renderDownloads() {
           acts.append(bd);
         }
       }
+    } else if (d.state === 'cancelled' && canDirect) {
+      const br = document.createElement('button');
+      br.className = 'btn btn-ghost'; br.textContent = '다시 시도';
+      br.onclick = () => post('download_resume', { id: d.id });
+      acts.append(br);
     }
     cont.appendChild(r);
   }
@@ -2445,7 +2454,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.11.3 (최신 · 특정 탭 멈춤 및 새로고침 무반응 버그 근본 수정)</h2>
+        <h2>v2.11.4 (최신 · 다운로드 진행률 고착·보안 확인(유지) 누락·다시 시도 및 팝업 표시 오류 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>100% 보안 확인 대기(<code>.jar</code>/<code>.exe</code>/<code>blob:</code>) 고착 및 유지 버튼 복원</b>: 100% 수신 후 보안 확인 대기 시 네이티브 유지 확인 창을 강제로 닫아버리던 버그를 고치고, 팝업과 <code>crbrowser://downloads</code>에 <b>유지 확인</b> 버튼을 추가해 재다운로드 없이 즉시 저장 완료 가능<br>
+          • <b>압축 전송 가짜 100% 고착 및 툴바 진행률 왜곡 해결</b>: 압축 응답으로 <code>received_bytes &gt; total_bytes</code>가 될 때 중간에 <code>100% · 마무리 중...</code> 및 <code>보안 확인 대기</code>로 오판정되어 용량·속도가 멈추던 버그와 일시정지 항목으로 인한 툴바 진행률 왜곡 수정<br>
+          • <b>인플레이스 다시 시도 &amp; 다운로드 팝업 자동 높이 동기화</b>: <b>다시 시도</b> 클릭 시 작동하지 않는 백그라운드 유령 탭만 생기던 버그를 기존 카드 인플레이스 재다운로드로 수정(취소된 항목에도 다시 시도 추가)하고, 팝업이 열려 있는 동안 항목 추가·완료 시 창 높이를 실시간으로 맞춰 하단 잘림 해결
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.11.3 (특정 탭 멈춤 및 새로고침 무반응 버그 근본 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>유튜브 전역 프로토타입 Proxy 멈춤 원천 제거</b>: V8 성능 저하와 재귀 멈춤을 유발하던 <code>Array.prototype.push</code>·<code>Map.prototype.has</code>·<code>Node.prototype.appendChild</code> 전역 Proxy 및 과도한 <code>MutationObserver</code>를 제거하고 경량 1초 주기 복구 루프로 전환<br>
           • <b>새로고침 먹통(Stop 루프) 및 CDP Fetch 정체 해결</b>: <code>tab.loading</code>이 <code>true</code>로 굳어 <code>F5</code>/<code>Ctrl+R</code>/새로고침이 <code>Stop()</code>만 반복하던 버그를 수정(단축키는 항상 강제 새로고침, 중지 클릭 시 즉시 <code>loading=false</code> 해제)하고, 새로고침 시 정체된 CDP <code>Fetch</code> 세션을 자동 초기화하며 <code>requestId</code> 파싱 폴백을 JSON 기반으로 보강<br>

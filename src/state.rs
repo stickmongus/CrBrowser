@@ -216,12 +216,27 @@ pub struct ToastDto {
 
 pub struct ActiveDownloadTracker {
     pub op: ICoreWebView2DownloadOperation,
+    pub origin_wv: Option<ICoreWebView2>,
     pub last_sample_bytes: u64,
     pub last_sample_at: u64,
     pub last_progress_at: u64,
     pub last_bcast_at: u64,
     pub full_since: Option<u64>,
     pub confirm_prompted: bool,
+}
+
+/// Computes an accurate logical height for the floating Downloads popup so progress bars
+/// and action buttons are never clipped at the bottom.
+pub fn downloads_popup_height_logical(dls: &[DownloadRecord]) -> i32 {
+    if dls.is_empty() {
+        170
+    } else {
+        let cards_h: i32 = dls
+            .iter()
+            .map(|d| if d.state == "in_progress" { 108 } else { 94 })
+            .sum();
+        (76 + cards_h).clamp(184, 520)
+    }
 }
 
 pub struct BrowserState {
@@ -866,14 +881,24 @@ impl BrowserState {
 
         let active_downloads_count = self.in_progress_downloads_count();
         let download_progress_pct = if active_downloads_count > 0 {
+            let has_running = self
+                .storage
+                .downloads
+                .iter()
+                .any(|d| d.state == "in_progress" && !d.paused);
             let (rec, tot) = self
                 .storage
                 .downloads
                 .iter()
-                .filter(|d| d.state == "in_progress" && d.total_bytes > 0)
+                .filter(|d| {
+                    d.state == "in_progress"
+                        && (!has_running || !d.paused)
+                        && d.total_bytes > 0
+                        && d.received_bytes <= d.total_bytes
+                })
                 .fold((0u64, 0u64), |(r, t), d| {
                     (
-                        r.saturating_add(d.received_bytes.min(d.total_bytes)),
+                        r.saturating_add(d.received_bytes),
                         t.saturating_add(d.total_bytes),
                     )
                 });
@@ -1061,5 +1086,61 @@ mod tests {
             "transferring a tab without a controller must clear stale webview_creating flag"
         );
         assert_eq!(src.left_tab_id, Some(a));
+    }
+
+    #[test]
+    fn download_progress_handles_paused_and_compressed_overflow() {
+        let mut st = BrowserState::new(true, "default", false);
+        st.storage.downloads = vec![
+            DownloadRecord {
+                id: "1".into(),
+                filename: "active.bin".into(),
+                url: "https://example.com/a".into(),
+                save_path: String::new(),
+                total_bytes: 100,
+                received_bytes: 25,
+                state: "in_progress".into(),
+                started_at: 1,
+                speed_bps: 10,
+                paused: false,
+                needs_confirm: false,
+                security_blocked: false,
+                direct_mode: false,
+            },
+            DownloadRecord {
+                id: "2".into(),
+                filename: "paused.bin".into(),
+                url: "https://example.com/b".into(),
+                save_path: String::new(),
+                total_bytes: 100,
+                received_bytes: 90,
+                state: "in_progress".into(),
+                started_at: 1,
+                speed_bps: 0,
+                paused: true,
+                needs_confirm: false,
+                security_blocked: false,
+                direct_mode: false,
+            },
+            DownloadRecord {
+                id: "3".into(),
+                filename: "gzip.bin".into(),
+                url: "https://example.com/c".into(),
+                save_path: String::new(),
+                total_bytes: 50,
+                received_bytes: 120,
+                state: "in_progress".into(),
+                started_at: 1,
+                speed_bps: 20,
+                paused: false,
+                needs_confirm: false,
+                security_blocked: false,
+                direct_mode: false,
+            },
+        ];
+        let snap = st.ui_snapshot();
+        // Paused item (90%) and compressed overflow item (120 > 50) must not skew active 25/100 = 25%
+        assert_eq!(snap.download_progress_pct, Some(25));
+        assert!(downloads_popup_height_logical(&st.storage.downloads) >= 350);
     }
 }
