@@ -2454,7 +2454,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.11.4 (최신 · 다운로드 진행률 고착·보안 확인(유지) 누락·다시 시도 및 팝업 표시 오류 수정)</h2>
+        <h2>v2.11.5 (최신 · 멀티바이트 URL 패닉 차단·사이드 패널/멀티 창 실시간 동기화·HTML5 전체화면 보호)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>한글/유니코드 URL 바이트 슬라이싱 패닉 원천 차단</b>: WebView2 네비게이션·소스·메시지 검사 4곳의 바이트 경계 슬라이싱(<code>[..5]</code>/<code>[..14]</code>)을 안전한 <code>str::get</code>으로 교체해 비ASCII URL 진입 시 크래시 방지<br>
+          • <b>우측 사이드 패널 &amp; 멀티 창 실시간 동기화</b>: 사이드 패널이 열려 있을 때 포커스 빼앗김이나 작성 중인 메모 손실 없이 현재 탭 링크·북마크·방문 기록·스크랩을 실시간 갱신(기록 탭 휠 클릭 새 탭 열기 추가)하며, 같은 프로필의 여러 창 간 북마크·설정·메모·스크랩·워크스페이스가 구버전 메모리로 덮어써지던 데이터 유실 해결<br>
+          • <b>HTML5 영상 전체화면 전환 보호 및 세부 보강</b>: 영상 전체화면 중 새 탭(<code>Ctrl+T</code>)·다른 탭으로 전환 시에만 주소창이 복원되도록 구분(<code>F11</code> 전체화면은 그대로 유지)하고, 탭 재생성 시 사용자 배율(<code>zoom</code>) 보존 및 다운로드 취소 시 백그라운드 폴링 타이머 즉시 해제
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.11.4 (다운로드 진행률 고착·보안 확인(유지) 누락·다시 시도 및 팝업 표시 오류 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>100% 보안 확인 대기(<code>.jar</code>/<code>.exe</code>/<code>blob:</code>) 고착 및 유지 버튼 복원</b>: 100% 수신 후 보안 확인 대기 시 네이티브 유지 확인 창을 강제로 닫아버리던 버그를 고치고, 팝업과 <code>crbrowser://downloads</code>에 <b>유지 확인</b> 버튼을 추가해 재다운로드 없이 즉시 저장 완료 가능<br>
           • <b>압축 전송 가짜 100% 고착 및 툴바 진행률 왜곡 해결</b>: 압축 응답으로 <code>received_bytes &gt; total_bytes</code>가 될 때 중간에 <code>100% · 마무리 중...</code> 및 <code>보안 확인 대기</code>로 오판정되어 용량·속도가 멈추던 버그와 일시정지 항목으로 인한 툴바 진행률 왜곡 수정<br>

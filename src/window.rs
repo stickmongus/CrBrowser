@@ -706,18 +706,31 @@ pub fn open_window_count() -> usize {
     OPEN_WINDOWS.with(|list| list.borrow().len())
 }
 
+/// Returns all other non-closing in-process windows sharing the same profile and incognito mode.
+pub fn other_open_windows_same_profile(
+    exclude_hwnd: HWND,
+    incognito: bool,
+    profile_id: &str,
+) -> Vec<Rc<BrowserApp>> {
+    OPEN_WINDOWS.with(|list| {
+        list.borrow()
+            .iter()
+            .filter(|w| {
+                w.hwnd.get() != exclude_hwnd
+                    && !w.closing.get()
+                    && {
+                        let st = w.state.borrow();
+                        st.storage.incognito == incognito && st.storage.profile_id == profile_id
+                    }
+            })
+            .cloned()
+            .collect()
+    })
+}
+
 /// Returns true if another non-closing in-process window exists for the same profile/mode.
 pub fn has_other_open_windows(exclude_hwnd: HWND, incognito: bool, profile_id: &str) -> bool {
-    OPEN_WINDOWS.with(|list| {
-        list.borrow().iter().any(|w| {
-            w.hwnd.get() != exclude_hwnd
-                && !w.closing.get()
-                && {
-                    let st = w.state.borrow();
-                    st.storage.incognito == incognito && st.storage.profile_id == profile_id
-                }
-        })
-    })
+    !other_open_windows_same_profile(exclude_hwnd, incognito, profile_id).is_empty()
 }
 
 /// Posts `DeferredAction::CloseWindow` to every open non-closing window in this process.
@@ -1489,6 +1502,7 @@ impl BrowserApp {
             let mut st = self.state.borrow_mut();
             st.fullscreen = !st.fullscreen;
             if !st.fullscreen {
+                st.html5_fullscreen = false;
                 st.set_toast("전체 화면 종료됨", "info");
             }
             st.fullscreen
@@ -4028,5 +4042,18 @@ mod tests {
         b.closing.set(true);
         assert!(!has_other_open_windows(a.hwnd.get(), false, "default"));
         clear_all_windows();
+    }
+
+    #[test]
+    fn utf8_prefix_checks_never_panic_on_multibyte_urls() {
+        for s in ["가나다라마바사", "a한글테스트문자열입니다", "data:text/html;charset=utf-8,안녕"] {
+            let _ = s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"));
+            let _ = s
+                .get(..14)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:text/html"));
+        }
+        assert!("DATA:text/html,hi"
+            .get(..14)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:text/html")));
     }
 }

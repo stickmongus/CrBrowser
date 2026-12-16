@@ -1475,6 +1475,9 @@ pub fn create_tab(
     activate: bool,
     in_right_split: bool,
 ) -> u64 {
+    if activate || in_right_split {
+        exit_html5_fullscreen_if_active(app);
+    }
     let normalized_url = pages::to_display_url(url);
     let tab_id = {
         let mut st = app.state.borrow_mut();
@@ -1619,7 +1622,7 @@ fn ensure_tab_webview_with_popup(
                     tab.webview_creating = false;
                     tab.last_active_ms = now_millis();
                     (
-                        Some((tab.url.clone(), tab.muted, tab.mobile_view)),
+                        Some((tab.url.clone(), tab.muted, tab.mobile_view, tab.zoom)),
                         old_ctrl.map(|c| (c, old_wv)),
                     )
                 } else {
@@ -1629,7 +1632,7 @@ fn ensure_tab_webview_with_popup(
             if let Some((old_ctrl, old_wv)) = replaced_ctrl {
                 app_clone.defer_close_webview(old_ctrl, old_wv);
             }
-            let Some((initial_url, muted, mobile)) = tab_init else {
+            let Some((initial_url, muted, mobile, init_zoom)) = tab_init else {
                 if let Some((_, deferral)) = popup_opt {
                     unsafe {
                         let _ = deferral.Complete();
@@ -1642,6 +1645,11 @@ fn ensure_tab_webview_with_popup(
             let is_init_internal = pages::is_internal_url(&initial_url);
             apply_content_color_scheme(&app_clone, &ctrl, &wv, is_init_internal);
             configure_content_webview(&app_clone, tab_id, host_ref, &ctrl, &wv, muted, mobile);
+            if (init_zoom - 1.0).abs() > 0.005 {
+                unsafe {
+                    let _ = ctrl.SetZoomFactor(init_zoom.clamp(0.25, 3.0));
+                }
+            }
 
             if let Some((nw_args, deferral)) = popup_opt {
                 // Attach new WebView directly so OAuth / payment / auth popups keep window.opener & postMessage!
@@ -2057,7 +2065,7 @@ fn configure_content_webview(
                 }
             }
             let is_about_blank = uri.eq_ignore_ascii_case("about:blank");
-            let is_data_uri = uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:");
+            let is_data_uri = uri.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"));
             let mut restore_internal_url: Option<String> = None;
             let (next_internal, effective_url) = {
                 let mut st = app_c.state.borrow_mut();
@@ -2306,7 +2314,7 @@ fn configure_content_webview(
             };
 
             let is_about_blank = src.eq_ignore_ascii_case("about:blank");
-            let is_data_uri = src.len() >= 5 && src[..5].eq_ignore_ascii_case("data:");
+            let is_data_uri = src.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"));
             let display_url = pages::to_display_url(&src);
             let mut show_err_html = None;
             let mut https_fallback_url = None;
@@ -2450,7 +2458,7 @@ fn configure_content_webview(
                     String::new()
                 }
             };
-            let is_data_src = src.len() >= 5 && src[..5].eq_ignore_ascii_case("data:");
+            let is_data_src = src.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"));
             if !src.is_empty() && !src.eq_ignore_ascii_case("about:blank") {
                 let display = pages::to_display_url(&src);
                 let mut updated = false;
@@ -2712,11 +2720,12 @@ fn configure_content_webview(
         let mut token = EventRegistrationToken::default();
         let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |_, _| {
             let Some((app_c, tab_id)) = host_c.resolve() else { return Ok(()); };
-            let (is_visible, currently_fs) = {
+            let (is_visible, currently_fs, was_html5_fs) = {
                 let st = app_c.state.borrow();
                 (
                     st.left_tab_id == Some(tab_id) || st.right_tab_id == Some(tab_id),
                     st.fullscreen,
+                    st.html5_fullscreen,
                 )
             };
             if !is_visible {
@@ -2726,7 +2735,10 @@ fn configure_content_webview(
             unsafe {
                 let _ = wv_c.ContainsFullScreenElement(&mut fs);
             }
-            if fs.as_bool() != currently_fs {
+            if fs.as_bool() && !currently_fs {
+                app_c.state.borrow_mut().html5_fullscreen = true;
+                app_c.toggle_fullscreen();
+            } else if !fs.as_bool() && currently_fs && was_html5_fs {
                 app_c.toggle_fullscreen();
             }
             Ok(())
@@ -3235,8 +3247,9 @@ fn configure_content_webview(
                     .map(|t| pages::is_internal_url(&t.url))
                     .unwrap_or(false);
                 let token_ok = v["__cr_token"].as_str() == Some(internal_bridge_token());
-                let src_is_data_html =
-                    src.len() >= 14 && src[..14].eq_ignore_ascii_case("data:text/html");
+                let src_is_data_html = src
+                    .get(..14)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:text/html"));
                 let src_ok = src.eq_ignore_ascii_case("about:blank")
                     || src_is_data_html
                     || pages::is_internal_url(&src);
@@ -4002,6 +4015,10 @@ pub fn flush_ui_state_now(app: &BrowserApp) {
             }
         }
     }
+    // Keep docked Side Panel context (current tab URL/title, bookmarks, history, scraps) live without stealing focus
+    if app.state.borrow().side_panel_open {
+        push_side_panel_context(app);
+    }
 }
 
 fn build_internal_page_data_json(app: &BrowserApp, display_url: &str) -> Option<String> {
@@ -4135,7 +4152,7 @@ fn push_internal_page_data(app: &BrowserApp, wv: &ICoreWebView2, display_url: &s
     }
 }
 
-fn broadcast_internal_pages(app: &BrowserApp) {
+fn broadcast_internal_pages_local(app: &BrowserApp) {
     let targets: Vec<(ICoreWebView2, String)> = {
         let st = app.state.borrow();
         st.tabs
@@ -4150,6 +4167,97 @@ fn broadcast_internal_pages(app: &BrowserApp) {
     for (wv, url) in targets {
         push_internal_page_data(app, &wv, &url);
     }
+}
+
+/// Keeps other open in-process windows of the same profile synchronized with shared storage
+/// (settings, bookmarks, history, speed_dial, userscripts, quick_note, scraps, workspaces)
+/// so editing in one window never gets overwritten by stale memory in another window.
+fn sync_shared_profile_to_sibling_windows(app: &BrowserApp) {
+    let (incog, prof) = {
+        let st = app.state.borrow();
+        (st.storage.incognito, st.storage.profile_id.clone())
+    };
+    let siblings =
+        crate::window::other_open_windows_same_profile(app.hwnd.get(), incog, &prof);
+    if siblings.is_empty() {
+        return;
+    }
+    let (settings, bookmarks, history, speed_dial, userscripts, quick_note, scraps, workspaces) = {
+        let st = app.state.borrow();
+        (
+            st.storage.settings.clone(),
+            st.storage.bookmarks.clone(),
+            st.storage.history.clone(),
+            st.storage.speed_dial.clone(),
+            st.storage.userscripts.clone(),
+            st.storage.quick_note.clone(),
+            st.storage.scraps.clone(),
+            st.storage.workspaces.clone(),
+        )
+    };
+    for sib in siblings {
+        let (theme_changed, layout_changed, need_vtabs) = {
+            let mut sst = sib.state.borrow_mut();
+            let prev = &sst.storage.settings;
+            let t_chg = prev.theme != settings.theme
+                || prev.accent_color != settings.accent_color
+                || prev.force_dark_web != settings.force_dark_web;
+            let l_chg = prev.show_bookmark_bar != settings.show_bookmark_bar
+                || prev.vertical_tabs != settings.vertical_tabs
+                || prev.vertical_tabs_collapsed != settings.vertical_tabs_collapsed;
+            let vt = settings.vertical_tabs && !sst.app_mode;
+            sst.storage.settings = settings.clone();
+            sst.storage.bookmarks = bookmarks.clone();
+            sst.storage.history = history.clone();
+            sst.storage.speed_dial = speed_dial.clone();
+            sst.storage.userscripts = userscripts.clone();
+            sst.storage.quick_note = quick_note.clone();
+            sst.storage.scraps = scraps.clone();
+            sst.storage.workspaces = workspaces.clone();
+            (t_chg, l_chg, vt)
+        };
+        if need_vtabs {
+            ensure_vtabs_webview(&sib);
+        }
+        if theme_changed {
+            apply_theme_to_all_webviews(&sib);
+        }
+        if layout_changed {
+            sib.layout_webviews();
+        }
+        push_ui_state(&sib);
+        broadcast_internal_pages_local(&sib);
+    }
+}
+
+fn broadcast_internal_pages(app: &BrowserApp) {
+    broadcast_internal_pages_local(app);
+    sync_shared_profile_to_sibling_windows(app);
+}
+
+/// Exits fullscreen automatically ONLY if fullscreen was entered via an HTML5 video element
+/// (`ContainsFullScreenElement`), leaving user-initiated `F11` browser fullscreen untouched.
+fn exit_html5_fullscreen_if_active(app: &BrowserApp) {
+    let wvs_to_exit: Vec<ICoreWebView2> = {
+        let st = app.state.borrow();
+        if !st.fullscreen || !st.html5_fullscreen {
+            return;
+        }
+        [st.left_tab_id, st.right_tab_id]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| st.tab_by_id(id).and_then(|t| t.webview.clone()))
+            .collect()
+    };
+    for wv in wvs_to_exit {
+        unsafe {
+            let _ = wv.ExecuteScript(
+                w!("if(document.fullscreenElement){document.exitFullscreen().catch(()=>{});}"),
+                None,
+            );
+        }
+    }
+    app.toggle_fullscreen();
 }
 
 fn focus_omnibox(app: &BrowserApp) {
@@ -4190,6 +4298,9 @@ pub fn focus_active_content_or_chrome(app: &BrowserApp) {
 pub fn activate_tab(app: &Rc<BrowserApp>, tab_id: u64) {
     app.hide_popup();
     let prev_focused = app.state.borrow().focused_tab_id();
+    if prev_focused != Some(tab_id) {
+        exit_html5_fullscreen_if_active(app);
+    }
     {
         let mut st = app.state.borrow_mut();
         if st.tab_by_id(tab_id).is_none() {
@@ -7075,6 +7186,7 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 }
                 push_ui_state(app);
                 refresh_side_panel_if_open(app, "scraps");
+                sync_shared_profile_to_sibling_windows(app);
             }
         }
         "popup_edit_bookmark" => {
@@ -7171,10 +7283,13 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
         }
         "save_quick_note" => {
             if let Some(content) = v["content"].as_str() {
-                let mut st = app.state.borrow_mut();
-                st.storage.quick_note.content = content.to_string();
-                st.storage.quick_note.updated_at = now_millis();
-                st.storage.save_quick_note();
+                {
+                    let mut st = app.state.borrow_mut();
+                    st.storage.quick_note.content = content.to_string();
+                    st.storage.quick_note.updated_at = now_millis();
+                    st.storage.save_quick_note();
+                }
+                sync_shared_profile_to_sibling_windows(app);
             }
         }
         "side_open_url" => {
@@ -8081,7 +8196,7 @@ pub fn handle_direct_download_event(
 }
 
 fn cancel_download(app: &Rc<BrowserApp>, id: &str) {
-    let (op, direct_flag) = {
+    let (op, direct_flag, has_active) = {
         let mut st = app.state.borrow_mut();
         if let Some(d) = st.storage.downloads.iter_mut().find(|d| d.id == id) {
             d.state = "cancelled".to_string();
@@ -8091,11 +8206,21 @@ fn cancel_download(app: &Rc<BrowserApp>, id: &str) {
             d.speed_bps = 0;
         }
         st.storage.save_downloads();
-        (
-            st.active_downloads.remove(id).map(|t| t.op),
-            st.direct_downloads.remove(id),
-        )
+        let removed_op = st.active_downloads.remove(id).map(|t| t.op);
+        let removed_direct = st.direct_downloads.remove(id);
+        (removed_op, removed_direct, !st.active_downloads.is_empty())
     };
+    if !has_active {
+        let hwnd = app.hwnd.get();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    hwnd,
+                    crate::window::TIMER_DL_POLL,
+                );
+            }
+        }
+    }
     if let Some(flag) = direct_flag {
         flag.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -9237,6 +9362,35 @@ fn build_side_panel_payload(app: &BrowserApp, initial_tab: &str) -> Value {
         "theme": st.storage.settings.theme,
         "accent": st.storage.settings.accent_color,
     })
+}
+
+fn push_side_panel_context(app: &BrowserApp) {
+    let Some(wv) = app.sidepanel_wv.borrow().clone() else {
+        return;
+    };
+    let payload = {
+        let st = app.state.borrow();
+        let (active_url, active_title) = st
+            .focused_tab()
+            .map(|t| (t.url.clone(), t.title.clone()))
+            .unwrap_or_default();
+        let hist: Vec<_> = st.storage.history.iter().take(40).cloned().collect();
+        json!({
+            "kind": "side_panel_context",
+            "note": st.storage.quick_note.content,
+            "scraps": st.storage.scraps,
+            "bookmarks": st.storage.bookmarks,
+            "history": hist,
+            "active_url": active_url,
+            "active_title": active_title,
+        })
+    };
+    if let Ok(s) = serde_json::to_string(&payload) {
+        let w = to_wide(&s);
+        unsafe {
+            let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
+        }
+    }
 }
 
 fn refresh_side_panel_if_open(app: &BrowserApp, tab: &str) {
@@ -10420,6 +10574,7 @@ fn start_clip_current_page(app: &Rc<BrowserApp>, tab_id: u64, tag: String) {
         }
         push_ui_state(&app_c);
         refresh_side_panel_if_open(&app_c, "scraps");
+        sync_shared_profile_to_sibling_windows(&app_c);
         Ok(())
     }));
     unsafe {
