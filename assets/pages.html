@@ -2445,7 +2445,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.11.1 (최신 · 드래그 분할 도킹 경합·멀티 창 세션/쿠키 보호·사이드 패널/절전 복구 안정화)</h2>
+        <h2>v2.11.2 (최신 · 유튜브 282054944 재생 오류 근본 해결 — 최신 uBlock quick-fixes 완전 동기화)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>유튜브 <code>document_start</code> 미끼(Bait) CSS 원천 차단</b>: 초기 주입 CSS(<code>COSMETIC_ADBLOCK_SCRIPT</code>)가 <code>@@||www.youtube.com^$generichide</code>를 우회해 <code>.adsbox</code>·<code>.adsbygoogle</code>·<code>.ad-banner</code>를 미리 숨겨 유튜브 광고차단 감지에 걸리던 원인을 제거<br>
+          • <b>유튜브 무결성·재생 필수 엔드포인트 보호 확대</b>: EasyPrivacy/내장 규칙이 차단하던 <code>api/stats/atr</code>·<code>generate_204</code>·<code>ptracking</code>·<code>pcs/activeview</code>·<code>get_video</code>·<code>log_event</code>를 유튜브 재생 시 안전 허용 (실제 광고 엔드포인트 차단 유지)<br>
+          • <b>최신 uBlock Origin <code>quick-fixes</code> 복구 엔진 1:1 반영</b>: XHR/fetch에서 <code>playerAds</code>를 건드리지 않고 <code>adPlacements</code>/<code>adSlots</code>만 안전 치환(<code>no_ads</code>)하도록 개선하고, <code>Map.has(onSnackbarMessage)</code>·<code>Uint8Array(104/105)</code>·<code>0.00 s / 0x0</code> 버퍼 정지 감지·17초 지연 타이머 가속·<code>.ytp-error</code>/쇼츠 <code>282054944</code> 즉시 자동 복구 연동
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.11.1 (드래그 분할 도킹 경합·멀티 창 세션/쿠키 보호·사이드 패널/절전 복구 안정화)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>드래그 분할 도킹 이중 실행 경합 수정</b>: Win32 폴링 타이머와 JS <code>pointerup</code>이 연달아 <code>tab_drag_end</code>를 호출해 방금 분할 배치한 탭이 새 창으로 튀어나가던 버그를 활성 드래그 탭 검증으로 차단<br>
           • <b>멀티 창 종료 시 쿠키·세션 보호</b>: 같은 프로필의 다른 창이 열려 있을 때 보조 창을 닫아도 <code>종료 시 쿠키/캐시 삭제</code>가 조기 실행되거나 메인 창의 <code>session.json</code>을 덮어쓰지 않도록 보호<br>
