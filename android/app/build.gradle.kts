@@ -4,6 +4,28 @@ plugins {
   alias(libs.plugins.kotlin.serialization)
 }
 
+val unifiedVersion: String = run {
+  val cargoToml = rootProject.file("../Cargo.toml")
+  if (cargoToml.exists()) {
+    Regex("""(?m)^version\s*=\s*"([^"]+)"""")
+      .find(cargoToml.readText())
+      ?.groupValues?.getOrNull(1)
+      ?.trim()
+      ?.takeIf { it.isNotEmpty() }
+      ?: "2.12.0"
+  } else {
+    "2.12.0"
+  }
+}
+
+val unifiedVersionCode: Int = run {
+  val parts = unifiedVersion.split(".")
+  val maj = parts.getOrNull(0)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 2
+  val min = parts.getOrNull(1)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 12
+  val pat = parts.getOrNull(2)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 0
+  maj * 10000 + min * 100 + pat
+}
+
 android {
   namespace = "com.crbrowser.mobile"
   compileSdk = 36
@@ -12,8 +34,8 @@ android {
     applicationId = "com.crbrowser.mobile"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0.0"
+    versionCode = unifiedVersionCode
+    versionName = unifiedVersion
   }
 
   buildTypes {

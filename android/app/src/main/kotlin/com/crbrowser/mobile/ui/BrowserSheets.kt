@@ -62,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.crbrowser.mobile.BuildConfig
 import com.crbrowser.mobile.browser.BrowserOverlay
 import com.crbrowser.mobile.browser.BrowserUiState
 import com.crbrowser.mobile.browser.JsDialogRequest
@@ -302,10 +303,15 @@ fun MainMenuSheet(
             MenuRow(Icons.Outlined.Code, "사용자 스크립트 (JS / CSS)") {
                 onOpenOverlay(BrowserOverlay.USERSCRIPTS)
             }
+            state.availableUpdate?.let { upd ->
+                MenuRow(Icons.Outlined.Download, "새 버전 업데이트 가능 (v${upd.latestVersion})") {
+                    onOpenOverlay(BrowserOverlay.SETTINGS)
+                }
+            }
             MenuRow(Icons.Outlined.Settings, "설정") {
                 onOpenOverlay(BrowserOverlay.SETTINGS)
             }
-            MenuRow(Icons.Outlined.Info, "업데이트 로그 (v1.0.0)") {
+            MenuRow(Icons.Outlined.Info, "업데이트 로그 (v${BuildConfig.VERSION_NAME})") {
                 onOpenOverlay(BrowserOverlay.CHANGELOG)
             }
         }

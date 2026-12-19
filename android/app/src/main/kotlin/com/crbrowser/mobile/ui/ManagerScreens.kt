@@ -65,6 +65,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.crbrowser.mobile.BuildConfig
 import com.crbrowser.mobile.browser.BrowserUiState
 import com.crbrowser.mobile.browser.BrowserViewModel
 import com.crbrowser.mobile.data.UserScriptItem
@@ -657,8 +658,39 @@ fun SettingsScreen(state: BrowserUiState, vm: BrowserViewModel, onClose: () -> U
                 }
             }
 
+            SettingsCard("버전 및 업데이트") {
+                Text(
+                    text = "현재 버전: v${BuildConfig.VERSION_NAME} (Windows · Android 통합 버전)",
+                    fontSize = 13.5.sp,
+                    color = c.text
+                )
+                Spacer(Modifier.height(10.dp))
+                state.availableUpdate?.let { upd ->
+                    Button(
+                        onClick = { vm.downloadAvailableUpdate() },
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = Color.White),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("v${upd.latestVersion} 업데이트 APK 다운로드")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+                OutlinedButton(
+                    onClick = { vm.checkAppUpdate(manual = true) },
+                    enabled = !state.checkingUpdate,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (state.checkingUpdate) "업데이트 확인 중..." else "업데이트 확인 (GitHub Releases)")
+                }
+            }
+
             Text(
-                text = "CrBrowser Mobile v1.0.0 · PC CrBrowser v2.10.7 코어 호환",
+                text = "CrBrowser v${BuildConfig.VERSION_NAME} · Windows & Android 통합 버전 체계",
                 fontSize = 12.sp,
                 color = c.muted,
                 modifier = Modifier.padding(vertical = 8.dp)
@@ -717,7 +749,17 @@ fun ChangelogScreen(onClose: () -> Unit) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            SettingsCard("v1.0.0 (최신 · Android 첫 정식 출시)") {
+            SettingsCard("v2.12.0 (최신 · Windows & Android 통합 버전 및 자동 업데이트)") {
+                Text(
+                    text = "• Windows & Android 단일 통합 버전 체계 전환 (루트 Cargo.toml 기준 자동 동기화)\n" +
+                        "• GitHub Releases 인앱 업데이트 확인 및 최신 .apk 원클릭 다운로드 추가\n" +
+                        "• PC v2.11.6 유튜브 282054944 재생 오류 안전화 동기화 (유튜브 필수 검증 요청 보호, 안전한 광고 음소거/스킵 유지, 16배속/강제 점프 제거)",
+                    fontSize = 13.5.sp,
+                    lineHeight = 22.sp,
+                    color = c.text
+                )
+            }
+            SettingsCard("v1.0.0 (Android 첫 정식 출시)") {
                 Text(
                     text = "• PC CrBrowser v2.10.7 핵심 엔진 Android 네이티브 이식\n" +
                         "• 6중 ABP 광고 차단 (EasyList · EasyPrivacy · List-KR · Peter Lowe · HaGeZi · Fanboy CookieList) + YouTube 광고 스킵/Shorts 숨김 + Spotify 무음 MP4 치환\n" +

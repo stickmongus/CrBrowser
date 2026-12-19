@@ -138,6 +138,13 @@ object AdblockEngine {
         "cf.adxcel.com"
     )
 
+    private val YOUTUBE_GENERICHIDE_HOSTS = listOf(
+        "youtube.com",
+        "youtube-nocookie.com",
+        "youtu.be",
+        "youtubekids.com"
+    )
+
     private val snapshotRef = AtomicReference(buildEmptySnapshot(emptyList(), emptyList()))
 
     fun stats(): AdblockStats = snapshotRef.get().stats
@@ -206,7 +213,7 @@ object AdblockEngine {
             connectTimeout = 12_000
             readTimeout = 25_000
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "CrBrowser-Mobile/1.0")
+            setRequestProperty("User-Agent", "CrBrowser-Mobile/${com.crbrowser.mobile.BuildConfig.VERSION_NAME}")
             setRequestProperty("Accept", "text/plain, */*")
         }
         try {
@@ -249,16 +256,9 @@ object AdblockEngine {
         if (reqHost.isEmpty()) return BlockAction.ALLOW
         val pHost = pageHost.trim().trimEnd('.').lowercase()
 
-        // Never block YouTube PoToken / BotGuard attestation or video playback endpoints
-        if (reqHost == "jnn-pa.googleapis.com" ||
-            (reqHost.endsWith("googlevideo.com") && lowerUrl.contains("/videoplayback")) ||
-            (reqHost.endsWith("youtube.com") && (
-                lowerUrl.contains("/youtubei/v1/att/") ||
-                    lowerUrl.contains("/api/stats/qoe") ||
-                    lowerUrl.contains("/api/stats/watchtime") ||
-                    lowerUrl.contains("/api/stats/playback")
-                ))
-        ) {
+        // Never block essential YouTube playback / PoToken / BotGuard / Google verification endpoints
+        // while keeping 100% adblocking on all other sites (synced with PC CrBrowser v2.11.6).
+        if (isYoutubePlaybackEssential(reqHost, pHost)) {
             return BlockAction.ALLOW
         }
 
@@ -330,6 +330,35 @@ object AdblockEngine {
         }
 
         return BlockAction.BLOCK
+    }
+
+    private fun hostMatchesDomain(host: String, domain: String): Boolean {
+        return host == domain || (host.length > domain.length && host.endsWith(".$domain"))
+    }
+
+    private fun isYoutubePlaybackEssential(reqHost: String, pageHost: String): Boolean {
+        if (reqHost == "jnn-pa.googleapis.com") return true
+        val onYt = hostMatchesDomain(pageHost, "youtube.com") ||
+            hostMatchesDomain(pageHost, "youtube-nocookie.com") ||
+            hostMatchesDomain(pageHost, "youtu.be") ||
+            hostMatchesDomain(pageHost, "youtubekids.com")
+        if (!onYt) return false
+        return hostMatchesDomain(reqHost, "youtube.com") ||
+            hostMatchesDomain(reqHost, "youtube-nocookie.com") ||
+            hostMatchesDomain(reqHost, "youtu.be") ||
+            hostMatchesDomain(reqHost, "youtubekids.com") ||
+            hostMatchesDomain(reqHost, "googlevideo.com") ||
+            hostMatchesDomain(reqHost, "ytimg.com") ||
+            hostMatchesDomain(reqHost, "ggpht.com") ||
+            hostMatchesDomain(reqHost, "googleapis.com") ||
+            hostMatchesDomain(reqHost, "gstatic.com") ||
+            hostMatchesDomain(reqHost, "googleusercontent.com") ||
+            hostMatchesDomain(reqHost, "google.com") ||
+            hostMatchesDomain(reqHost, "google.co.kr") ||
+            hostMatchesDomain(reqHost, "doubleclick.net") ||
+            hostMatchesDomain(reqHost, "googlesyndication.com") ||
+            hostMatchesDomain(reqHost, "googleadservices.com") ||
+            hostMatchesDomain(reqHost, "2mdn.net")
     }
 
     private fun isSpotifyAudioAd(reqHost: String, lowerUrl: String): Boolean {
@@ -510,7 +539,7 @@ object AdblockEngine {
             thirdPartyHosts = HashSet(),
             allowedHosts = HashSet(),
             documentExemptHosts = HashSet(),
-            generichideHosts = HashSet(),
+            generichideHosts = HashSet(YOUTUBE_GENERICHIDE_HOSTS),
             elemhideHosts = HashSet(),
             userBlockedHosts = userB,
             userAllowedHosts = userA,
@@ -536,7 +565,7 @@ object AdblockEngine {
         val thirdPartyHosts = HashSet<String>(4096)
         val allowedHosts = HashSet<String>(1024)
         val docExemptHosts = HashSet<String>(256)
-        val generichideHosts = HashSet<String>(256)
+        val generichideHosts = HashSet<String>(256).apply { addAll(YOUTUBE_GENERICHIDE_HOSTS) }
         val elemhideHosts = HashSet<String>(256)
         val patternRules = ArrayList<PatternRule>(4096)
         val exceptionRules = ArrayList<PatternRule>(512)
@@ -836,19 +865,25 @@ object AdblockEngine {
 if(!window.__crbYtHook){
   window.__crbYtHook=true;
   var ytCss=document.createElement('style');
-  ytCss.textContent='.video-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-player-overlay,ytm-promoted-sparkles-web-renderer,ytm-promoted-video-renderer,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-display-ad-renderer,ad-slot-renderer,.ad-showing .ytp-ad-text{display:none!important}';
+  ytCss.textContent='.ytp-ad-overlay-container,ytm-promoted-sparkles-web-renderer,ytm-promoted-video-renderer,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-display-ad-renderer,ad-slot-renderer{display:none!important}';
   (document.head||document.documentElement).appendChild(ytCss);
+  var inAd=false,wasMuted=false,adVideoRef=null;
   var skipAds=function(){
     try{
+      if(document.hidden)return;
+      var btn=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytm-skip-ad-button,.ytp-ad-skip-button-slot button,.ytp-ad-overlay-close-button');
+      if(btn&&!btn.disabled&&btn.getAttribute('aria-disabled')!=='true'){
+        var cs=getComputedStyle(btn);
+        if(!cs||(cs.display!=='none'&&cs.visibility!=='hidden')){btn.click();}
+      }
       var p=document.querySelector('.ad-showing,.ad-interrupting');
       var v=document.querySelector('video.html5-main-video, video');
       if(p&&v){
+        if(!inAd||adVideoRef!==v){inAd=true;adVideoRef=v;wasMuted=v.muted;}
         v.muted=true;
-        if(isFinite(v.duration)&&v.duration>0){v.currentTime=v.duration;}
-        v.playbackRate=16;
+      }else if(inAd&&v){
+        inAd=false;adVideoRef=null;v.muted=wasMuted;
       }
-      var btn=document.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-overlay-close-button');
-      if(btn){btn.click();}
     }catch(e){}
   };
   setInterval(skipAds,350);

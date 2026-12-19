@@ -11,8 +11,11 @@ import android.webkit.CookieManager
 import android.webkit.URLUtil
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.crbrowser.mobile.BuildConfig
 import com.crbrowser.mobile.core.AdblockEngine
 import com.crbrowser.mobile.core.AdblockStats
+import com.crbrowser.mobile.core.AppUpdater
+import com.crbrowser.mobile.core.MobileUpdateInfo
 import com.crbrowser.mobile.core.OmniboxResolver
 import com.crbrowser.mobile.core.OmniboxSuggestion
 import com.crbrowser.mobile.core.SearchSuggester
@@ -85,6 +88,8 @@ data class BrowserUiState(
     val userScripts: List<UserScriptItem> = emptyList(),
     val adblockStats: AdblockStats = AdblockStats(),
     val adblockUpdating: Boolean = false,
+    val availableUpdate: MobileUpdateInfo? = null,
+    val checkingUpdate: Boolean = false,
     val omniboxOpen: Boolean = false,
     val omniboxQuery: String = "",
     val suggestions: List<OmniboxSuggestion> = emptyList(),
@@ -167,6 +172,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 forceRefresh = false
             )
             _ui.update { it.copy(adblockStats = updatedStats) }
+        }
+
+        // Background GitHub Releases update check (non-blocking)
+        viewModelScope.launch {
+            delay(3000)
+            checkAppUpdate(manual = false)
         }
     }
 
@@ -867,6 +878,39 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _ui.update { it.copy(adblockStats = stats, adblockUpdating = false) }
             showToast("광고 차단 필터 업데이트 완료 (${stats.totalRules}개 규칙)")
         }
+    }
+
+    fun checkAppUpdate(manual: Boolean = true) {
+        if (_ui.value.checkingUpdate) return
+        _ui.update { it.copy(checkingUpdate = true) }
+        viewModelScope.launch {
+            val res = AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME)
+            res.onSuccess { info ->
+                _ui.update { it.copy(availableUpdate = info, checkingUpdate = false) }
+                if (manual) {
+                    if (info != null) {
+                        showToast("새 버전 v${info.latestVersion} 업데이트 가능")
+                    } else {
+                        showToast("최신 버전(v${BuildConfig.VERSION_NAME})을 사용 중입니다")
+                    }
+                }
+            }.onFailure {
+                _ui.update { it.copy(checkingUpdate = false) }
+                if (manual) {
+                    showToast("업데이트 확인에 실패했습니다")
+                }
+            }
+        }
+    }
+
+    fun downloadAvailableUpdate() {
+        val info = _ui.value.availableUpdate ?: return
+        enqueueDownload(
+            url = info.apkDownloadUrl,
+            userAgent = "CrBrowser-Mobile/${BuildConfig.VERSION_NAME}",
+            contentDisposition = "attachment; filename=\"CrBrowser_mobile_${info.latestVersion}.apk\"",
+            mimeType = "application/vnd.android.package-archive"
+        )
     }
 
     fun clearAllBrowsingData() {

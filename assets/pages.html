@@ -2454,7 +2454,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.11.6 (최신 · 유튜브 282054944 원천 해결 &amp; Gemini 웹 애니메이션 멈춤 수정)</h2>
+        <h2>v2.12.0 (최신 · Windows &amp; Android 통합 버전 체계 전환 및 문서 개편)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>Windows &amp; Android 단일 통합 버전 및 릴리즈 체계 도입</b>: 루트 <code>Cargo.toml</code>을 단일 버전 기준으로 삼아 Windows 설치 파일(<code>CrBrowser_setup2.12.0.exe</code>)과 Android APK(<code>CrBrowser_mobile_2.12.0.apk</code>)를 하나의 GitHub Release(<code>v2.12.0</code>)로 함께 배포하도록 통합<br>
+          • <b>Android 모바일 업데이트 확인 &amp; 유튜브 <code>282054944</code> 안전화 동기화</b>: 모바일 앱에 GitHub Releases <code>.apk</code> 자동 업데이트 확인·다운로드 기능을 추가하고, PC <code>v2.11.6</code>의 유튜브 재생 보호 및 안전한 광고 음소거/스킵 로직을 Android 엔진에도 반영<br>
+          • <b>GitHub <code>README.md</code> 전면 개편</b>: Windows와 Android의 다운로드·주요 기능·내장 페이지·단축키·프로젝트 구조·빌드 방법을 깔끔하게 정리
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.11.6 (유튜브 282054944 원천 해결 &amp; Gemini 웹 애니메이션 멈춤 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>유튜브 <code>282054944</code> 재생 차단 오류 원천 해결</b>: <code>ytInitialPlayerResponse</code>·<code>fetch</code>·<code>XMLHttpRequest</code>·<code>Promise</code>·<code>JSON.stringify</code>를 변조하던 초기 스크립트 주입을 전면 제거하고, 유튜브 내 1차/Google 검증 요청에 <code>ERR_BLOCKED_BY_CLIENT</code>가 발생하지 않도록 보호(타 사이트 광고 차단은 100% 유지)하며, <code>.ytp-ad-player-overlay-layout</code> 숨김으로 가려지던 <b>건너뛰기</b> 버튼과 방패 예외(<code>www.youtube.com</code>) 토글 버그를 함께 수정<br>
           • <b>Gemini 웹 사고 과정 3점 애니메이션 멈춤 해결</b>: Windows 성능 설정에서 창 애니메이션이 꺼져 있을 때(<code>SPI_GETCLIENTAREAANIMATION=FALSE</code>) WebView2가 모든 웹 사이트에 <code>prefers-reduced-motion: reduce</code>를 강제 적용해 Gemini 사고 과정 점 3개 애니메이션이 정지하던 문제를 <code>--force-prefers-no-reduced-motion</code> 및 CDP 미디어 에뮬레이션으로 해결
