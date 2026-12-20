@@ -252,8 +252,52 @@ struct CdpFetchPaused {
 struct CdpFetchRequest {
     #[serde(default)]
     url: String,
-    #[serde(default)]
-    headers: std::collections::HashMap<String, String>,
+}
+
+/// Extracts a single HTTP header value (case-insensitive) from a raw CDP `Fetch.requestPaused`
+/// JSON payload ONLY when needed (`Document` `sec-fetch-dest` or Spotify `Media` `range`),
+/// avoiding per-request `HashMap<String, String>` allocation on ~95%+ of subresource requests.
+fn extract_cdp_request_header_ci(payload: &str, target_name: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let hdrs = v.get("request")?.get("headers")?.as_object()?;
+    for (k, val) in hdrs {
+        if k.eq_ignore_ascii_case(target_name) {
+            return val.as_str().map(str::to_string);
+        }
+    }
+    None
+}
+
+fn is_cdp_document_subframe(payload: &str) -> bool {
+    extract_cdp_request_header_ci(payload, "sec-fetch-dest").is_some_and(|dest| {
+        matches!(
+            dest.to_ascii_lowercase().as_str(),
+            "iframe" | "frame" | "embed" | "object" | "fencedframe"
+        )
+    })
+}
+
+fn should_arm_fetch_for_tab(app: &BrowserApp, tab_id: u64) -> bool {
+    let st = app.state.borrow();
+    if !st.storage.settings.adblock_enabled {
+        return false;
+    }
+    let url = st
+        .tab_by_id(tab_id)
+        .map(|t| t.url.as_str())
+        .unwrap_or("");
+    if url.is_empty() || pages::is_internal_url(url) {
+        return true;
+    }
+    match adblock::extract_host(url) {
+        Some(host) => !adblock::is_host_whitelisted(&host, &st.storage.settings.adblock_whitelist),
+        None => true,
+    }
+}
+
+fn restore_tab_fetch_adblock(app: &BrowserApp, tab_id: u64, wv: &ICoreWebView2) {
+    let desired = should_arm_fetch_for_tab(app, tab_id);
+    sync_tab_fetch_adblock(app, tab_id, wv, desired);
 }
 
 fn sync_tab_fetch_adblock(app: &BrowserApp, tab_id: u64, wv: &ICoreWebView2, desired: bool) {
@@ -1784,14 +1828,7 @@ fn configure_content_webview(
                     // Never block top-level document navigation!
                     let res_type: u16 = match paused.resource_type.as_str() {
                         "Document" => {
-                            let is_subdoc = paused.request.headers.iter().any(|(k, v)| {
-                                k.eq_ignore_ascii_case("sec-fetch-dest")
-                                    && matches!(
-                                        v.to_ascii_lowercase().as_str(),
-                                        "iframe" | "frame" | "embed" | "object" | "fencedframe"
-                                    )
-                            });
-                            if !is_subdoc {
+                            if !is_cdp_document_subframe(&payload) {
                                 continue_req();
                                 return Ok(());
                             }
@@ -1841,13 +1878,8 @@ fn configure_content_webview(
                             return Ok(());
                         }
                         adblock::BlockAction::SilentAudio => {
-                            let range_hdr = paused
-                                .request
-                                .headers
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case("range"))
-                                .map(|(_, v)| v.as_str());
-                            let resp = adblock::silent_media_http_response(range_hdr);
+                            let range_hdr = extract_cdp_request_header_ci(&payload, "range");
+                            let resp = adblock::silent_media_http_response(range_hdr.as_deref());
                             let range_header_json = match &resp.content_range {
                                 Some(cr) => format!(
                                     r#",{{"name":"Content-Range","value":"{cr}"}}"#
@@ -6111,21 +6143,24 @@ fn optimize_memory_now(app: &Rc<BrowserApp>) {
 
 fn suspend_tab_wv(app: &Rc<BrowserApp>, tab_id: u64, wv: &ICoreWebView2) {
     if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+        // Disarm CDP Fetch before TrySuspend so an in-flight paused request cannot wedge a sleeping tab.
+        sync_tab_fetch_adblock(app, tab_id, wv, false);
         let host_opt = app
             .state
             .borrow()
             .tab_by_id(tab_id)
             .and_then(|t| t.host_ref.clone());
         let app_fallback = Rc::clone(app);
+        let wv_c = wv.clone();
         let wv3_c = wv3.clone();
         let h = TrySuspendCompletedHandler::create(Box::new(move |res, ok| {
+            let Some((app_c, cur_tab_id)) = (match host_opt.as_ref() {
+                Some(hr) => hr.resolve(),
+                None => Some((Rc::clone(&app_fallback), tab_id)),
+            }) else {
+                return Ok(());
+            };
             if res.is_ok() && ok {
-                let Some((app_c, cur_tab_id)) = (match host_opt.as_ref() {
-                    Some(hr) => hr.resolve(),
-                    None => Some((Rc::clone(&app_fallback), tab_id)),
-                }) else {
-                    return Ok(());
-                };
                 let should_resume = {
                     let mut st = app_c.state.borrow_mut();
                     let exists = st.tab_by_id(cur_tab_id).is_some();
@@ -6144,10 +6179,14 @@ fn suspend_tab_wv(app: &Rc<BrowserApp>, tab_id: u64, wv: &ICoreWebView2) {
                     unsafe {
                         let _ = wv3_c.Resume();
                     }
+                    restore_tab_fetch_adblock(&app_c, cur_tab_id, &wv_c);
                 } else {
                     push_ui_state(&app_c);
                     broadcast_internal_pages(&app_c);
                 }
+            } else {
+                // Suspend declined (e.g. WebSocket/audio/unload handler): re-arm Fetch cleanly.
+                restore_tab_fetch_adblock(&app_c, cur_tab_id, &wv_c);
             }
             Ok(())
         }));
@@ -6177,6 +6216,7 @@ fn resume_tab_if_suspended(app: &Rc<BrowserApp>, tab_id: u64) {
                 unsafe {
                     let _ = wv3.Resume();
                 }
+                restore_tab_fetch_adblock(app, tab_id, &wv);
             }
         }
     }
@@ -11574,16 +11614,18 @@ fn suspend_single_tab(app: &Rc<BrowserApp>, tab_id: u64) {
         return;
     };
     if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+        sync_tab_fetch_adblock(app, tab_id, &wv, false);
         let app_fallback = Rc::clone(app);
+        let wv_c = wv.clone();
         let wv3_c = wv3.clone();
         let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
+            let Some((app_c, cur_tab_id)) = (match host_opt.as_ref() {
+                Some(hr) => hr.resolve(),
+                None => Some((Rc::clone(&app_fallback), tab_id)),
+            }) else {
+                return Ok(());
+            };
             if hr.is_ok() && ok {
-                let Some((app_c, cur_tab_id)) = (match host_opt.as_ref() {
-                    Some(hr) => hr.resolve(),
-                    None => Some((Rc::clone(&app_fallback), tab_id)),
-                }) else {
-                    return Ok(());
-                };
                 let should_resume = {
                     let mut st = app_c.state.borrow_mut();
                     let exists = st.tab_by_id(cur_tab_id).is_some();
@@ -11603,10 +11645,13 @@ fn suspend_single_tab(app: &Rc<BrowserApp>, tab_id: u64) {
                     unsafe {
                         let _ = wv3_c.Resume();
                     }
+                    restore_tab_fetch_adblock(&app_c, cur_tab_id, &wv_c);
                 } else {
                     push_ui_state(&app_c);
                     broadcast_internal_pages(&app_c);
                 }
+            } else {
+                restore_tab_fetch_adblock(&app_c, cur_tab_id, &wv_c);
             }
             Ok(())
         }));
@@ -12739,5 +12784,21 @@ mod detach_repro_tests {
         if com {
             unsafe { CoUninitialize(); }
         }
+    }
+
+    #[test]
+    fn cdp_header_extraction_and_subframe_detection() {
+        let iframe_payload = r#"{"requestId":"r1","resourceType":"Document","request":{"url":"https://ads.example/frame","headers":{"Sec-Fetch-Dest":"iframe","Range":"bytes=0-100"}}}"#;
+        assert!(is_cdp_document_subframe(iframe_payload));
+        assert_eq!(
+            extract_cdp_request_header_ci(iframe_payload, "range").as_deref(),
+            Some("bytes=0-100")
+        );
+        let top_doc_payload = r#"{"requestId":"r2","resourceType":"Document","request":{"url":"https://example.com/","headers":{"sec-fetch-dest":"document"}}}"#;
+        assert!(!is_cdp_document_subframe(top_doc_payload));
+        assert!(extract_cdp_request_header_ci(top_doc_payload, "range").is_none());
+        let no_hdr_payload = r#"{"requestId":"r3","resourceType":"Script","request":{"url":"https://example.com/a.js"}}"#;
+        assert!(!is_cdp_document_subframe(no_hdr_payload));
+        assert!(extract_cdp_request_header_ci("not json", "range").is_none());
     }
 }

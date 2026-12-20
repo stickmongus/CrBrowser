@@ -2454,7 +2454,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.0 (최신 · Windows &amp; Android 통합 버전 체계 전환 및 문서 개편)</h2>
+        <h2>v2.12.1 (최신 · 탭 멈춤/메모리 1단계 — Fetch 요청 경량화 &amp; 절전 충돌 차단)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>CDP <code>Fetch.requestPaused</code> 요청당 헤더 <code>HashMap</code> 할당 제거</b>: 모든 스크립트·이미지·XHR 요청마다 전체 HTTP 헤더를 <code>HashMap</code>으로 파싱하던 오버헤드를 제거하고, <code>Document</code>(<code>sec-fetch-dest</code>)·Spotify <code>Media</code>(<code>range</code>) 등 필요한 경우에만 단일 헤더를 추출하도록 경량화<br>
+          • <b>절전(<code>TrySuspend</code>) ↔ CDP <code>Fetch</code> 충돌 차단</b>: 백그라운드 탭 절전 진입 전 <code>Fetch.disable</code>을 먼저 호출하고, 절전이 거절되거나 탭이 복귀(<code>Resume</code>)할 때 자동으로 <code>Fetch.enable</code>을 복원해 대기 요청 정체로 인한 탭 멈춤 방지
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.0 (Windows &amp; Android 통합 버전 체계 전환 및 문서 개편)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>Windows &amp; Android 단일 통합 버전 및 릴리즈 체계 도입</b>: 루트 <code>Cargo.toml</code>을 단일 버전 기준으로 삼아 Windows 설치 파일(<code>CrBrowser_setup2.12.0.exe</code>)과 Android APK(<code>CrBrowser_mobile_2.12.0.apk</code>)를 하나의 GitHub Release(<code>v2.12.0</code>)로 함께 배포하도록 통합<br>
           • <b>Android 모바일 업데이트 확인 &amp; 유튜브 <code>282054944</code> 안전화 동기화</b>: 모바일 앱에 GitHub Releases <code>.apk</code> 자동 업데이트 확인·다운로드 기능을 추가하고, PC <code>v2.11.6</code>의 유튜브 재생 보호 및 안전한 광고 음소거/스킵 로직을 Android 엔진에도 반영<br>
