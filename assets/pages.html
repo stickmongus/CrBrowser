@@ -2454,7 +2454,13 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.1 (최신 · 탭 멈춤/메모리 1단계 — Fetch 요청 경량화 &amp; 절전 충돌 차단)</h2>
+        <h2>v2.12.2 (최신 · 유휴 상태 GPU 랙 유발 상단 로딩 바 무한 애니메이션 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>비활성 로딩 바 무한 GPU 애니메이션 중단</b>: 페이지가 로딩 중이 아닌데도 <code>#load-bar</code>가 <code>display:none</code> 대신 <code>opacity:0</code>으로만 숨겨져 있어 <code>top-load-slide</code> 애니메이션이 상시 GPU 프레임을 소모하던 버그를 수정 (<code>display:none</code> + <code>#load-bar.active</code> 시에만 애니메이션 실행)
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.1 (탭 멈춤/메모리 1단계 — Fetch 요청 경량화 &amp; 절전 충돌 차단)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>CDP <code>Fetch.requestPaused</code> 요청당 헤더 <code>HashMap</code> 할당 제거</b>: 모든 스크립트·이미지·XHR 요청마다 전체 HTTP 헤더를 <code>HashMap</code>으로 파싱하던 오버헤드를 제거하고, <code>Document</code>(<code>sec-fetch-dest</code>)·Spotify <code>Media</code>(<code>range</code>) 등 필요한 경우에만 단일 헤더를 추출하도록 경량화<br>
           • <b>절전(<code>TrySuspend</code>) ↔ CDP <code>Fetch</code> 충돌 차단</b>: 백그라운드 탭 절전 진입 전 <code>Fetch.disable</code>을 먼저 호출하고, 절전이 거절되거나 탭이 복귀(<code>Resume</code>)할 때 자동으로 <code>Fetch.enable</code>을 복원해 대기 요청 정체로 인한 탭 멈춤 방지
