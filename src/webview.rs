@@ -365,28 +365,79 @@ fn should_enable_adblock_for_url(app: &BrowserApp, url: &str) -> bool {
     true
 }
 
+fn is_youtube_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h == "youtube.com"
+        || h.ends_with(".youtube.com")
+        || h == "youtube-nocookie.com"
+        || h.ends_with(".youtube-nocookie.com")
+        || h == "youtu.be"
+        || h.ends_with(".youtu.be")
+}
+
+fn is_spotify_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h == "spotify.com" || h.ends_with(".spotify.com")
+}
+
 /// Synchronizes `AddScriptToExecuteOnDocumentCreated` / `RemoveScriptToExecuteOnDocumentCreated`
-/// for early cosmetic adblock CSS and Spotify silent-media helper on a tab so toggling
-/// Adblock or site whitelist takes effect on already-open tabs too.
+/// for early cosmetic adblock CSS and Spotify silent-media helper independently so:
+/// 1. Only Spotify tabs compile/inject Spotify's ~10 KB early script (zero overhead on other sites).
+/// 2. Generation counters prevent async `true -> false -> true` races from leaking duplicate script IDs.
 fn sync_tab_early_scripts(
     app: &Rc<BrowserApp>,
     tab_id: u64,
     wv: &ICoreWebView2,
     want_ad: bool,
+    want_spotify: bool,
 ) {
-    let (add_ad, rm_ad) = {
+    let (add_ad_gen, rm_ad, add_sp_gen, rm_sp) = {
         let mut st = app.state.borrow_mut();
         let Some(tab) = st.tab_by_id_mut(tab_id) else {
             return;
         };
-        let add_ad = want_ad && !tab.early_adblock_desired && tab.early_adblock_script_id.is_none();
-        let rm_ad = if !want_ad {
-            tab.early_adblock_script_id.take()
+
+        let (add_ad_gen, rm_ad) = if want_ad {
+            if !tab.early_adblock_desired {
+                tab.early_adblock_desired = true;
+                tab.early_adblock_gen = tab.early_adblock_gen.wrapping_add(1);
+                let g = tab.early_adblock_gen;
+                (
+                    if tab.early_adblock_script_id.is_none() { Some(g) } else { None },
+                    None,
+                )
+            } else {
+                (None, None)
+            }
         } else {
-            None
+            if tab.early_adblock_desired {
+                tab.early_adblock_desired = false;
+                tab.early_adblock_gen = tab.early_adblock_gen.wrapping_add(1);
+            }
+            (None, tab.early_adblock_script_id.take())
         };
-        tab.early_adblock_desired = want_ad;
-        (add_ad, rm_ad)
+
+        let (add_sp_gen, rm_sp) = if want_spotify {
+            if !tab.early_spotify_desired {
+                tab.early_spotify_desired = true;
+                tab.early_spotify_gen = tab.early_spotify_gen.wrapping_add(1);
+                let g = tab.early_spotify_gen;
+                (
+                    if tab.early_spotify_script_id.is_none() { Some(g) } else { None },
+                    None,
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            if tab.early_spotify_desired {
+                tab.early_spotify_desired = false;
+                tab.early_spotify_gen = tab.early_spotify_gen.wrapping_add(1);
+            }
+            (None, tab.early_spotify_script_id.take())
+        };
+
+        (add_ad_gen, rm_ad, add_sp_gen, rm_sp)
     };
 
     unsafe {
@@ -394,13 +445,16 @@ fn sync_tab_early_scripts(
             let id_w = to_wide(&id);
             let _ = wv.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id_w.as_ptr()));
         }
+        if let Some(id) = rm_sp {
+            let id_w = to_wide(&id);
+            let _ = wv.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id_w.as_ptr()));
+        }
     }
 
-    if add_ad {
+    if let Some(my_gen) = add_ad_gen {
         let early_css_js = format!(
-            "if ((location.protocol === 'http:' || location.protocol === 'https:') && location.hostname !== 'cbrowser.example') {{ {}\n{} }}",
-            adblock::COSMETIC_ADBLOCK_SCRIPT,
-            adblock::spotify_adblock_early_js()
+            "if ((location.protocol === 'http:' || location.protocol === 'https:') && location.hostname !== 'cbrowser.example') {{ {} }}",
+            adblock::COSMETIC_ADBLOCK_SCRIPT
         );
         let early_w = to_wide(&early_css_js);
         let app_c = Rc::clone(app);
@@ -411,7 +465,7 @@ fn sync_tab_early_scripts(
                     let remove_now = {
                         let mut st = app_c.state.borrow_mut();
                         if let Some(t) = st.tab_by_id_mut(tab_id) {
-                            if t.early_adblock_desired {
+                            if t.early_adblock_desired && t.early_adblock_gen == my_gen {
                                 t.early_adblock_script_id = Some(script_id.clone());
                                 false
                             } else {
@@ -433,6 +487,42 @@ fn sync_tab_early_scripts(
         ));
         unsafe {
             let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(early_w.as_ptr()), &handler);
+        }
+    }
+
+    if let Some(my_gen) = add_sp_gen {
+        let sp_js = adblock::spotify_adblock_early_js();
+        let sp_w = to_wide(sp_js);
+        let app_c = Rc::clone(app);
+        let wv_c = wv.clone();
+        let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+            move |res, script_id| {
+                if res.is_ok() && !script_id.is_empty() {
+                    let remove_now = {
+                        let mut st = app_c.state.borrow_mut();
+                        if let Some(t) = st.tab_by_id_mut(tab_id) {
+                            if t.early_spotify_desired && t.early_spotify_gen == my_gen {
+                                t.early_spotify_script_id = Some(script_id.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    };
+                    if remove_now {
+                        let id_w = to_wide(&script_id);
+                        unsafe {
+                            let _ = wv_c.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id_w.as_ptr()));
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ));
+        unsafe {
+            let _ = wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(sp_w.as_ptr()), &handler);
         }
     }
 }
@@ -471,8 +561,9 @@ fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cosmetic: bool) {
         // Keep CDP Fetch & early document_start scripts armed on internal pages (e.g. crbrowser://newtab)
         // so navigating to external sites never races; disable on whitelisted external sites or global OFF.
         let want_armed = global_ad && (host.is_empty() || en);
+        let want_spotify = en && is_spotify_host(&host);
         sync_tab_fetch_adblock(app, id, &wv, want_armed);
-        sync_tab_early_scripts(app, id, &wv, want_armed);
+        sync_tab_early_scripts(app, id, &wv, want_armed, want_spotify);
         if force_cosmetic && !host.is_empty() {
             unsafe {
                 if en {
@@ -927,6 +1018,10 @@ fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
             t.fetch_adblock_active = None;
             t.early_adblock_script_id = None;
             t.early_adblock_desired = false;
+            t.early_adblock_gen = t.early_adblock_gen.wrapping_add(1);
+            t.early_spotify_script_id = None;
+            t.early_spotify_desired = false;
+            t.early_spotify_gen = t.early_spotify_gen.wrapping_add(1);
             t.suspended = false;
             t.renderer_unresponsive = false;
             t.loading = false;
@@ -1718,18 +1813,23 @@ fn configure_content_webview(
         }
     }
 
-    // Early document_start cosmetic adblock CSS + Spotify helper (tracked for live sync)
+    // Early document_start cosmetic adblock CSS (+ Spotify helper only on spotify.com tabs)
     {
-        let early_ad_on = {
+        let (early_ad_on, early_sp_on) = {
             let st = app.state.borrow();
             let s = &st.storage.settings;
             let url = st.tab_by_id(tab_id).map(|t| t.url.clone()).unwrap_or_default();
             let is_int = pages::is_internal_url(&url) || url.is_empty();
             let host = adblock::extract_host(&url).unwrap_or_default();
-            s.adblock_enabled
-                && (is_int || !adblock::is_host_whitelisted(&host, &s.adblock_whitelist))
+            let ad = s.adblock_enabled
+                && (is_int || !adblock::is_host_whitelisted(&host, &s.adblock_whitelist));
+            let sp = s.adblock_enabled
+                && !is_int
+                && is_spotify_host(&host)
+                && !adblock::is_host_whitelisted(&host, &s.adblock_whitelist);
+            (ad, sp)
         };
-        sync_tab_early_scripts(app, tab_id, wv, early_ad_on);
+        sync_tab_early_scripts(app, tab_id, wv, early_ad_on, early_sp_on);
     }
 
     if !app.extensions_synced.replace(true) {
@@ -2133,8 +2233,11 @@ fn configure_content_webview(
                     let st = app_c.state.borrow();
                     st.storage.settings.adblock_enabled && (is_int || ad_en)
                 };
+                let early_sp_en = ad_en
+                    && adblock::extract_host(&effective_url)
+                        .is_some_and(|h| is_spotify_host(&h));
                 sync_tab_fetch_adblock(&app_c, tab_id, &wv_c, early_ad_en);
-                sync_tab_early_scripts(&app_c, tab_id, &wv_c, early_ad_en);
+                sync_tab_early_scripts(&app_c, tab_id, &wv_c, early_ad_en, early_sp_en);
                 apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &effective_url);
             }
             push_ui_state(&app_c);
@@ -2184,6 +2287,7 @@ fn configure_content_webview(
                         .map(|u| (u.id.clone(), u.kind.clone(), u.code.clone()))
                         .collect()
                 };
+                let on_yt = !internal && is_youtube_host(&host);
                 (
                     internal,
                     ad,
@@ -2193,8 +2297,8 @@ fn configure_content_webview(
                     } else {
                         Vec::new()
                     },
-                    !internal && ad && s.ext_youtube_enhancer,
-                    !internal && s.ext_youtube_hide_shorts,
+                    on_yt && ad && s.ext_youtube_enhancer,
+                    on_yt && s.ext_youtube_hide_shorts,
                     !internal && s.ext_cookie_blocker,
                     !internal && s.ext_inline_translate,
                     scripts,
@@ -2219,6 +2323,11 @@ fn configure_content_webview(
                         let cosmetic_js = adblock::cosmetic_script_for_host(&page_host, &custom_cosmetic);
                         let js_w = to_wide(&cosmetic_js);
                         let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                        if is_spotify_host(&page_host) {
+                            // Idempotent fallback in case first navigation from newtab raced document_start
+                            let sp_w = to_wide(adblock::spotify_adblock_early_js());
+                            let _ = wv_c.ExecuteScript(PCWSTR(sp_w.as_ptr()), None);
+                        }
                     } else {
                         let rm = w!("document.getElementById('__cbrowser_adblock_css')?.remove();");
                         let _ = wv_c.ExecuteScript(rm, None);
@@ -5249,6 +5358,10 @@ fn recreate_tab_webview(app: &Rc<BrowserApp>, tab_id: u64) {
         t.fetch_adblock_active = None;
         t.early_adblock_script_id = None;
         t.early_adblock_desired = false;
+        t.early_adblock_gen = t.early_adblock_gen.wrapping_add(1);
+        t.early_spotify_script_id = None;
+        t.early_spotify_desired = false;
+        t.early_spotify_gen = t.early_spotify_gen.wrapping_add(1);
         t.suspended = false;
         t.renderer_unresponsive = false;
         t.loading = false;
@@ -12800,5 +12913,20 @@ mod detach_repro_tests {
         let no_hdr_payload = r#"{"requestId":"r3","resourceType":"Script","request":{"url":"https://example.com/a.js"}}"#;
         assert!(!is_cdp_document_subframe(no_hdr_payload));
         assert!(extract_cdp_request_header_ci("not json", "range").is_none());
+    }
+
+    #[test]
+    fn scoped_host_helpers_match_exact_and_subdomains_only() {
+        assert!(is_youtube_host("youtube.com"));
+        assert!(is_youtube_host("www.youtube.com"));
+        assert!(is_youtube_host("music.youtube.com."));
+        assert!(is_youtube_host("youtu.be"));
+        assert!(!is_youtube_host("notyoutube.com"));
+        assert!(!is_youtube_host("gemini.google.com"));
+
+        assert!(is_spotify_host("open.spotify.com"));
+        assert!(is_spotify_host("spotify.com"));
+        assert!(!is_spotify_host("notspotify.com"));
+        assert!(!is_spotify_host("naver.com"));
     }
 }

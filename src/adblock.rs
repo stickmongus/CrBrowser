@@ -3461,53 +3461,91 @@ pub fn cosmetic_script_for_host(host: &str, custom_cosmetic: &[String]) -> Strin
     }}
     if(st.textContent!==css) st.textContent=css;
   }};
-  const runProcs=()=>{{
-    if(!procs.length||!document.body) return;
+  const hideEl=(el,r)=>{{
+    if(!el||el.__crAdHid) return;
+    const txt=(el.textContent||'');
+    if(!txt.includes(r.text)) return;
+    let target=el;
+    if(r.upward_sel){{
+      try{{ target=el.closest(r.upward_sel); }}catch{{ target=null; }}
+    }}else if(r.upward_n>0){{
+      let cur=el;
+      for(let k=0;k<r.upward_n&&cur;k++) cur=cur.parentElement;
+      target=cur;
+    }}
+    if(target&&target!==document.body&&target!==document.documentElement){{
+      target.style.setProperty('display','none','important');
+      target.style.setProperty('visibility','hidden','important');
+      el.__crAdHid=true;
+    }}
+  }};
+  const scanRoot=(root)=>{{
+    if(!procs.length||!root||root.nodeType!==1) return;
     for(let i=0;i<procs.length;i++){{
       const r=procs[i];
+      try{{ if(root.matches&&root.matches(r.base)) hideEl(root,r); }}catch{{}}
       let nodes;
-      try{{ nodes=document.querySelectorAll(r.base); }}catch{{ continue; }}
-      for(let j=0;j<nodes.length;j++){{
-        const el=nodes[j];
-        if(el.__crAdHid) continue;
-        const txt=(el.textContent||'');
-        if(!txt.includes(r.text)) continue;
-        let target=el;
-        if(r.upward_sel){{
-          try{{ target=el.closest(r.upward_sel); }}catch{{ target=null; }}
-        }}else if(r.upward_n>0){{
-          let cur=el;
-          for(let k=0;k<r.upward_n&&cur;k++) cur=cur.parentElement;
-          target=cur;
-        }}
-        if(target&&target!==document.body&&target!==document.documentElement){{
-          target.style.setProperty('display','none','important');
-          target.style.setProperty('visibility','hidden','important');
-          el.__crAdHid=true;
-        }}
-      }}
+      try{{ nodes=root.querySelectorAll(r.base); }}catch{{ continue; }}
+      const lim=nodes.length>400?400:nodes.length;
+      for(let j=0;j<lim;j++) hideEl(nodes[j],r);
     }}
   }};
   const boot=()=>{{
     applyCss();
-    runProcs();
+    if(document.body) scanRoot(document.body);
     if(window.__crAdObserver){{
       try{{ window.__crAdObserver.disconnect(); }}catch{{}}
       window.__crAdObserver=null;
     }}
-    if(document.documentElement){{
+    const obsTarget=procs.length>0?document.documentElement:(document.head||document.documentElement);
+    if(obsTarget){{
       let raf=0;
       let lastProcMs=0;
-      const mo=new MutationObserver(()=>{{
+      let scanFull=false;
+      const pendingRoots=new Set();
+      const flushProcs=()=>{{
+        raf=0;
+        if(document.hidden) return;
+        lastProcMs=performance.now();
+        if(scanFull){{
+          scanFull=false;
+          pendingRoots.clear();
+          if(document.body) scanRoot(document.body);
+          return;
+        }}
+        if(!pendingRoots.size) return;
+        const batch=Array.from(pendingRoots);
+        pendingRoots.clear();
+        for(let i=0;i<batch.length;i++){{
+          const n=batch[i];
+          if(n&&n.isConnected) scanRoot(n);
+        }}
+      }};
+      const mo=new MutationObserver((records)=>{{
         if(!document.getElementById('__cbrowser_adblock_css')) applyCss();
-        if(procs.length&&!raf){{
+        if(!procs.length) return;
+        if(!scanFull){{
+          for(let i=0;i<records.length;i++){{
+            const added=records[i].addedNodes;
+            if(!added||!added.length) continue;
+            for(let j=0;j<added.length;j++){{
+              const n=added[j];
+              if(n&&n.nodeType===1){{
+                pendingRoots.add(n);
+                if(pendingRoots.size>60){{ scanFull=true; pendingRoots.clear(); break; }}
+              }}
+            }}
+            if(scanFull) break;
+          }}
+        }}
+        if((scanFull||pendingRoots.size)&&!raf&&!document.hidden){{
           const now=performance.now();
-          if(now-lastProcMs>=120){{
-            raf=requestAnimationFrame(()=>{{ raf=0; lastProcMs=performance.now(); runProcs(); }});
+          if(now-lastProcMs>=250){{
+            raf=requestAnimationFrame(flushProcs);
           }}
         }}
       }});
-      mo.observe(document.documentElement,{{childList:true,subtree:procs.length>0}});
+      mo.observe(obsTarget,{{childList:true,subtree:procs.length>0}});
       window.__crAdObserver=mo;
     }}
   }};
@@ -4612,5 +4650,10 @@ news.kr##.sponsored-card:has-text(광고):upward(2)
         assert!(remove_matching_whitelist_entries("www.youtube.com", &mut wl));
         assert_eq!(wl, vec!["gemini.google.com".to_string()]);
         assert!(!remove_matching_whitelist_entries("www.youtube.com", &mut wl));
+
+        // Cosmetic observer must use incremental addedNodes scanning & pause when document.hidden
+        assert!(yt_script.contains("records[i].addedNodes"));
+        assert!(yt_script.contains("if(document.hidden) return;"));
+        assert!(yt_script.contains("procs.length>0?document.documentElement:(document.head||document.documentElement)"));
     }
 }
