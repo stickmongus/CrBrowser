@@ -2454,7 +2454,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.4 (최신 · 기존 버그 3건 수정 및 중복 CDP 호출 · Fetch 재무장 순서 보호)</h2>
+        <h2>v2.12.5 (최신 · WebView2 백그라운드 탭 LOW 메모리 모드 &amp; 작업 관리자 비동기 측정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>WebView2 공식 <code>SetMemoryUsageTargetLevel(LOW)</code> 자동 적용</b>: 화면에서 가려진 백그라운드 탭과 최소화 상태의 비오디오 탭을 즉시 저메모리 모드로 전환해 V8/Blink 캐시를 회수하고, 탭 활성화 또는 소리 재생 시작 시 즉시 <code>NORMAL</code>로 복귀(탭별 캐시로 불필요한 COM 호출 0건)<br>
+          • <b>작업 관리자 메모리 측정(<code>measure_browser_memory_mb</code>) 백그라운드 비동기화</b>: <code>crbrowser://tasks</code> 조회 시 UI 스레드에서 최대 4,096개 프로세스를 동기 순회하던 작업을 백그라운드 스레드로 분리해 화면 끊김 원천 차단
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.4 (기존 버그 3건 수정 및 중복 CDP 호출 · Fetch 재무장 순서 보호)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>기존 버그 3건 수정</b>: 창 종료 대기 중 <code>TIMER_TAB_DRAG</code> 타이머 잔존 제거, 설정 저장 시 <code>accent_color</code>·<code>custom_search_url</code>·<code>home_url</code>·<code>theme</code> 즉시 정규화/검증, 설정에서 <b>YouTube Shorts 숨김</b>·<b>쿠키 배너 차단</b> OFF 시 열려 있는 탭의 스타일시트(<code>#__cr_yt_shorts_css</code>·<code>#__cr_cookie_css</code>) 즉시 제거<br>
           • <b>중복 CDP 호출 캐싱</b>: 매 페이지 이동마다 반복 전송되던 <code>Emulation.setAutoDarkModeOverride</code>와 <code>Emulation.setEmulatedMedia</code>를 탭별 캐시로 값이 바뀔 때/최초 생성 시에만 호출하도록 경량화<br>

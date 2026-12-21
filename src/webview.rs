@@ -19,8 +19,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment6, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NavigationCompletedEventArgs2, ICoreWebView2NewWindowRequestedEventArgs,
     ICoreWebView2Profile2, ICoreWebView2Profile7, ICoreWebView2Settings2, ICoreWebView2Settings4,
-    ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_2,
-    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8, ICoreWebView2_9,
+    ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_19,
+    ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8,
+    ICoreWebView2_9,
     COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
     COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY,
     COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
@@ -43,6 +44,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
     COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
     COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
@@ -167,6 +169,48 @@ fn set_theme_bg(app: &BrowserApp, ctrl: &ICoreWebView2Controller) {
         let color = theme_bg_color(app);
         unsafe {
             let _ = c2.SetDefaultBackgroundColor(color);
+        }
+    }
+}
+
+#[inline]
+fn should_use_low_memory_target(is_visible: bool, is_audible: bool) -> bool {
+    !is_visible && !is_audible
+}
+
+/// Applies WebView2's official `ICoreWebView2_19::SetMemoryUsageTargetLevel` (LOW for hidden,
+/// non-audible tabs; NORMAL for visible or audio-playing tabs) using per-tab caching so
+/// unchanged tabs incur zero COM calls during window resize or focus changes.
+pub fn sync_tabs_memory_target_level(app: &BrowserApp, window_minimized: bool) {
+    let updates: Vec<(ICoreWebView2, bool)> = {
+        let mut st = app.state.borrow_mut();
+        let left_id = st.left_tab_id;
+        let right_id = st.right_tab_id;
+        let mut out = Vec::new();
+        for t in &mut st.tabs {
+            let Some(wv) = t.webview.as_ref() else {
+                continue;
+            };
+            let is_visible = !window_minimized
+                && (Some(t.id) == left_id || Some(t.id) == right_id);
+            let want_low = should_use_low_memory_target(is_visible, t.audible);
+            if t.memory_low_applied != Some(want_low) {
+                t.memory_low_applied = Some(want_low);
+                out.push((wv.clone(), want_low));
+            }
+        }
+        out
+    };
+    for (wv, want_low) in updates {
+        if let Ok(wv19) = wv.cast::<ICoreWebView2_19>() {
+            let level = if want_low {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            unsafe {
+                let _ = wv19.SetMemoryUsageTargetLevel(level);
+            }
         }
     }
 }
@@ -1087,6 +1131,7 @@ fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
             t.fetch_adblock_active = None;
             t.cdp_auto_dark_applied = None;
             t.cdp_reduced_motion_applied = false;
+            t.memory_low_applied = None;
             t.early_adblock_script_id = None;
             t.early_adblock_desired = false;
             t.early_adblock_gen = t.early_adblock_gen.wrapping_add(1);
@@ -2766,6 +2811,10 @@ fn configure_content_webview(
             if let Some(tab) = app_c.state.borrow_mut().tab_by_id_mut(tab_id) {
                 tab.audible = playing.as_bool();
             }
+            let minimized = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsIconic(app_c.hwnd.get()).as_bool()
+            };
+            sync_tabs_memory_target_level(&app_c, minimized);
             push_ui_state(&app_c);
             Ok(())
         }));
@@ -4183,11 +4232,22 @@ pub fn flush_ui_state_now(app: &BrowserApp) {
 }
 
 fn build_internal_page_data_json(app: &BrowserApp, display_url: &str) -> Option<String> {
+    build_internal_page_data_json_ex(app, display_url, true)
+}
+
+fn build_internal_page_data_json_ex(
+    app: &BrowserApp,
+    display_url: &str,
+    allow_async_mem_refresh: bool,
+) -> Option<String> {
     let route = pages::internal_route_name(display_url);
     let include_workspace = route == "code";
     let include_tasks = route == "tasks";
     let task_manager = if include_tasks {
-        let (host_mb, webview_mb, webview_procs) = crate::window::measure_browser_memory_mb();
+        let mem = crate::window::cached_browser_memory_mb();
+        if allow_async_mem_refresh {
+            crate::window::spawn_measure_browser_memory(app.hwnd.get(), false);
+        }
         let st = app.state.borrow();
         let focused_id = st.focused_tab_id();
         let tab_rows: Vec<Value> = st
@@ -4207,9 +4267,9 @@ fn build_internal_page_data_json(app: &BrowserApp, display_url: &str) -> Option<
             })
             .collect();
         json!({
-            "host_mb": host_mb,
-            "webview_mb": webview_mb,
-            "webview_procs": webview_procs,
+            "host_mb": mem.host_mb,
+            "webview_mb": mem.webview_mb,
+            "webview_procs": mem.webview_procs,
             "tabs": tab_rows,
         })
     } else {
@@ -4299,6 +4359,25 @@ fn load_internal_page(app: &BrowserApp, tab_id: u64, wv: &ICoreWebView2, display
             if let Some(t) = app.state.borrow_mut().tab_by_id_mut(tab_id) {
                 t.pending_internal_load = false;
                 t.loading = false;
+            }
+        }
+    }
+}
+
+pub fn handle_memory_measured(app: &BrowserApp, _sample: crate::window::MemorySample) {
+    let task_tabs: Vec<(ICoreWebView2, String)> = {
+        let st = app.state.borrow();
+        st.tabs
+            .iter()
+            .filter(|t| pages::is_internal_url(&t.url) && pages::internal_route_name(&t.url) == "tasks")
+            .filter_map(|t| t.webview.clone().map(|wv| (wv, t.url.clone())))
+            .collect()
+    };
+    for (wv, url) in task_tabs {
+        if let Some(s) = build_internal_page_data_json_ex(app, &url, false) {
+            let w = to_wide(&s);
+            unsafe {
+                let _ = wv.PostWebMessageAsJson(PCWSTR(w.as_ptr()));
             }
         }
     }
@@ -4702,7 +4781,9 @@ fn suspend_other_tabs(app: &Rc<BrowserApp>, keep_id: u64) {
     for (tid, wv) in targets {
         suspend_tab_wv(app, tid, &wv);
     }
+    sync_tabs_memory_target_level(app, false);
     app.trim_process_memory();
+    crate::window::spawn_measure_browser_memory(app.hwnd.get(), true);
     app.state.borrow_mut().set_toast(
         if count > 0 {
             format!("다른 탭 {count}개를 절전 모드로 전환했습니다")
@@ -5429,6 +5510,7 @@ fn recreate_tab_webview(app: &Rc<BrowserApp>, tab_id: u64) {
         t.fetch_adblock_active = None;
         t.cdp_auto_dark_applied = None;
         t.cdp_reduced_motion_applied = false;
+        t.memory_low_applied = None;
         t.early_adblock_script_id = None;
         t.early_adblock_desired = false;
         t.early_adblock_gen = t.early_adblock_gen.wrapping_add(1);
@@ -6314,7 +6396,9 @@ fn optimize_memory_now(app: &Rc<BrowserApp>) {
     for (tid, wv) in targets {
         suspend_tab_wv(app, tid, &wv);
     }
+    sync_tabs_memory_target_level(app, false);
     app.trim_process_memory();
+    crate::window::spawn_measure_browser_memory(app.hwnd.get(), true);
     app.state.borrow_mut().set_toast(
         if count > 0 {
             format!("메모리 최적화 완료 (백그라운드 탭 {count}개 절전 전환)")
@@ -8536,6 +8620,9 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 Some((t.webview.clone()?, url))
             });
             if let Some((wv, url)) = target {
+                if pages::internal_route_name(&url) == "tasks" {
+                    crate::window::spawn_measure_browser_memory(app.hwnd.get(), true);
+                }
                 push_internal_page_data(app, &wv, &url);
             }
         }
@@ -13007,5 +13094,13 @@ mod detach_repro_tests {
         assert!(is_spotify_host("spotify.com"));
         assert!(!is_spotify_host("notspotify.com"));
         assert!(!is_spotify_host("naver.com"));
+    }
+
+    #[test]
+    fn memory_target_level_protects_visible_and_audible_tabs() {
+        assert!(!should_use_low_memory_target(true, false));
+        assert!(!should_use_low_memory_target(true, true));
+        assert!(!should_use_low_memory_target(false, true));
+        assert!(should_use_low_memory_target(false, false));
     }
 }

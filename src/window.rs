@@ -867,6 +867,14 @@ const RESIZE_BORDER_LOGICAL: i32 = 5;
 
 /// Safe in-process async event channel — replaces raw heap pointers in `LPARAM` so external
 /// processes cannot trigger arbitrary pointer frees via `PostMessageW`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemorySample {
+    pub host_mb: f64,
+    pub webview_mb: f64,
+    pub webview_procs: usize,
+    pub updated_ms: u64,
+}
+
 pub enum AppAsyncEvent {
     Update(crate::updater::UpdateCheckOutcome),
     Translate(crate::extensions::TranslateOutcome),
@@ -876,6 +884,7 @@ pub enum AppAsyncEvent {
     CrxInstall(crate::ext_store::CrxInstallOutcome),
     AdblockUpdated(crate::adblock::AdblockUpdateOutcome),
     DirectDownload(crate::updater::DirectDownloadEvent),
+    MemoryMeasured(MemorySample),
 }
 
 fn async_event_queue() -> &'static Mutex<VecDeque<(isize, AppAsyncEvent)>> {
@@ -1278,6 +1287,7 @@ impl BrowserApp {
                     let _ = ctrl.SetIsVisible(false);
                 }
             }
+            crate::webview::sync_tabs_memory_target_level(self, true);
             return;
         }
 
@@ -1402,6 +1412,8 @@ impl BrowserApp {
                 }
             }
         }
+
+        crate::webview::sync_tabs_memory_target_level(self, false);
 
         unsafe {
             let _ = InvalidateRect(hwnd, None, false);
@@ -2678,6 +2690,71 @@ impl BrowserApp {
     }
 }
 
+static LAST_MEM_SAMPLE: OnceLock<Mutex<MemorySample>> = OnceLock::new();
+static MEM_MEASURE_INFLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn cached_browser_memory_mb() -> MemorySample {
+    LAST_MEM_SAMPLE
+        .get_or_init(|| Mutex::new(MemorySample::default()))
+        .lock()
+        .map(|g| *g)
+        .unwrap_or_default()
+}
+
+/// Measures CrBrowser + WebView2 process RAM on a background thread (never blocking the Win32 UI thread)
+/// and posts `AppAsyncEvent::MemoryMeasured` back to `hwnd`.
+pub fn spawn_measure_browser_memory(hwnd: HWND, force: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let now = crate::storage::now_millis();
+    if !force {
+        let prev = cached_browser_memory_mb();
+        if prev.updated_ms > 0 && now.saturating_sub(prev.updated_ms) < 2_000 {
+            return;
+        }
+    }
+    if MEM_MEASURE_INFLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                MEM_MEASURE_INFLIGHT.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _guard = Guard;
+        let (host_mb, webview_mb, webview_procs) = measure_browser_memory_mb();
+        let sample = MemorySample {
+            host_mb,
+            webview_mb,
+            webview_procs,
+            updated_ms: crate::storage::now_millis(),
+        };
+        if let Ok(mut g) = LAST_MEM_SAMPLE
+            .get_or_init(|| Mutex::new(MemorySample::default()))
+            .lock()
+        {
+            *g = sample;
+        }
+        post_async_event(
+            HWND(hwnd_raw as *mut std::ffi::c_void),
+            AppAsyncEvent::MemoryMeasured(sample),
+        );
+    });
+}
+
 /// Returns `(crbrowser_host_mb, webview2_total_mb, webview2_process_count)`.
 pub fn measure_browser_memory_mb() -> (f64, f64, usize) {
     let mut host_bytes: usize = 0;
@@ -3524,6 +3601,9 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         AppAsyncEvent::DirectDownload(ev) => {
                             webview::handle_direct_download_event(&app, ev)
+                        }
+                        AppAsyncEvent::MemoryMeasured(sample) => {
+                            webview::handle_memory_measured(&app, sample)
                         }
                     }
                 }
