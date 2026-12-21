@@ -1626,6 +1626,373 @@ pub const TTS_READER_JS: &str = r##"
 })();
 "##;
 
+/// Android-style contrast-preserving Smart Dark Mode engine:
+/// - Auto-skips pages that already render a native dark background (YouTube/GitHub/Gemini dark)
+/// - Remaps light backgrounds -> deep charcoal surfaces (preserving subtle tinted hues like Drive selection)
+/// - Lifts dark text -> WCAG-readable light/pastel hues (never black-on-dark invisible text)
+/// - Lifts monochrome dark SVG UI icons while preserving colored brand icons, photos, videos, and canvas
+/// - Uses incremental MutationObserver + rAF batching + WeakMap original style backup for instant clean disable
+pub const SMART_DARK_JS: &str = r##"
+(function() {
+  if (window.__crSmartDarkEnable) {
+    window.__crSmartDarkEnable();
+    return;
+  }
+
+  const BASE_ID = '__cr_smart_dark_base';
+  const SKIP_TAGS = new Set([
+    'IMG', 'VIDEO', 'AUDIO', 'PICTURE', 'CANVAS', 'SCRIPT', 'STYLE',
+    'LINK', 'META', 'NOSCRIPT', 'HEAD', 'SOURCE', 'IFRAME', 'BR', 'WBR'
+  ]);
+  const SVG_TAGS = new Set([
+    'SVG', 'PATH', 'CIRCLE', 'RECT', 'POLYGON', 'POLYLINE', 'LINE', 'ELLIPSE', 'G', 'USE'
+  ]);
+  const COLOR_RE = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/;
+
+  let active = false;
+  let mutating = false;
+  let observer = null;
+  let rafId = 0;
+  let visBound = false;
+  const origStyles = new WeakMap();
+  const touched = new Set();
+  const queue = new Set();
+
+  function parseRgb(str) {
+    if (!str || str === 'none' || str === 'transparent') return null;
+    const m = COLOR_RE.exec(str);
+    if (!m) return null;
+    return [
+      parseFloat(m[1]),
+      parseFloat(m[2]),
+      parseFloat(m[3]),
+      m[4] === undefined ? 1 : parseFloat(m[4]),
+    ];
+  }
+
+  function relLum(r, g, b) {
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  }
+
+  function rgbToHsl(r, g, b) {
+    r /= 255; g /= 255; b /= 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b);
+    let h = 0, s = 0;
+    const l = (max + min) / 2;
+    if (max !== min) {
+      const d = max - min;
+      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+      else if (max === g) h = ((b - r) / d + 2) / 6;
+      else h = ((r - g) / d + 4) / 6;
+    }
+    return [h, s, l];
+  }
+
+  function hslToRgb(h, s, l) {
+    if (s === 0) {
+      const v = Math.round(l * 255);
+      return [v, v, v];
+    }
+    const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+    const p = 2 * l - q;
+    const hue = (t) => {
+      if (t < 0) t += 1;
+      if (t > 1) t -= 1;
+      if (t < 1 / 6) return p + (q - p) * 6 * t;
+      if (t < 1 / 2) return q;
+      if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+      return p;
+    };
+    return [
+      Math.round(hue(h + 1 / 3) * 255),
+      Math.round(hue(h) * 255),
+      Math.round(hue(h - 1 / 3) * 255),
+    ];
+  }
+
+  function fmtRgba(r, g, b, a) {
+    return a >= 0.999 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${+a.toFixed(3)})`;
+  }
+
+  function remapBg(c) {
+    if (!c || c[3] < 0.04) return null;
+    const [h, s, l] = rgbToHsl(c[0], c[1], c[2]);
+    if (l <= 0.52) return null;
+    // Neutral light surfaces (#fff -> #18191e, #f8f9fa -> #1e2028, #e8eaed -> #262933)
+    if (s < 0.14) {
+      const nl = Math.min(0.24, Math.max(0.105, 0.105 + (1 - l) * 0.28));
+      const [nr, ng, nb] = hslToRgb(225 / 360, 0.11, nl);
+      return fmtRgba(nr, ng, nb, c[3]);
+    }
+    // Tinted light surfaces (e.g. Google Drive selected row, badges) keep recognizable hue
+    const nl = Math.min(0.28, Math.max(0.12, 0.12 + (1 - l) * 0.34));
+    const ns = Math.min(s, 0.48);
+    const [nr, ng, nb] = hslToRgb(h, ns, nl);
+    return fmtRgba(nr, ng, nb, c[3]);
+  }
+
+  function remapText(c) {
+    if (!c || c[3] < 0.05) return null;
+    const lum = relLum(c[0], c[1], c[2]);
+    if (lum >= 0.46) return null;
+    const [h, s, l] = rgbToHsl(c[0], c[1], c[2]);
+    if (s < 0.18) {
+      const nl = Math.min(0.92, Math.max(0.76, 0.92 - l * 0.32));
+      const [nr, ng, nb] = hslToRgb(220 / 360, 0.08, nl);
+      return fmtRgba(nr, ng, nb, c[3]);
+    }
+    // Colored text (links, warnings, status labels): boost lightness into readable dark-theme pastel
+    const nl = Math.min(0.84, Math.max(0.68, 0.88 - l * 0.34));
+    const ns = Math.min(0.95, Math.max(s, 0.55));
+    const [nr, ng, nb] = hslToRgb(h, ns, nl);
+    return fmtRgba(nr, ng, nb, c[3]);
+  }
+
+  function remapBorder(c) {
+    if (!c || c[3] < 0.05) return null;
+    const [h, s, l] = rgbToHsl(c[0], c[1], c[2]);
+    if (l <= 0.58) return null;
+    const nl = Math.min(0.34, Math.max(0.22, 0.22 + (1 - l) * 0.26));
+    const ns = Math.min(s, 0.22);
+    const [nr, ng, nb] = hslToRgb(s < 0.1 ? 225 / 360 : h, ns, nl);
+    return fmtRgba(nr, ng, nb, c[3]);
+  }
+
+  function remapSvgMono(c) {
+    if (!c || c[3] < 0.05) return null;
+    const lum = relLum(c[0], c[1], c[2]);
+    if (lum >= 0.42) return null;
+    const [, s, l] = rgbToHsl(c[0], c[1], c[2]);
+    // Keep colored logos/folder icons intact; lift only monochrome dark UI icons
+    if (s >= 0.25) return null;
+    const nl = Math.min(0.88, Math.max(0.74, 0.88 - l * 0.25));
+    const [nr, ng, nb] = hslToRgb(220 / 360, 0.08, nl);
+    return fmtRgba(nr, ng, nb, c[3]);
+  }
+
+  function setProp(el, prop, val) {
+    let rec = origStyles.get(el);
+    if (!rec) {
+      rec = new Map();
+      origStyles.set(el, rec);
+    }
+    if (!rec.has(prop)) {
+      rec.set(prop, [el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]);
+    }
+    el.style.setProperty(prop, val, 'important');
+    touched.add(el);
+  }
+
+  function isPageNativelyDark() {
+    try {
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      if (meta) {
+        const mc = (meta.getAttribute('content') || '').toLowerCase();
+        if (mc.includes('dark') && !mc.includes('light')) return true;
+      }
+      for (const node of [document.body, document.documentElement]) {
+        if (!node) continue;
+        const bg = parseRgb(getComputedStyle(node).backgroundColor);
+        if (bg && bg[3] > 0.5 && relLum(bg[0], bg[1], bg[2]) < 0.28) return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function ensureBaseStyle() {
+    if (document.getElementById(BASE_ID)) return;
+    const s = document.createElement('style');
+    s.id = BASE_ID;
+    s.textContent = `
+      html[data-cr-smart-dark="1"] { color-scheme: dark !important; background-color: #18191e !important; color: #e8eaed !important; }
+      html[data-cr-smart-dark="1"] body { background-color: #18191e !important; color: #e8eaed !important; }
+      html[data-cr-smart-dark="1"] input, html[data-cr-smart-dark="1"] textarea, html[data-cr-smart-dark="1"] select {
+        color-scheme: dark !important;
+      }
+      html[data-cr-smart-dark="1"] ::placeholder { color: #9aa0a6 !important; opacity: 1 !important; }
+    `;
+    (document.head || document.documentElement).appendChild(s);
+  }
+
+  function processElement(el) {
+    if (!el || el.nodeType !== 1) return;
+    const tag = el.tagName ? el.tagName.toUpperCase() : '';
+    if (SKIP_TAGS.has(tag)) return;
+    let cs;
+    try {
+      cs = getComputedStyle(el);
+    } catch {
+      return;
+    }
+    if (!cs) return;
+
+    if (SVG_TAGS.has(tag)) {
+      const nf = remapSvgMono(parseRgb(cs.fill));
+      if (nf) setProp(el, 'fill', nf);
+      const ns = remapSvgMono(parseRgb(cs.stroke));
+      if (ns) setProp(el, 'stroke', ns);
+      return;
+    }
+
+    const nbg = remapBg(parseRgb(cs.backgroundColor));
+    if (nbg) setProp(el, 'background-color', nbg);
+
+    const nfg = remapText(parseRgb(cs.color));
+    if (nfg) setProp(el, 'color', nfg);
+
+    if (cs.borderTopWidth !== '0px') {
+      const nb = remapBorder(parseRgb(cs.borderTopColor));
+      if (nb) setProp(el, 'border-top-color', nb);
+    }
+    if (cs.borderRightWidth !== '0px') {
+      const nb = remapBorder(parseRgb(cs.borderRightColor));
+      if (nb) setProp(el, 'border-right-color', nb);
+    }
+    if (cs.borderBottomWidth !== '0px') {
+      const nb = remapBorder(parseRgb(cs.borderBottomColor));
+      if (nb) setProp(el, 'border-bottom-color', nb);
+    }
+    if (cs.borderLeftWidth !== '0px') {
+      const nb = remapBorder(parseRgb(cs.borderLeftColor));
+      if (nb) setProp(el, 'border-left-color', nb);
+    }
+
+    const bgImg = cs.backgroundImage;
+    if (bgImg && bgImg !== 'none' && bgImg.includes('gradient(') && /rgba?\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5]/.test(bgImg)) {
+      const darkGrad = bgImg.replace(/rgba?\(\s*25[0-5]\s*,\s*25[0-5]\s*,\s*25[0-5](\s*,\s*[\d.]+)?\s*\)/g, (_, a) =>
+        a ? `rgba(24, 25, 30${a})` : 'rgb(24, 25, 30)'
+      );
+      setProp(el, 'background-image', darkGrad);
+    }
+  }
+
+  function enqueueSubtree(root) {
+    if (!root || root.nodeType !== 1) return;
+    queue.add(root);
+    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (let i = 0; i < all.length; i++) queue.add(all[i]);
+    scheduleFlush();
+  }
+
+  function flushQueue() {
+    rafId = 0;
+    if (!active || document.hidden || queue.size === 0) return;
+    mutating = true;
+    try {
+      let processed = 0;
+      for (const el of queue) {
+        queue.delete(el);
+        if (el.isConnected) processElement(el);
+        if (++processed >= 280) break;
+      }
+    } finally {
+      mutating = false;
+    }
+    if (queue.size > 0 && active) scheduleFlush();
+  }
+
+  function scheduleFlush() {
+    if (!rafId && active && !document.hidden) {
+      rafId = requestAnimationFrame(flushQueue);
+    }
+  }
+
+  function enable() {
+    if (active) {
+      if (document.body) enqueueSubtree(document.body);
+      return;
+    }
+    if (isPageNativelyDark()) return;
+    active = true;
+    document.documentElement.dataset.crSmartDark = '1';
+    ensureBaseStyle();
+
+    mutating = true;
+    try {
+      const root = document.body || document.documentElement;
+      if (root) {
+        processElement(root);
+        const all = root.querySelectorAll('*');
+        const immediate = Math.min(all.length, 600);
+        for (let i = 0; i < immediate; i++) processElement(all[i]);
+        for (let i = immediate; i < all.length; i++) queue.add(all[i]);
+      }
+    } finally {
+      mutating = false;
+    }
+    if (queue.size > 0) scheduleFlush();
+
+    if (!observer) {
+      observer = new MutationObserver((mutations) => {
+        if (!active || mutating) return;
+        for (const m of mutations) {
+          if (m.type === 'childList') {
+            for (const n of m.addedNodes) {
+              if (n.nodeType === 1) enqueueSubtree(n);
+            }
+          } else if (m.type === 'attributes' && m.target && m.target.nodeType === 1) {
+            queue.add(m.target);
+            scheduleFlush();
+          }
+        }
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class'],
+      });
+    }
+    if (!visBound) {
+      visBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && active && queue.size > 0) scheduleFlush();
+      });
+    }
+  }
+
+  function disable() {
+    active = false;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    queue.clear();
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    const base = document.getElementById(BASE_ID);
+    if (base) base.remove();
+    delete document.documentElement.dataset.crSmartDark;
+
+    mutating = true;
+    try {
+      for (const el of touched) {
+        const rec = origStyles.get(el);
+        if (!rec) continue;
+        for (const [prop, [origVal, origPrio]] of rec.entries()) {
+          if (origVal) el.style.setProperty(prop, origVal, origPrio || '');
+          else el.style.removeProperty(prop);
+        }
+        origStyles.delete(el);
+      }
+      touched.clear();
+    } finally {
+      mutating = false;
+    }
+  }
+
+  window.__crSmartDarkEnable = enable;
+  window.__crSmartDarkDisable = disable;
+  enable();
+})();
+"##;
+
+pub const SMART_DARK_DISABLE_JS: &str =
+    "if (typeof window.__crSmartDarkDisable === 'function') window.__crSmartDarkDisable();";
+
 #[cfg(test)]
 mod tests {
     use super::*;

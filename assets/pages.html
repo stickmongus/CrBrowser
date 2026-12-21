@@ -1296,11 +1296,11 @@ function renderSettings() {
           </div>
         </div>
         <div class="row">
-          <div class="row-info"><div class="row-title">웹 페이지 강제 다크모드 (Auto Dark)</div><div class="row-sub">구글 드라이브·문서·네이버 등 다크모드를 기본 제공하지 않는 웹사이트를 Chromium 네이티브 다크모드로 자동 변환합니다 (주소창 자물쇠·3점 메뉴에서 사이트별 개별 설정 가능)</div></div>
+          <div class="row-info"><div class="row-title">웹 페이지 스마트 다크모드 (안드로이드 스타일)</div><div class="row-sub">구글 드라이브·문서·네이버 등 밝은 웹사이트의 배경과 글자·단색 아이콘 대비를 자동 보정하고 이미지·자체 다크모드 사이트는 원형 유지합니다 (주소창 자물쇠·3점 메뉴에서 사이트별 설정 가능)</div></div>
           <label class="switch"><input type="checkbox" id="s-force-dark" ${s.force_dark_web?'checked':''}><span class="slider"></span></label>
         </div>
-        ${(s.force_dark_sites || []).length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">강제 다크모드 개별 적용 사이트:</div><div class="tag-list" id="wl-dark-on"></div></div>` : ''}
-        ${(s.force_dark_excluded_sites || []).length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">강제 다크모드 예외 사이트:</div><div class="tag-list" id="wl-dark-off"></div></div>` : ''}
+        ${(s.force_dark_sites || []).length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">스마트 다크모드 개별 적용 사이트:</div><div class="tag-list" id="wl-dark-on"></div></div>` : ''}
+        ${(s.force_dark_excluded_sites || []).length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">스마트 다크모드 예외 사이트:</div><div class="tag-list" id="wl-dark-off"></div></div>` : ''}
         <div class="row">
           <div class="row-info"><div class="row-title">북마크바 표시</div><div class="row-sub">Ctrl+Shift+B</div></div>
           <label class="switch"><input type="checkbox" id="s-bmbar" ${s.show_bookmark_bar?'checked':''}><span class="slider"></span></label>
@@ -2482,7 +2482,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.9 (최신 · F12 개발자 도구(DevTools) 작업 표시줄 분리·WebView2 아이콘 문제 해결)</h2>
+        <h2>v2.12.10 (최신 · 안드로이드 스타일 스마트 다크모드 엔진 — 글자·아이콘 가독성 보정 및 이미지/네이티브 다크 보호)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>스마트 다크모드 엔진(<code>SMART_DARK_JS</code>)으로 전면 교체</b>: 구글 드라이브·문서 등 복잡한 웹앱에서 글자·아이콘이 안 보이게 깨지던 Chromium 강제 반전(<code>Emulation.setAutoDarkModeOverride</code>)을 제거하고, 밝은 배경만 어둡게 낮추면서 어두운 글자와 단색 SVG 아이콘은 가독성 높은 밝은 톤으로 자동 보정하는 안드로이드 스타일 동적 대비 엔진을 적용했습니다.<br>
+          • <b>이미지 · 컬러 아이콘 · 네이티브 다크 사이트 완벽 보호</b>: 사진·영상·캔버스·컬러 브랜드 아이콘(Google Drive/Docs 등)은 전혀 반전하지 않으며, YouTube·GitHub·Gemini처럼 이미 자체 다크모드가 적용된 페이지는 자동 감지해 건너뜁니다.<br>
+          • <b>즉시 원복 &amp; 실기 검증</b>: 주소창 자물쇠 또는 3점 메뉴에서 ON/OFF 시 새로고침 없이 즉시 전환·원복되며, WebView2 실기 테스트로 배경 어둡기·글자 대비·단색/컬러 SVG 처리·원복·네이티브 다크 자동 스킵을 검증했습니다.
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.9 (F12 개발자 도구(DevTools) 작업 표시줄 분리·WebView2 아이콘 문제 해결)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>F12 · Ctrl+Shift+I · 우클릭 검사(DevTools) 작업 표시줄 통합</b>: 앱 프로세스에 명시적 <code>AppUserModelID</code>(<code>CrBrowser.Desktop</code>)를 등록하고, WebView2 브라우저 프로세스 전용 경량 <code>SetWinEventHook</code>으로 개발자 도구 등 WebView2 최상위 창이 열릴 때마다 <code>PKEY_AppUserModel_ID</code>와 CrBrowser 아이콘(<code>WM_SETICON</code>)을 자동 적용해 파란색 WebView2 별도 아이콘이 작업 표시줄에 따로 뜨지 않고 CrBrowser 그룹으로 통합되도록 개선<br>
           • <b>설치 프로그램 바로가기 AppUserModelID 동기화</b>: 시작 메뉴·바탕화면 바로가기에 동일한 <code>AppUserModelID</code>를 기록해 작업 표시줄 고정 시에도 아이콘이 분리되지 않도록 일치

@@ -655,9 +655,9 @@ function renderMainSubmenu(key, s) {
     wrap.appendChild(menuItem('pip', '영상 PiP 모드', '', 'pip'));
     wrap.appendChild(toggleMenuItem('mobile', '모바일 뷰', '', 'mobile_view', !!act?.mobile_view));
     if (act && !act.is_internal && act.host) {
-      wrap.appendChild(toggleMenuItem('moon', '이 사이트 강제 다크모드', '', 'toggle_site_force_dark', !!act.auto_dark_site_enabled));
+      wrap.appendChild(toggleMenuItem('moon', '이 사이트 스마트 다크모드', '', 'toggle_site_force_dark', !!act.auto_dark_site_enabled));
     }
-    wrap.appendChild(toggleMenuItem('moon', '웹 강제 다크모드 (전체)', '', 'toggle_force_dark', !!s.settings.force_dark_web));
+    wrap.appendChild(toggleMenuItem('moon', '스마트 다크모드 (전체)', '', 'toggle_force_dark', !!s.settings.force_dark_web));
     wrap.appendChild(toggleMenuItem(s.all_muted ? 'volOn' : 'volOff', '모든 탭 음소거', 'Ctrl+Shift+M', 'mute_all', !!s.all_muted));
     wrap.appendChild(menuItem('search', '선택 텍스트 검색', 'Ctrl+Shift+F', 'search_selection'));
     wrap.appendChild(toggleMenuItem('swap', '검색 엔진 전환', 'Alt+S', 'cycle_search_engine', false, (s.settings.search_engine || 'google').toUpperCase()));
@@ -780,7 +780,7 @@ function renderMainMenu(s, resetPage = false) {
     mainEl.appendChild(sep());
     mainEl.appendChild(menuItem('search', '페이지에서 찾기', 'Ctrl+F', 'find_in_page'));
     mainEl.appendChild(menuItem('printer', '인쇄...', 'Ctrl+P', 'print'));
-    mainEl.appendChild(toggleMenuItem('moon', '웹 강제 다크모드', '', 'toggle_force_dark', !!s.settings.force_dark_web));
+    mainEl.appendChild(toggleMenuItem('moon', '스마트 다크모드 (전체)', '', 'toggle_force_dark', !!s.settings.force_dark_web));
     mainEl.appendChild(menuItem('code', '개발자 도구', 'F12', 'devtools'));
     mainEl.appendChild(sep());
     mainEl.appendChild(menuItem('x', '앱 창 닫기', '', 'exit', {}, true));
@@ -1401,7 +1401,7 @@ function renderCommandPalette(d) {
     ['바탕화면 앱 바로가기 만들기', '', 'ext', () => send('create_app_shortcut')],
     ['현재 화면 스크린샷 저장', '', 'camera', () => send('screenshot_visible')],
     ['전체 페이지 스크린샷 저장', '', 'camera', () => send('screenshot_full')],
-    ['웹 강제 다크모드 전환', '', 'moon', () => send('toggle_force_dark')],
+    ['웹 스마트 다크모드 전환', '', 'moon', () => send('toggle_force_dark')],
     ['확장 기능 · 사용자 스크립트', '', 'puzzle', () => send('open_extensions')],
     ['코드 에디터 (VS Code)', '', 'terminal', () => send('open_code')],
     ['수동 메모리 최적화', 'Ctrl+M', 'zap', () => send('optimize_memory')],
@@ -1924,8 +1924,8 @@ function renderSiteInfo(d) {
       ${!d.is_internal && d.host ? `
         <label class="perm-row" style="cursor:${d.is_dark_theme ? 'pointer' : 'not-allowed'};opacity:${d.is_dark_theme ? '1' : '.55'};">
           <div>
-            <div>이 사이트 강제 다크모드</div>
-            <div style="font-size:11px;color:var(--muted);">${!d.is_dark_theme ? '라이트 테마에서는 비활성' : (d.force_dark_web ? '전체 자동 다크 활성 중 · 끄면 예외 처리' : '구글 드라이브·문서 등 밝은 사이트 자동 변환')}</div>
+            <div>이 사이트 스마트 다크모드</div>
+            <div style="font-size:11px;color:var(--muted);">${!d.is_dark_theme ? '라이트 테마에서는 비활성' : (d.force_dark_web ? '전체 스마트 다크 활성 중 · 끄면 예외 처리' : '글자·아이콘 대비 보정 & 이미지 유지 (안드로이드 스타일)')}</div>
           </div>
           <input type="checkbox" id="si-site-dark" ${d.site_auto_dark ? 'checked' : ''} ${d.is_dark_theme ? '' : 'disabled'}>
         </label>

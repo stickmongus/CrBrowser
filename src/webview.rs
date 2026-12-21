@@ -452,19 +452,17 @@ fn apply_content_color_scheme(
         }
     }
 
-    // 3. Re-apply CDP Emulation overrides when Auto Dark changes OR when a cross-origin navigation
-    //    commits (renderer process swap drops transient CDP Emulation.* overrides in Chromium/WebView2).
-    //    Same-origin SPA navigations match `cdp_emulation_origin` and incur zero redundant CDP calls.
+    // 3. Always keep Chromium's harsh Emulation.setAutoDarkModeOverride OFF (it makes dark text/icons
+    //    invisible on Google Drive/Docs/complex SPAs) and use CrBrowser's contrast-preserving Smart Dark
+    //    engine (`SMART_DARK_JS`) instead! Re-apply `prefers-reduced-motion: no-preference` on cross-origin commits.
     let origin_key = emulation_origin_key(tab_url, is_internal);
-    let (send_auto_dark, send_reduced_motion) = {
+    let (prev_auto_dark, send_clear_cdp_auto_dark, send_reduced_motion) = {
         let mut st = app.state.borrow_mut();
         if let Some(tab) = st.tab_by_id_mut(tab_id) {
             let origin_changed = tab.cdp_emulation_origin != origin_key;
-            let ad_changed =
-                tab.cdp_auto_dark_applied != Some(use_auto_dark) || (commit_origin && origin_changed);
-            if ad_changed {
-                tab.cdp_auto_dark_applied = Some(use_auto_dark);
-            }
+            let prev = tab.cdp_auto_dark_applied;
+            let need_clear_cdp = prev != Some(use_auto_dark) || (commit_origin && origin_changed);
+            tab.cdp_auto_dark_applied = Some(use_auto_dark);
             let rm_needed = !tab.cdp_reduced_motion_applied || (commit_origin && origin_changed);
             if rm_needed {
                 tab.cdp_reduced_motion_applied = true;
@@ -472,19 +470,18 @@ fn apply_content_color_scheme(
             if commit_origin {
                 tab.cdp_emulation_origin = origin_key;
             }
-            (ad_changed, rm_needed)
+            (prev, need_clear_cdp, rm_needed)
         } else {
-            (true, true)
+            (None, true, true)
         }
     };
     unsafe {
-        if send_auto_dark {
-            let params = if use_auto_dark {
-                w!(r#"{"enabled":true}"#)
-            } else {
-                w!("{}")
-            };
-            let _ = wv.CallDevToolsProtocolMethod(w!("Emulation.setAutoDarkModeOverride"), params, None);
+        if send_clear_cdp_auto_dark {
+            let _ = wv.CallDevToolsProtocolMethod(
+                w!("Emulation.setAutoDarkModeOverride"),
+                w!("{}"),
+                None,
+            );
         }
         if send_reduced_motion {
             // Ensure web app animations (e.g. Gemini thinking dots) stay active even when Windows
@@ -494,6 +491,15 @@ fn apply_content_color_scheme(
                 w!(r#"{"features":[{"name":"prefers-reduced-motion","value":"no-preference"}]}"#),
                 None,
             );
+        }
+        if !is_internal {
+            if use_auto_dark && (commit_origin || prev_auto_dark == Some(false)) {
+                let js_w = to_wide(extensions::SMART_DARK_JS);
+                let _ = wv.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+            } else if !use_auto_dark && prev_auto_dark == Some(true) {
+                let js_w = to_wide(extensions::SMART_DARK_DISABLE_JS);
+                let _ = wv.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+            }
         }
     }
 }
@@ -2663,6 +2669,7 @@ fn configure_content_webview(
                 ext_yt_shorts,
                 ext_cookie,
                 ext_tr,
+                apply_smart_dark,
                 matching_scripts,
             ) = {
                 let st = app_c.state.borrow();
@@ -2700,6 +2707,7 @@ fn configure_content_webview(
                     on_yt && s.ext_youtube_hide_shorts,
                     !internal && s.ext_cookie_blocker,
                     !internal && s.ext_inline_translate,
+                    !internal && s.is_auto_dark_enabled_for_url(&url),
                     scripts,
                 )
             };
@@ -2745,6 +2753,10 @@ fn configure_content_webview(
                     }
                     if ext_tr {
                         let js_w = to_wide(extensions::INLINE_TRANSLATE_JS);
+                        let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                    }
+                    if apply_smart_dark {
+                        let js_w = to_wide(extensions::SMART_DARK_JS);
                         let _ = wv_c.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
                     }
                     for (uid, kind, code) in matching_scripts {
@@ -8109,9 +8121,9 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 st.storage.save_settings();
                 st.set_toast(
                     if en {
-                        "웹 페이지 강제 다크모드 켜짐"
+                        "웹 페이지 스마트 다크모드 켜짐"
                     } else {
-                        "웹 페이지 강제 다크모드 꺼짐"
+                        "웹 페이지 스마트 다크모드 꺼짐"
                     },
                     "info",
                 );
@@ -8147,9 +8159,9 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                     if let Some((ref h, enabled)) = toggled {
                         st.storage.save_settings();
                         let msg = if enabled {
-                            format!("'{h}' 강제 다크모드 켜짐")
+                            format!("'{h}' 스마트 다크모드 켜짐")
                         } else {
-                            format!("'{h}' 강제 다크모드 꺼짐")
+                            format!("'{h}' 스마트 다크모드 꺼짐")
                         };
                         st.set_toast(msg, "info");
                     }
@@ -13819,6 +13831,126 @@ mod detach_repro_tests {
                 Some(crate::window::CRBROWSER_AUMID),
                 "DevTools window must carry CrBrowser AppUserModelID, got {found_aumid:?}"
             );
+        }
+        if com {
+            unsafe { CoUninitialize(); }
+        }
+    }
+
+    /// Real WebView2 smoke test: verifies SMART_DARK_JS darkens a light Google-Drive-style DOM
+    /// while lifting dark text & monochrome SVG icons to readable contrast, preserving colored
+    /// icons & images, cleanly reverting on disable, and auto-skipping native dark pages.
+    #[test]
+    #[ignore = "requires local WebView2 runtime and Win32 message loop"]
+    fn verify_smart_dark_preserves_contrast_and_skips_native_dark() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        {
+            let app = crate::window::BrowserApp::new(
+                true,
+                "default",
+                false,
+                Some("crbrowser://newtab".to_string()),
+                Some((-3000, -3000)),
+            );
+            crate::window::create_windows(&app).expect("create window");
+            init_environment(Rc::clone(&app));
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+            let mut ran = false;
+            let result_slot: Rc<std::cell::RefCell<Option<String>>> =
+                Rc::new(std::cell::RefCell::new(None));
+
+            while std::time::Instant::now() < deadline {
+                let mut msg = MSG::default();
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if !ran {
+                    let ready_wv = {
+                        let st = app.state.borrow();
+                        st.tabs
+                            .first()
+                            .filter(|t| t.internal_page_ready)
+                            .and_then(|t| t.webview.clone())
+                    };
+                    if let Some(wv) = ready_wv {
+                        ran = true;
+                        let test_script = format!(
+                            r##"(() => {{
+                                // 1. Build a light Google-Drive-style DOM
+                                document.head.innerHTML = '';
+                                document.body.innerHTML = `
+                                  <div id="drv" style="background-color:#ffffff;color:#1f1f1f;padding:12px;">
+                                    <span id="muted" style="color:#5f6368;">파일 목록</span>
+                                    <a id="lnk" style="color:#1a73e8;">내 드라이브</a>
+                                    <svg width="20" height="20"><path id="mono" fill="#444746" d="M0 0h10v10H0z"/><path id="col" fill="#4285f4" d="M0 0h10v10H0z"/></svg>
+                                  </div>`;
+                                document.documentElement.style.backgroundColor = '#ffffff';
+                                document.body.style.backgroundColor = '#ffffff';
+                                {smart_dark}
+                                const parse = (s) => (s.match(/[\d.]+/g) || []).map(Number);
+                                const lum = (c) => (0.2126*c[0] + 0.7152*c[1] + 0.0722*c[2]) / 255;
+                                const bgLum = lum(parse(getComputedStyle(document.getElementById('drv')).backgroundColor));
+                                const fgLum = lum(parse(getComputedStyle(document.getElementById('drv')).color));
+                                const monoLum = lum(parse(getComputedStyle(document.getElementById('mono')).fill));
+                                const colFill = getComputedStyle(document.getElementById('col')).fill;
+                                const activeFlag = document.documentElement.dataset.crSmartDark === '1';
+                                // 2. Disable cleanly
+                                window.__crSmartDarkDisable();
+                                const revertedBg = lum(parse(getComputedStyle(document.getElementById('drv')).backgroundColor));
+                                // 3. Native dark page must auto-skip
+                                document.documentElement.style.backgroundColor = '#0f0f0f';
+                                document.body.style.backgroundColor = '#0f0f0f';
+                                window.__crSmartDarkEnable();
+                                const skippedNativeDark = document.documentElement.dataset.crSmartDark !== '1';
+                                return {{
+                                  activeFlag,
+                                  bgDark: bgLum < 0.22,
+                                  fgReadable: fgLum > 0.72,
+                                  monoVisible: monoLum > 0.65,
+                                  colorPreserved: colFill === 'rgb(66, 133, 244)',
+                                  revertedLight: revertedBg > 0.95,
+                                  skippedNativeDark
+                                }};
+                            }})()"##,
+                            smart_dark = extensions::SMART_DARK_JS
+                        );
+                        let slot = Rc::clone(&result_slot);
+                        let cb = ExecuteScriptCompletedHandler::create(Box::new(move |_, res_json| {
+                            *slot.borrow_mut() = Some(res_json);
+                            Ok(())
+                        }));
+                        let w = to_wide(&test_script);
+                        unsafe {
+                            let _ = wv.ExecuteScript(PCWSTR(w.as_ptr()), &cb);
+                        }
+                    }
+                }
+                if result_slot.borrow().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            let got = result_slot.borrow().clone().unwrap_or_default();
+            app.finish_close();
+            crate::window::clear_all_windows();
+            let v: serde_json::Value = serde_json::from_str(&got)
+                .unwrap_or_else(|e| panic!("invalid smart dark test JSON ({got}): {e}"));
+            assert_eq!(v["activeFlag"], true, "expected activeFlag=true: {got}");
+            assert_eq!(v["bgDark"], true, "expected bgDark=true: {got}");
+            assert_eq!(v["fgReadable"], true, "expected fgReadable=true: {got}");
+            assert_eq!(v["monoVisible"], true, "expected monoVisible=true: {got}");
+            assert_eq!(v["colorPreserved"], true, "expected colorPreserved=true: {got}");
+            assert_eq!(v["revertedLight"], true, "expected revertedLight=true: {got}");
+            assert_eq!(v["skippedNativeDark"], true, "expected skippedNativeDark=true: {got}");
         }
         if com {
             unsafe { CoUninitialize(); }
