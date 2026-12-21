@@ -99,6 +99,7 @@ pub struct Tab {
     pub fetch_adblock_active: Option<bool>,
     pub cdp_auto_dark_applied: Option<bool>,
     pub cdp_reduced_motion_applied: bool,
+    pub cdp_emulation_origin: String,
     pub memory_low_applied: Option<bool>,
     pub early_adblock_script_id: Option<String>,
     pub early_adblock_desired: bool,
@@ -129,6 +130,7 @@ impl Tab {
         self.fetch_adblock_active = None;
         self.cdp_auto_dark_applied = None;
         self.cdp_reduced_motion_applied = false;
+        self.cdp_emulation_origin.clear();
         self.memory_low_applied = None;
         self.early_adblock_script_id = None;
         self.early_adblock_desired = false;
@@ -197,6 +199,7 @@ pub struct ActiveTabDetailDto {
     pub blocked_domains: Vec<(String, u32)>,
     pub site_custom_cosmetic_count: usize,
     pub adblock_site_enabled: bool,
+    pub auto_dark_site_enabled: bool,
     pub blocked_popups: Vec<String>,
     pub popup_site_allowed: bool,
     pub zoom_percent: u32,
@@ -265,6 +268,7 @@ pub struct ChromeActiveTabDto {
     pub is_bookmarked: bool,
     pub ads_blocked: u32,
     pub adblock_site_enabled: bool,
+    pub auto_dark_site_enabled: bool,
     pub blocked_popups: Vec<String>,
     pub zoom_percent: u32,
 }
@@ -534,6 +538,7 @@ impl BrowserState {
             fetch_adblock_active: None,
             cdp_auto_dark_applied: None,
             cdp_reduced_motion_applied: false,
+            cdp_emulation_origin: String::new(),
             memory_low_applied: None,
             early_adblock_script_id: None,
             early_adblock_desired: false,
@@ -1008,6 +1013,7 @@ impl BrowserState {
                 is_bookmarked: self.storage.is_bookmarked(&t.url),
                 ads_blocked: t.ads_blocked,
                 adblock_site_enabled,
+                auto_dark_site_enabled: self.storage.settings.is_auto_dark_enabled_for_url(&t.url),
                 blocked_popups: t.blocked_popups.clone(),
                 zoom_percent: (t.zoom * 100.0).round() as u32,
             }
@@ -1134,6 +1140,7 @@ impl BrowserState {
                 blocked_domains,
                 site_custom_cosmetic_count,
                 adblock_site_enabled,
+                auto_dark_site_enabled: self.storage.settings.is_auto_dark_enabled_for_url(&t.url),
                 blocked_popups: t.blocked_popups.clone(),
                 popup_site_allowed,
                 zoom_percent: (t.zoom * 100.0).round() as u32,
@@ -1384,6 +1391,7 @@ mod tests {
         t.fetch_adblock_active = Some(true);
         t.cdp_auto_dark_applied = Some(true);
         t.cdp_reduced_motion_applied = true;
+        t.cdp_emulation_origin = "https://drive.google.com".into();
         t.memory_low_applied = Some(true);
         t.early_adblock_script_id = Some("s1".into());
         t.early_adblock_desired = true;
@@ -1402,6 +1410,7 @@ mod tests {
         assert_eq!(t.fetch_adblock_active, None);
         assert_eq!(t.cdp_auto_dark_applied, None);
         assert!(!t.cdp_reduced_motion_applied);
+        assert!(t.cdp_emulation_origin.is_empty());
         assert_eq!(t.memory_low_applied, None);
         assert_eq!(t.early_adblock_script_id, None);
         assert!(!t.early_adblock_desired);

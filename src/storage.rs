@@ -50,6 +50,8 @@ pub struct Settings {
     pub accent_color: String,
     pub theme: String,
     pub force_dark_web: bool,
+    pub force_dark_sites: Vec<String>,
+    pub force_dark_excluded_sites: Vec<String>,
     pub auto_sleep_minutes: u32,
     pub ads_blocked_total: u64,
     pub window_bounds: Option<WindowBounds>,
@@ -94,6 +96,8 @@ impl Default for Settings {
             accent_color: "#4f8cff".to_string(),
             theme: "dark".to_string(),
             force_dark_web: false,
+            force_dark_sites: Vec::new(),
+            force_dark_excluded_sites: Vec::new(),
             auto_sleep_minutes: 15,
             ads_blocked_total: 0,
             window_bounds: None,
@@ -120,6 +124,64 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Returns true if Chromium Auto Dark (`Emulation.setAutoDarkModeOverride`) should be applied
+    /// to `host` under the current theme, global `force_dark_web`, and per-site lists.
+    pub fn is_auto_dark_enabled_for_host(&self, raw_host: &str) -> bool {
+        if self.theme == "light" {
+            return false;
+        }
+        let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return false;
+        }
+        if self.force_dark_web {
+            !crate::adblock::is_host_whitelisted(&host, &self.force_dark_excluded_sites)
+        } else {
+            crate::adblock::is_host_whitelisted(&host, &self.force_dark_sites)
+        }
+    }
+
+    pub fn is_auto_dark_enabled_for_url(&self, url: &str) -> bool {
+        if url.is_empty() || crate::pages::is_internal_url(url) {
+            return false;
+        }
+        let Some(host) = crate::adblock::extract_host(url) else {
+            return false;
+        };
+        self.is_auto_dark_enabled_for_host(&host)
+    }
+
+    /// Toggles Auto Dark for a specific `host` (adds/removes from `force_dark_excluded_sites` when
+    /// global `force_dark_web` is ON, or `force_dark_sites` when global `force_dark_web` is OFF).
+    /// Returns `Some((normalized_host, now_enabled_for_site))`.
+    pub fn toggle_site_force_dark(&mut self, raw_host: &str) -> Option<(String, bool)> {
+        let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        if self.force_dark_web {
+            self.force_dark_sites.retain(|h| !h.eq_ignore_ascii_case(&host));
+            if self.force_dark_excluded_sites.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                self.force_dark_excluded_sites
+                    .retain(|h| !h.eq_ignore_ascii_case(&host));
+                Some((host, true))
+            } else {
+                self.force_dark_excluded_sites.push(host.clone());
+                Some((host, false))
+            }
+        } else {
+            self.force_dark_excluded_sites
+                .retain(|h| !h.eq_ignore_ascii_case(&host));
+            if self.force_dark_sites.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                self.force_dark_sites.retain(|h| !h.eq_ignore_ascii_case(&host));
+                Some((host, false))
+            } else {
+                self.force_dark_sites.push(host.clone());
+                Some((host, true))
+            }
+        }
+    }
+
     pub fn search_url_for(&self, query: &str) -> String {
         let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
         match self.search_engine.to_lowercase().as_str() {
@@ -1626,5 +1688,33 @@ mod tests {
         assert_eq!(st.history[0].url, "https://a.example");
         assert_eq!(st.history[0].title, "A Updated");
         assert_eq!(st.history[0].visit_count, 2);
+    }
+
+    #[test]
+    fn per_site_auto_dark_handles_global_toggle_exclusions_and_light_theme() {
+        let mut s = Settings::default();
+        assert_eq!(s.theme, "dark");
+        assert!(!s.force_dark_web);
+        assert!(!s.is_auto_dark_enabled_for_url("https://drive.google.com/drive/my-drive"));
+
+        // Global OFF -> enabling per-site Auto Dark on drive.google.com applies only to drive.google.com
+        let res = s.toggle_site_force_dark("Drive.Google.com");
+        assert_eq!(res, Some(("drive.google.com".to_string(), true)));
+        assert!(s.is_auto_dark_enabled_for_url("https://drive.google.com/drive/my-drive"));
+        assert!(!s.is_auto_dark_enabled_for_url("https://gemini.google.com/app"));
+        assert!(!s.is_auto_dark_enabled_for_url("crbrowser://settings"));
+
+        // Light theme always disables Auto Dark
+        s.theme = "light".to_string();
+        assert!(!s.is_auto_dark_enabled_for_url("https://drive.google.com/drive/my-drive"));
+        s.theme = "dark".to_string();
+
+        // Global ON -> applies to all external sites except explicitly excluded ones
+        s.force_dark_web = true;
+        assert!(s.is_auto_dark_enabled_for_url("https://docs.google.com/document/u/0/"));
+        let ex = s.toggle_site_force_dark("docs.google.com");
+        assert_eq!(ex, Some(("docs.google.com".to_string(), false)));
+        assert!(!s.is_auto_dark_enabled_for_url("https://docs.google.com/document/u/0/"));
+        assert!(s.is_auto_dark_enabled_for_url("https://drive.google.com/drive/my-drive"));
     }
 }

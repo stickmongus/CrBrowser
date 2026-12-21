@@ -654,7 +654,10 @@ function renderMainSubmenu(key, s) {
     wrap.appendChild(menuItem('unlock', '우클릭 · 드래그 방지 해제', '', 'unlock_right_click'));
     wrap.appendChild(menuItem('pip', '영상 PiP 모드', '', 'pip'));
     wrap.appendChild(toggleMenuItem('mobile', '모바일 뷰', '', 'mobile_view', !!act?.mobile_view));
-    wrap.appendChild(toggleMenuItem('moon', '웹 강제 다크모드', '', 'toggle_force_dark', !!s.settings.force_dark_web));
+    if (act && !act.is_internal && act.host) {
+      wrap.appendChild(toggleMenuItem('moon', '이 사이트 강제 다크모드', '', 'toggle_site_force_dark', !!act.auto_dark_site_enabled));
+    }
+    wrap.appendChild(toggleMenuItem('moon', '웹 강제 다크모드 (전체)', '', 'toggle_force_dark', !!s.settings.force_dark_web));
     wrap.appendChild(toggleMenuItem(s.all_muted ? 'volOn' : 'volOff', '모든 탭 음소거', 'Ctrl+Shift+M', 'mute_all', !!s.all_muted));
     wrap.appendChild(menuItem('search', '선택 텍스트 검색', 'Ctrl+Shift+F', 'search_selection'));
     wrap.appendChild(toggleMenuItem('swap', '검색 엔진 전환', 'Alt+S', 'cycle_search_engine', false, (s.settings.search_engine || 'google').toUpperCase()));
@@ -844,7 +847,7 @@ function renderMainMenu(s, resetPage = false) {
   mainEl.appendChild(sep());
 
   const layoutActive = !!(s.split_active || s.settings.vertical_tabs || s.always_on_top);
-  const pageActive = !!(act?.mobile_view || s.settings.force_dark_web || s.all_muted);
+  const pageActive = !!(act?.mobile_view || act?.auto_dark_site_enabled || s.settings.force_dark_web || s.all_muted);
   mainEl.appendChild(submenuTrigger('layout', 'split', '탭 · 화면 구성', layoutActive));
   mainEl.appendChild(submenuTrigger('page', 'globe', '페이지 도구', pageActive));
   mainEl.appendChild(submenuTrigger('more', 'code', '도구 더보기', false));
@@ -1919,6 +1922,14 @@ function renderSiteInfo(d) {
       </div>
       <div class="sep" style="margin:2px 0;"></div>
       ${!d.is_internal && d.host ? `
+        <label class="perm-row" style="cursor:${d.is_dark_theme ? 'pointer' : 'not-allowed'};opacity:${d.is_dark_theme ? '1' : '.55'};">
+          <div>
+            <div>이 사이트 강제 다크모드</div>
+            <div style="font-size:11px;color:var(--muted);">${!d.is_dark_theme ? '라이트 테마에서는 비활성' : (d.force_dark_web ? '전체 자동 다크 활성 중 · 끄면 예외 처리' : '구글 드라이브·문서 등 밝은 사이트 자동 변환')}</div>
+          </div>
+          <input type="checkbox" id="si-site-dark" ${d.site_auto_dark ? 'checked' : ''} ${d.is_dark_theme ? '' : 'disabled'}>
+        </label>
+        <div class="sep" style="margin:2px 0;"></div>
         <div class="section-title" style="padding:0;">사이트 권한</div>
         ${permItems.map(([k, lbl]) => `
           <div class="perm-row">
@@ -1949,6 +1960,8 @@ function renderSiteInfo(d) {
   });
   const clr = root.querySelector('#si-clear-cookies');
   if (clr) clr.onclick = () => send('clear_site_cookies');
+  const siteDark = root.querySelector('#si-site-dark');
+  if (siteDark) siteDark.onchange = () => send('toggle_site_force_dark', { host: d.host });
   root.querySelector('#si-https').onchange = () => send('toggle_https_first');
   root.querySelector('#si-notif').onchange = () => send('toggle_block_notifications');
 }

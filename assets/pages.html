@@ -1296,9 +1296,11 @@ function renderSettings() {
           </div>
         </div>
         <div class="row">
-          <div class="row-info"><div class="row-title">웹 페이지 강제 다크모드 (Auto Dark)</div><div class="row-sub">다크모드를 지원하지 않는 밝은 웹사이트도 Chromium 자동 다크모드로 변환합니다</div></div>
+          <div class="row-info"><div class="row-title">웹 페이지 강제 다크모드 (Auto Dark)</div><div class="row-sub">구글 드라이브·문서·네이버 등 다크모드를 기본 제공하지 않는 웹사이트를 Chromium 네이티브 다크모드로 자동 변환합니다 (주소창 자물쇠·3점 메뉴에서 사이트별 개별 설정 가능)</div></div>
           <label class="switch"><input type="checkbox" id="s-force-dark" ${s.force_dark_web?'checked':''}><span class="slider"></span></label>
         </div>
+        ${(s.force_dark_sites || []).length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">강제 다크모드 개별 적용 사이트:</div><div class="tag-list" id="wl-dark-on"></div></div>` : ''}
+        ${(s.force_dark_excluded_sites || []).length ? `<div style="padding:6px 4px 10px;"><div class="row-sub">강제 다크모드 예외 사이트:</div><div class="tag-list" id="wl-dark-off"></div></div>` : ''}
         <div class="row">
           <div class="row-info"><div class="row-title">북마크바 표시</div><div class="row-sub">Ctrl+Shift+B</div></div>
           <label class="switch"><input type="checkbox" id="s-bmbar" ${s.show_bookmark_bar?'checked':''}><span class="slider"></span></label>
@@ -1518,6 +1520,32 @@ function renderSettings() {
     });
   };
 
+  const wlDarkOn = document.getElementById('wl-dark-on');
+  if (wlDarkOn) {
+    for (const h of (s.force_dark_sites || [])) {
+      const sp = document.createElement('span');
+      sp.className = 'tag';
+      sp.textContent = h;
+      const btn = document.createElement('button');
+      btn.innerHTML = ic('x', 'ic-sm');
+      btn.onclick = () => post('remove_force_dark_site', { host: h });
+      sp.appendChild(btn);
+      wlDarkOn.appendChild(sp);
+    }
+  }
+  const wlDarkOff = document.getElementById('wl-dark-off');
+  if (wlDarkOff) {
+    for (const h of (s.force_dark_excluded_sites || [])) {
+      const sp = document.createElement('span');
+      sp.className = 'tag';
+      sp.textContent = h;
+      const btn = document.createElement('button');
+      btn.innerHTML = ic('x', 'ic-sm');
+      btn.onclick = () => post('remove_force_dark_excluded_site', { host: h });
+      sp.appendChild(btn);
+      wlDarkOff.appendChild(sp);
+    }
+  }
   const wlAd = document.getElementById('wl-ad');
   if (wlAd) {
     for (const h of s.adblock_whitelist) {
@@ -2454,7 +2482,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.7 (최신 · UI 스냅샷 경량화 · 형제 창 스코프 동기화 &amp; 버그 4건 수정)</h2>
+        <h2>v2.12.8 (최신 · 구글 드라이브·밝은 사이트 강제 다크모드 개선 &amp; 사이트별 제어 · 크로스 오리진 버그 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>사이트별 강제 다크모드(Auto Dark) 1클릭 제어</b>: 주소창 자물쇠(사이트 정보) 및 3점 메뉴 <b>페이지 도구</b>에서 현재 사이트(예: <code>drive.google.com</code>, <code>docs.google.com</code>, 네이버 등)만 강제 다크모드를 켜거나, 전체 강제 다크모드 활성 시 특정 사이트만 예외 처리할 수 있습니다(새로고침 없이 즉시 전환, 설정 페이지에서 목록 관리)<br>
+          • <b>크로스 오리진 이동 시 CDP 에뮬레이션 풀림 버그 수정</b>: 새 탭·타 도메인에서 <code>drive.google.com</code>·<code>gemini.google.com</code> 등으로 이동해 렌더러 프로세스가 교체될 때 <code>Emulation.setAutoDarkModeOverride</code>와 <code>prefers-reduced-motion</code> 에뮬레이션이 초기화되던 캐시 버그를 오리진 커밋 추적으로 수정(동일 오리진 내 SPA 이동은 불필요한 호출 생략)<br>
+          • <b>추가 수정</b>: <code>SetPreferredColorScheme</code> 프로필 캐싱, 사이트 정보 팝업 대소문자 <code>HTTPS://</code> 판별 일치 및 형제 창 사이트별 다크모드 목록 동기화
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.7 (UI 스냅샷 경량화 · 형제 창 스코프 동기화 &amp; 버그 4건 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>24ms UI 상태 전송(<code>ChromeUiSnapshot</code>) 초경량화</b>: 툴바·세로 탭 갱신 시 전체 <code>Settings</code>(광고 예외·필터·권한 목록), <code>recent_closed</code>, <code>adblock_stats</code>(뮤텍스), <code>blocked_domains</code> 정렬 복제를 제거하고, 북마크바가 숨겨져 있거나 변경이 없으면 북마크 배열 전송 및 DOM 재구성을 생략(사이드 패널 컨텍스트도 지문 캐시로 미변경 시 전송 생략)<br>
           • <b>형제 창 스코프 동기화(<code>SyncScope</code>) &amp; 방문 기록 증분 전파</b>: 빠른 메모·스크랩 편집 시 다른 창의 전체 방문 기록·북마크·설정을 통째로 복제하거나 내부 페이지를 재렌더링하지 않도록 분리하고, 일반 방문 기록은 단일 항목만 인메모리 전파해 다중 창 동시 서핑 시 방문 기록 유실을 방지<br>

@@ -376,33 +376,59 @@ pub fn sync_tabs_memory_target_level(app: &BrowserApp, window_minimized: bool) {
     }
 }
 
+fn emulation_origin_key(url: &str, is_internal: bool) -> String {
+    if is_internal || url.is_empty() {
+        return "internal".to_string();
+    }
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            let mut key = format!(
+                "{}://{}",
+                parsed.scheme().to_ascii_lowercase(),
+                host.to_ascii_lowercase()
+            );
+            if let Some(port) = parsed.port() {
+                key.push(':');
+                key.push_str(&port.to_string());
+            }
+            return key;
+        }
+    }
+    adblock::extract_host(url)
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
 fn apply_content_color_scheme(
     app: &BrowserApp,
     tab_id: u64,
     ctrl: &ICoreWebView2Controller,
     wv: &ICoreWebView2,
-    is_internal: bool,
+    tab_url: &str,
+    commit_origin: bool,
 ) {
-    let (theme, force_dark) = {
+    let is_internal = pages::is_internal_url(tab_url);
+    let (is_dark_theme, use_auto_dark) = {
         let st = app.state.borrow();
-        (
-            st.storage.settings.theme.clone(),
-            st.storage.settings.force_dark_web,
-        )
+        let dark = st.storage.settings.theme != "light";
+        let auto_dark = !is_internal && st.storage.settings.is_auto_dark_enabled_for_url(tab_url);
+        (dark, auto_dark)
     };
-    let is_dark_theme = theme != "light";
-    let use_auto_dark = !is_internal && is_dark_theme && force_dark;
 
-    // 1. Sync prefers-color-scheme on WebView2 profile so modern sites use native dark/light mode
-    if let Ok(wv13) = wv.cast::<ICoreWebView2_13>() {
-        if let Ok(profile) = unsafe { wv13.Profile() } {
-            let scheme = if is_dark_theme {
-                COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
-            } else {
-                COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
-            };
-            unsafe {
-                let _ = profile.SetPreferredColorScheme(scheme);
+    // 1. Sync prefers-color-scheme on WebView2 profile (cached on BrowserApp so unchanged navigations skip COM calls)
+    if app.last_profile_dark_scheme.get() != Some(is_dark_theme) {
+        if let Ok(wv13) = wv.cast::<ICoreWebView2_13>() {
+            if let Ok(profile) = unsafe { wv13.Profile() } {
+                let scheme = if is_dark_theme {
+                    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+                } else {
+                    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
+                };
+                unsafe {
+                    if profile.SetPreferredColorScheme(scheme).is_ok() {
+                        app.last_profile_dark_scheme.set(Some(is_dark_theme));
+                    }
+                }
             }
         }
     }
@@ -426,17 +452,25 @@ fn apply_content_color_scheme(
         }
     }
 
-    // 3. Cache CDP Emulation overrides per tab so identical values are not resent on every navigation.
+    // 3. Re-apply CDP Emulation overrides when Auto Dark changes OR when a cross-origin navigation
+    //    commits (renderer process swap drops transient CDP Emulation.* overrides in Chromium/WebView2).
+    //    Same-origin SPA navigations match `cdp_emulation_origin` and incur zero redundant CDP calls.
+    let origin_key = emulation_origin_key(tab_url, is_internal);
     let (send_auto_dark, send_reduced_motion) = {
         let mut st = app.state.borrow_mut();
         if let Some(tab) = st.tab_by_id_mut(tab_id) {
-            let ad_changed = tab.cdp_auto_dark_applied != Some(use_auto_dark);
+            let origin_changed = tab.cdp_emulation_origin != origin_key;
+            let ad_changed =
+                tab.cdp_auto_dark_applied != Some(use_auto_dark) || (commit_origin && origin_changed);
             if ad_changed {
                 tab.cdp_auto_dark_applied = Some(use_auto_dark);
             }
-            let rm_needed = !tab.cdp_reduced_motion_applied;
+            let rm_needed = !tab.cdp_reduced_motion_applied || (commit_origin && origin_changed);
             if rm_needed {
                 tab.cdp_reduced_motion_applied = true;
+            }
+            if commit_origin {
+                tab.cdp_emulation_origin = origin_key;
             }
             (ad_changed, rm_needed)
         } else {
@@ -991,19 +1025,19 @@ fn apply_theme_to_all_webviews(app: &BrowserApp) {
     if let Some(tab_name) = sp_tab {
         refresh_side_panel_if_open(app, &tab_name);
     }
-    let tab_items: Vec<(u64, ICoreWebView2Controller, ICoreWebView2, bool)> = {
+    let tab_items: Vec<(u64, ICoreWebView2Controller, ICoreWebView2, String)> = {
         let st = app.state.borrow();
         st.tabs
             .iter()
             .filter_map(|t| {
                 let c = t.controller.clone()?;
                 let w = t.webview.clone()?;
-                Some((t.id, c, w, pages::is_internal_url(&t.url)))
+                Some((t.id, c, w, t.url.clone()))
             })
             .collect()
     };
-    for (tab_id, ctrl, wv, is_internal) in tab_items {
-        apply_content_color_scheme(app, tab_id, &ctrl, &wv, is_internal);
+    for (tab_id, ctrl, wv, tab_url) in tab_items {
+        apply_content_color_scheme(app, tab_id, &ctrl, &wv, &tab_url, false);
     }
 }
 
@@ -1292,6 +1326,7 @@ fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
     app.sidepanel_mem_low.set(None);
     app.last_chrome_bm_sig.set(0);
     app.sidepanel_ctx_sig.set(0);
+    app.last_profile_dark_scheme.set(None);
     cancel_aux_idle_timer(app);
     app.env.borrow_mut().take();
     app.extensions_synced.set(false);
@@ -2072,7 +2107,7 @@ fn ensure_tab_webview_with_popup(
             };
 
             let is_init_internal = pages::is_internal_url(&initial_url);
-            apply_content_color_scheme(&app_clone, tab_id, &ctrl, &wv, is_init_internal);
+            apply_content_color_scheme(&app_clone, tab_id, &ctrl, &wv, &initial_url, false);
             configure_content_webview(&app_clone, tab_id, host_ref, &ctrl, &wv, muted, mobile);
             if (init_zoom - 1.0).abs() > 0.005 {
                 unsafe {
@@ -2553,7 +2588,7 @@ fn configure_content_webview(
                 unsafe {
                     let _ = args.SetCancel(true);
                 }
-                apply_content_color_scheme(&app_c, tab_id, &ctrl_c, &wv_c, true);
+                apply_content_color_scheme(&app_c, tab_id, &ctrl_c, &wv_c, &prev_internal, true);
                 apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &prev_internal);
                 load_internal_page(&app_c, tab_id, &wv_c, &prev_internal);
                 app_c.update_window_title();
@@ -2561,7 +2596,7 @@ fn configure_content_webview(
                 return Ok(());
             }
             if let Some(is_int) = next_internal {
-                apply_content_color_scheme(&app_c, tab_id, &ctrl_c, &wv_c, is_int);
+                apply_content_color_scheme(&app_c, tab_id, &ctrl_c, &wv_c, &effective_url, false);
                 let ad_en = !is_int && should_enable_adblock_for_url(&app_c, &effective_url);
                 let early_ad_en = {
                     let st = app_c.state.borrow();
@@ -2707,6 +2742,7 @@ fn configure_content_webview(
     // 4. NavigationCompleted (history recording + custom dark error page!)
     {
         let host_c = Rc::clone(&host);
+        let ctrl_c = ctrl.clone();
         let wv_c = wv.clone();
         let mut token = EventRegistrationToken::default();
         let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
@@ -2859,6 +2895,11 @@ fn configure_content_webview(
 
             if let Some((v_url, v_title)) = recorded_visit {
                 sync_visit_to_sibling_windows(&app_c, &v_url, &v_title);
+            }
+
+            // Re-apply CDP Auto Dark & reduced-motion overrides on cross-origin commits after renderer swap
+            if is_success.as_bool() && !is_about_blank && !is_data_uri {
+                apply_content_color_scheme(&app_c, tab_id, &ctrl_c, &wv_c, &effective_tab_url, true);
             }
 
             if pages::is_internal_url(&effective_tab_url) {
@@ -4767,7 +4808,9 @@ fn sync_shared_profile_to_sibling_windows_scoped(app: &BrowserApp, scope: SyncSc
                 let prev = &sst.storage.settings;
                 t_chg = prev.theme != s.theme
                     || prev.accent_color != s.accent_color
-                    || prev.force_dark_web != s.force_dark_web;
+                    || prev.force_dark_web != s.force_dark_web
+                    || prev.force_dark_sites != s.force_dark_sites
+                    || prev.force_dark_excluded_sites != s.force_dark_excluded_sites;
                 l_chg = prev.show_bookmark_bar != s.show_bookmark_bar
                     || prev.vertical_tabs != s.vertical_tabs
                     || prev.vertical_tabs_collapsed != s.vertical_tabs_collapsed;
@@ -5262,7 +5305,7 @@ pub fn navigate_tab(app: &Rc<BrowserApp>, tab_id: u64, display_url: &str) {
     if let Some(wv) = wv_opt {
         if is_int {
             if let Some(ctrl) = ctrl_opt {
-                apply_content_color_scheme(app, tab_id, &ctrl, &wv, true);
+                apply_content_color_scheme(app, tab_id, &ctrl, &wv, &norm, true);
                 apply_saved_site_zoom(app, tab_id, &ctrl, &norm);
             }
             if reuse_internal_dom {
@@ -7607,7 +7650,7 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             let snap = app.state.borrow().ui_snapshot();
             let sub_h = match sub {
                 "layout" => if snap.split_active { 314 } else { 282 },
-                "page" => 568,
+                "page" => 602,
                 "more" => 294,
                 "closed" => {
                     let n = snap.recent_closed.len().clamp(1, 10) as i32;
@@ -7677,6 +7720,7 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             | "save_quick_note"
             | "copy_toast"
             | "set_site_permission"
+            | "toggle_site_force_dark"
             | "toggle_https_first"
             | "toggle_block_notifications"
             | "toggle_site_adblock"
@@ -8030,6 +8074,53 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
             apply_theme_to_all_webviews(app);
             push_ui_state(app);
             broadcast_internal_pages(app);
+            refresh_site_info_popup(app);
+        }
+        "toggle_site_force_dark" => {
+            let from_site_info = app.state.borrow().popup_kind == PopupKind::SiteInfo;
+            let host = v["host"]
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    app.state
+                        .borrow()
+                        .focused_tab()
+                        .and_then(|t| {
+                            if pages::is_internal_url(&t.url) {
+                                None
+                            } else {
+                                adblock::extract_host(&t.url).map(|h| h.to_ascii_lowercase())
+                            }
+                        })
+                })
+                .unwrap_or_default();
+            if !host.is_empty() {
+                let res = {
+                    let mut st = app.state.borrow_mut();
+                    let toggled = st.storage.settings.toggle_site_force_dark(&host);
+                    if let Some((ref h, enabled)) = toggled {
+                        st.storage.save_settings();
+                        let msg = if enabled {
+                            format!("'{h}' 강제 다크모드 켜짐")
+                        } else {
+                            format!("'{h}' 강제 다크모드 꺼짐")
+                        };
+                        st.set_toast(msg, "info");
+                    }
+                    toggled
+                };
+                if res.is_some() {
+                    apply_theme_to_all_webviews(app);
+                    push_ui_state(app);
+                    broadcast_internal_pages(app);
+                    if from_site_info {
+                        refresh_site_info_popup(app);
+                    } else {
+                        app.hide_popup();
+                    }
+                }
+            }
         }
         "toggle_global_adblock" => {
             {
@@ -9356,6 +9447,32 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
             push_ui_state(app);
             broadcast_internal_pages(app);
         }
+        "remove_force_dark_site" => {
+            if let Some(host) = v["host"].as_str() {
+                let mut st = app.state.borrow_mut();
+                st.storage
+                    .settings
+                    .force_dark_sites
+                    .retain(|h| !h.eq_ignore_ascii_case(host));
+                st.storage.save_settings();
+            }
+            apply_theme_to_all_webviews(app);
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+        }
+        "remove_force_dark_excluded_site" => {
+            if let Some(host) = v["host"].as_str() {
+                let mut st = app.state.borrow_mut();
+                st.storage
+                    .settings
+                    .force_dark_excluded_sites
+                    .retain(|h| !h.eq_ignore_ascii_case(host));
+                st.storage.save_settings();
+            }
+            apply_theme_to_all_webviews(app);
+            push_ui_state(app);
+            broadcast_internal_pages(app);
+        }
         "remove_adblock_whitelist" => {
             if let Some(host) = v["host"].as_str() {
                 let mut st = app.state.borrow_mut();
@@ -10108,10 +10225,13 @@ fn build_site_info_payload(app: &BrowserApp) -> Value {
         .focused_tab()
         .map(|t| {
             let h = adblock::extract_host(&t.url).unwrap_or_default().to_ascii_lowercase();
+            let https = t.url.len() >= 8
+                && t.url.is_char_boundary(8)
+                && t.url[..8].eq_ignore_ascii_case("https://");
             (
                 t.url.clone(),
                 h,
-                t.url.starts_with("https://"),
+                https,
                 pages::is_internal_url(&t.url),
                 (t.zoom * 100.0).round() as u32,
             )
@@ -10124,6 +10244,8 @@ fn build_site_info_payload(app: &BrowserApp) -> Value {
         .get(&host)
         .cloned()
         .unwrap_or_default();
+    let is_dark_theme = st.storage.settings.theme != "light";
+    let site_auto_dark = !is_internal && st.storage.settings.is_auto_dark_enabled_for_host(&host);
     json!({
         "kind": "site_info",
         "url": url,
@@ -10133,6 +10255,9 @@ fn build_site_info_payload(app: &BrowserApp) -> Value {
         "zoom_percent": zoom_pct,
         "https_first": st.storage.settings.https_first,
         "block_notifications_by_default": st.storage.settings.block_notifications_by_default,
+        "is_dark_theme": is_dark_theme,
+        "force_dark_web": st.storage.settings.force_dark_web,
+        "site_auto_dark": site_auto_dark,
         "permissions": perms,
         "theme": st.storage.settings.theme,
         "accent": st.storage.settings.accent_color,
@@ -10145,8 +10270,13 @@ fn open_site_info_popup(app: &BrowserApp, x: i32, y: i32) {
         return;
     }
     let payload = build_site_info_payload(app);
+    let h = if payload["is_internal"].as_bool().unwrap_or(true) {
+        260
+    } else {
+        476
+    };
     if let Ok(s) = serde_json::to_string(&payload) {
-        app.show_popup(PopupKind::SiteInfo, x, y, 330, 420, false, &s);
+        app.show_popup(PopupKind::SiteInfo, x, y, 336, h, false, &s);
     }
 }
 
@@ -13517,5 +13647,15 @@ mod detach_repro_tests {
         let fp2 = side_panel_context_fingerprint(&st);
         assert_ne!(fp2, 0);
         assert_ne!(fp1, fp2);
+
+        assert_eq!(emulation_origin_key("crbrowser://newtab", true), "internal");
+        assert_eq!(
+            emulation_origin_key("https://Drive.Google.com/drive/my-drive", false),
+            "https://drive.google.com"
+        );
+        assert_ne!(
+            emulation_origin_key("https://www.google.com/", false),
+            emulation_origin_key("https://drive.google.com/", false)
+        );
     }
 }
