@@ -1412,6 +1412,12 @@ fn init_chrome_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
                 }
             }
             let wv = unsafe { ctrl.CoreWebView2()? };
+            unsafe {
+                let mut pid = 0u32;
+                if wv.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+                    crate::window::watch_webview_browser_process(pid);
+                }
+            }
 
             unsafe {
                 if let Ok(settings) = wv.Settings() {
@@ -1502,6 +1508,12 @@ fn ensure_vtabs_webview(app: &Rc<BrowserApp>) {
             }
             let wv = unsafe { ctrl.CoreWebView2()? };
             unsafe {
+                let mut pid = 0u32;
+                if wv.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+                    crate::window::watch_webview_browser_process(pid);
+                }
+            }
+            unsafe {
                 if let Ok(settings) = wv.Settings() {
                     let _ = settings.SetAreDefaultContextMenusEnabled(false);
                     let _ = settings.SetAreDevToolsEnabled(false);
@@ -1583,6 +1595,12 @@ fn ensure_sidepanel_webview(app: &Rc<BrowserApp>) {
             }
             let wv = unsafe { ctrl.CoreWebView2()? };
             unsafe {
+                let mut pid = 0u32;
+                if wv.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+                    crate::window::watch_webview_browser_process(pid);
+                }
+            }
+            unsafe {
                 if let Ok(settings) = wv.Settings() {
                     let _ = settings.SetAreDefaultContextMenusEnabled(false);
                     let _ = settings.SetAreDevToolsEnabled(false);
@@ -1662,6 +1680,12 @@ fn init_popup_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
                 }
             }
             let wv = unsafe { ctrl.CoreWebView2()? };
+            unsafe {
+                let mut pid = 0u32;
+                if wv.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+                    crate::window::watch_webview_browser_process(pid);
+                }
+            }
 
             unsafe {
                 let _ = ctrl.SetIsVisible(false);
@@ -1750,6 +1774,12 @@ pub fn ensure_submenu_webview(app: &Rc<BrowserApp>) {
                 }
             }
             let wv = unsafe { ctrl.CoreWebView2()? };
+            unsafe {
+                let mut pid = 0u32;
+                if wv.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+                    crate::window::watch_webview_browser_process(pid);
+                }
+            }
 
             unsafe {
                 let _ = ctrl.SetIsVisible(false);
@@ -6039,7 +6069,22 @@ fn open_devtools(app: &Rc<BrowserApp>) {
     let wv_opt = app.state.borrow().focused_tab().and_then(|t| t.webview.clone());
     if let Some(wv) = wv_opt {
         unsafe {
+            let mut pid = 0u32;
+            if wv.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+                crate::window::watch_webview_browser_process(pid);
+            }
             let _ = wv.OpenDevToolsWindow();
+        }
+        let hwnd = app.hwnd.get();
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    hwnd,
+                    crate::window::TIMER_DEVTOOLS_BRAND,
+                    280,
+                    None,
+                );
+            }
         }
     }
 }
@@ -13657,5 +13702,126 @@ mod detach_repro_tests {
             emulation_origin_key("https://www.google.com/", false),
             emulation_origin_key("https://drive.google.com/", false)
         );
+    }
+
+    /// Real WebView2 smoke test: opens DevTools via `OpenDevToolsWindow()` and verifies that
+    /// `SetWinEventHook` + `SHGetPropertyStoreForWindow` stamps CrBrowser's AppUserModelID onto
+    /// the spawned `msedgewebview2.exe` DevTools window so it groups under CrBrowser's taskbar icon.
+    #[test]
+    #[ignore = "requires local WebView2 runtime and Win32 message loop"]
+    fn verify_devtools_window_branded_as_crbrowser() {
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+            IsWindowVisible, PeekMessageW, PostMessageW, TranslateMessage, MSG, PM_REMOVE,
+            WM_CLOSE,
+        };
+
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        crate::window::init_process_app_user_model_id();
+        {
+            let app = crate::window::BrowserApp::new(
+                true,
+                "default",
+                false,
+                Some("crbrowser://newtab".to_string()),
+                Some((-3000, -3000)),
+            );
+            crate::window::create_windows(&app).expect("create window");
+            init_environment(Rc::clone(&app));
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+            let mut opened = false;
+            let mut browser_pid = 0u32;
+            let mut found_devtools = HWND::default();
+            let mut found_aumid: Option<String> = None;
+
+            while std::time::Instant::now() < deadline {
+                let mut msg = MSG::default();
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if !opened {
+                    let ready_wv = {
+                        let st = app.state.borrow();
+                        st.tabs
+                            .first()
+                            .filter(|t| t.internal_page_ready)
+                            .and_then(|t| t.webview.clone())
+                    };
+                    if let Some(wv) = ready_wv {
+                        unsafe {
+                            let _ = wv.BrowserProcessId(&mut browser_pid);
+                        }
+                        opened = true;
+                        open_devtools(&app);
+                    }
+                } else if browser_pid != 0 {
+                    struct FindCtx {
+                        pid: u32,
+                        found: HWND,
+                    }
+                    unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                        let ctx = &mut *(lparam.0 as *mut FindCtx);
+                        let mut p = 0u32;
+                        GetWindowThreadProcessId(hwnd, Some(&mut p));
+                        if p == ctx.pid && IsWindowVisible(hwnd).as_bool() {
+                            let mut buf = [0u16; 128];
+                            let n = GetWindowTextW(hwnd, &mut buf) as usize;
+                            let title = String::from_utf16_lossy(&buf[..n]);
+                            if title.contains("DevTools") || title.contains("개발자 도구") {
+                                ctx.found = hwnd;
+                                return BOOL(0);
+                            }
+                        }
+                        BOOL(1)
+                    }
+                    let mut ctx = FindCtx {
+                        pid: browser_pid,
+                        found: HWND::default(),
+                    };
+                    unsafe {
+                        let _ = EnumWindows(Some(find_cb), LPARAM(&mut ctx as *mut FindCtx as isize));
+                    }
+                    if !ctx.found.0.is_null() {
+                        found_devtools = ctx.found;
+                        let _ = crate::window::brand_webview_windows_for_pid(browser_pid);
+                        found_aumid = crate::window::read_window_app_user_model_id(found_devtools);
+                        if found_aumid.as_deref() == Some(crate::window::CRBROWSER_AUMID) {
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if !found_devtools.0.is_null() {
+                unsafe {
+                    let _ = PostMessageW(
+                        found_devtools,
+                        WM_CLOSE,
+                        windows::Win32::Foundation::WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            app.finish_close();
+            crate::window::clear_all_windows();
+            assert!(
+                !found_devtools.0.is_null(),
+                "expected WebView2 DevTools window to appear for pid {browser_pid}"
+            );
+            assert_eq!(
+                found_aumid.as_deref(),
+                Some(crate::window::CRBROWSER_AUMID),
+                "DevTools window must carry CrBrowser AppUserModelID, got {found_aumid:?}"
+            );
+        }
+        if com {
+            unsafe { CoUninitialize(); }
+        }
     }
 }

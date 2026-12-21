@@ -37,35 +37,41 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
+};
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, FOLDERID_Desktop, IFileOpenDialog,
-    ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteW,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH,
+    ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
+    SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    HDROP, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
-    GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement,
+    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SendMessageTimeoutW, SendMessageW, SetCursor,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongW, SetWindowPlacement,
     SetWindowPos, SetWindowTextW, ShowWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZEWE, IDYES, LWA_ALPHA,
-    MB_ICONWARNING, MB_YESNO, NCCALCSIZE_PARAMS, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_APPCOMMAND,
+    EVENT_OBJECT_SHOW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_SIZEWE, IDYES, LWA_ALPHA, MB_ICONWARNING,
+    MB_YESNO, NCCALCSIZE_PARAMS, OBJID_WINDOW, SMTO_ABORTIFHUNG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_APPCOMMAND,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
     WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SIZE, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW,
-    WS_POPUP,
+    WM_SETICON, WM_SIZE, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const COPYDATA_OPEN_URL_MAGIC: usize = 0x4352_4252;
@@ -762,7 +768,249 @@ pub fn force_redraw_window(hwnd: HWND) {
     }
 }
 
+pub const CRBROWSER_AUMID: &str = "CrBrowser.Desktop";
+
+const PKEY_AUMID_FMTID: windows::core::GUID =
+    windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3);
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PKEY_AUMID_FMTID,
+    pid: 5,
+};
+const PKEY_APP_USER_MODEL_RELAUNCH_COMMAND: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PKEY_AUMID_FMTID,
+    pid: 2,
+};
+const PKEY_APP_USER_MODEL_RELAUNCH_ICON_RESOURCE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PKEY_AUMID_FMTID,
+    pid: 3,
+};
+const PKEY_APP_USER_MODEL_RELAUNCH_DISPLAY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PKEY_AUMID_FMTID,
+    pid: 4,
+};
+
+thread_local! {
+    static WEBVIEW_EVENT_HOOKS: RefCell<std::collections::HashMap<u32, isize>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Sets CrBrowser's explicit Windows AppUserModelID before any window or WebView2 spawns so
+/// Windows Taskbar groups CrBrowser and WebView2 helper windows (DevTools, etc.) together.
+pub fn init_process_app_user_model_id() {
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(w!("CrBrowser.Desktop"));
+    }
+}
+
+/// Stamps CrBrowser's AppUserModelID, relaunch metadata, and (optionally) CrBrowser's HICON onto
+/// `hwnd` so WebView2's standalone DevTools/popup windows group cleanly under CrBrowser's taskbar
+/// icon instead of appearing as a separate blue WebView2 taskbar entry.
+pub fn apply_crbrowser_taskbar_identity(hwnd: HWND, apply_window_icon: bool) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let exe_str = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut stamped = false;
+    unsafe {
+        if let Ok(store) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd) {
+            let pv_id = windows::core::PROPVARIANT::from(CRBROWSER_AUMID);
+            if store.SetValue(&PKEY_APP_USER_MODEL_ID, &pv_id).is_ok() {
+                if !exe_str.is_empty() {
+                    let pv_cmd = windows::core::PROPVARIANT::from(exe_str.as_str());
+                    let _ = store.SetValue(&PKEY_APP_USER_MODEL_RELAUNCH_COMMAND, &pv_cmd);
+                    let icon_res = format!("{exe_str},0");
+                    let pv_ico = windows::core::PROPVARIANT::from(icon_res.as_str());
+                    let _ = store.SetValue(&PKEY_APP_USER_MODEL_RELAUNCH_ICON_RESOURCE, &pv_ico);
+                }
+                let pv_name = windows::core::PROPVARIANT::from("CrBrowser");
+                let _ = store.SetValue(&PKEY_APP_USER_MODEL_RELAUNCH_DISPLAY_NAME, &pv_name);
+                stamped = store.Commit().is_ok();
+            }
+        }
+        if apply_window_icon {
+            if let Ok(hinst) = GetModuleHandleW(None) {
+                #[allow(clippy::manual_dangling_ptr)]
+                if let Ok(hicon) = LoadIconW(hinst, PCWSTR(1 as *const u16)) {
+                    let _ = SendMessageTimeoutW(
+                        hwnd,
+                        WM_SETICON,
+                        WPARAM(ICON_SMALL as usize),
+                        LPARAM(hicon.0 as isize),
+                        SMTO_ABORTIFHUNG,
+                        120,
+                        None,
+                    );
+                    let _ = SendMessageTimeoutW(
+                        hwnd,
+                        WM_SETICON,
+                        WPARAM(ICON_BIG as usize),
+                        LPARAM(hicon.0 as isize),
+                        SMTO_ABORTIFHUNG,
+                        120,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    stamped
+}
+
+fn is_external_webview_top_level_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        if GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return false;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return false;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CAPTION.0) != 0 {
+            return true;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut cls) as usize;
+        if n > 0 {
+            let name = String::from_utf16_lossy(&cls[..n]);
+            if name.starts_with("Chrome_WidgetWin_") {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+unsafe extern "system" fn webview_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event == EVENT_OBJECT_SHOW
+        && id_object == OBJID_WINDOW.0
+        && id_child == 0
+        && is_external_webview_top_level_window(hwnd)
+    {
+        apply_crbrowser_taskbar_identity(hwnd, true);
+    }
+}
+
+/// Enumerates visible top-level windows owned by `target_pid` (e.g. our WebView2 browser process
+/// DevTools windows) and stamps CrBrowser's taskbar AppUserModelID + icon onto them.
+pub fn brand_webview_windows_for_pid(target_pid: u32) -> usize {
+    if target_pid == 0 {
+        return 0;
+    }
+    struct Ctx {
+        target_pid: u32,
+        count: usize,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == ctx.target_pid
+            && is_external_webview_top_level_window(hwnd)
+            && apply_crbrowser_taskbar_identity(hwnd, true)
+        {
+            ctx.count += 1;
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        target_pid,
+        count: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.count
+}
+
+/// Watches `browser_pid` (our WebView2 `BrowserProcessId`) with a lightweight out-of-context
+/// `SetWinEventHook(EVENT_OBJECT_SHOW)` so any DevTools or WebView2 native window immediately
+/// inherits CrBrowser's taskbar grouping and icon (zero polling, zero DLL injection).
+pub fn watch_webview_browser_process(browser_pid: u32) {
+    if browser_pid == 0 {
+        return;
+    }
+    let newly_added = WEBVIEW_EVENT_HOOKS.with(|hooks| {
+        let mut map = hooks.borrow_mut();
+        if map.contains_key(&browser_pid) {
+            return false;
+        }
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_SHOW,
+                None,
+                Some(webview_win_event_proc),
+                browser_pid,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if !hook.is_invalid() {
+            map.insert(browser_pid, hook.0 as isize);
+            true
+        } else {
+            false
+        }
+    });
+    if newly_added {
+        let _ = brand_webview_windows_for_pid(browser_pid);
+    }
+}
+
+pub fn brand_all_watched_webview_windows() -> usize {
+    let pids: Vec<u32> = WEBVIEW_EVENT_HOOKS.with(|hooks| hooks.borrow().keys().copied().collect());
+    let mut total = 0;
+    for pid in pids {
+        total += brand_webview_windows_for_pid(pid);
+    }
+    total
+}
+
+pub fn unhook_all_webview_event_hooks() {
+    WEBVIEW_EVENT_HOOKS.with(|hooks| {
+        for (_, raw) in hooks.borrow_mut().drain() {
+            if raw != 0 {
+                unsafe {
+                    let _ = UnhookWinEvent(HWINEVENTHOOK(raw as *mut std::ffi::c_void));
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+pub fn read_window_app_user_model_id(hwnd: HWND) -> Option<String> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let store = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd).ok()?;
+        let pv = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let s = pv.to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
 pub fn clear_all_windows() {
+    unhook_all_webview_event_hooks();
     OPEN_WINDOWS.with(|list| {
         list.borrow_mut().clear();
     });
@@ -852,6 +1100,7 @@ pub const TIMER_ENV_RETRY: usize = 1005;
 pub const TIMER_DL_POLL: usize = 1006;
 pub const TIMER_TAB_DRAG: usize = 1007;
 pub const TIMER_AUX_IDLE: usize = 1008;
+pub const TIMER_DEVTOOLS_BRAND: usize = 1009;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
 pub const WM_APP_ASYNC_EVENT: u32 = WM_APP + 2;
 pub const WM_APP_DEFERRED_ACTION: u32 = WM_APP + 4;
@@ -2603,6 +2852,7 @@ impl BrowserApp {
                 let _ = KillTimer(main_hwnd, TIMER_ENV_RETRY);
                 let _ = KillTimer(main_hwnd, TIMER_DL_POLL);
                 let _ = KillTimer(main_hwnd, TIMER_AUX_IDLE);
+                let _ = KillTimer(main_hwnd, TIMER_DEVTOOLS_BRAND);
                 let _ = ShowWindow(main_hwnd, SW_HIDE);
             }
         }
@@ -2640,6 +2890,7 @@ impl BrowserApp {
             unsafe {
                 let _ = KillTimer(main_hwnd, TIMER_CLOSE_FINISH);
                 let _ = KillTimer(main_hwnd, TIMER_AUX_IDLE);
+                let _ = KillTimer(main_hwnd, TIMER_DEVTOOLS_BRAND);
             }
         }
 
@@ -3016,6 +3267,7 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
             cyBottomHeight: 0,
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        apply_crbrowser_taskbar_identity(hwnd, false);
 
         // Owned floating popup window (for Omnibox suggestions, menus, popovers)
         let popup_ptr = Rc::into_raw(Rc::clone(app)) as *const std::ffi::c_void;
@@ -3727,6 +3979,12 @@ unsafe extern "system" fn main_wnd_proc(
             } else if wparam.0 == TIMER_AUX_IDLE {
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_AUX_IDLE);
                 webview::handle_aux_idle_timer(&app);
+            } else if wparam.0 == TIMER_DEVTOOLS_BRAND {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    hwnd,
+                    TIMER_DEVTOOLS_BRAND,
+                );
+                let _ = brand_all_watched_webview_windows();
             }
             LRESULT(0)
         }

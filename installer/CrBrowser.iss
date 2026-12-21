@@ -1,7 +1,7 @@
 ; CrBrowser 2.0 Installer Script (Inno Setup 6)
 
 #define MyAppName "CrBrowser"
-#define MyAppVersion "2.12.8"
+#define MyAppVersion "2.12.9"
 #define MyAppPublisher "CrBrowser"
 #define MyAppExeName "CrBrowser.exe"
 
@@ -42,8 +42,8 @@ Source: "..\dist\CrBrowser.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; AppUserModelID: "CrBrowser.Desktop"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; AppUserModelID: "CrBrowser.Desktop"; Tasks: desktopicon
 
 [Registry]
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName}"; Flags: uninsdeletekey

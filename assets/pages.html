@@ -2482,7 +2482,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.8 (최신 · 구글 드라이브·밝은 사이트 강제 다크모드 개선 &amp; 사이트별 제어 · 크로스 오리진 버그 수정)</h2>
+        <h2>v2.12.9 (최신 · F12 개발자 도구(DevTools) 작업 표시줄 분리·WebView2 아이콘 문제 해결)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>F12 · Ctrl+Shift+I · 우클릭 검사(DevTools) 작업 표시줄 통합</b>: 앱 프로세스에 명시적 <code>AppUserModelID</code>(<code>CrBrowser.Desktop</code>)를 등록하고, WebView2 브라우저 프로세스 전용 경량 <code>SetWinEventHook</code>으로 개발자 도구 등 WebView2 최상위 창이 열릴 때마다 <code>PKEY_AppUserModel_ID</code>와 CrBrowser 아이콘(<code>WM_SETICON</code>)을 자동 적용해 파란색 WebView2 별도 아이콘이 작업 표시줄에 따로 뜨지 않고 CrBrowser 그룹으로 통합되도록 개선<br>
+          • <b>설치 프로그램 바로가기 AppUserModelID 동기화</b>: 시작 메뉴·바탕화면 바로가기에 동일한 <code>AppUserModelID</code>를 기록해 작업 표시줄 고정 시에도 아이콘이 분리되지 않도록 일치
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.8 (구글 드라이브·밝은 사이트 강제 다크모드 개선 &amp; 사이트별 제어 · 크로스 오리진 버그 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>사이트별 강제 다크모드(Auto Dark) 1클릭 제어</b>: 주소창 자물쇠(사이트 정보) 및 3점 메뉴 <b>페이지 도구</b>에서 현재 사이트(예: <code>drive.google.com</code>, <code>docs.google.com</code>, 네이버 등)만 강제 다크모드를 켜거나, 전체 강제 다크모드 활성 시 특정 사이트만 예외 처리할 수 있습니다(새로고침 없이 즉시 전환, 설정 페이지에서 목록 관리)<br>
           • <b>크로스 오리진 이동 시 CDP 에뮬레이션 풀림 버그 수정</b>: 새 탭·타 도메인에서 <code>drive.google.com</code>·<code>gemini.google.com</code> 등으로 이동해 렌더러 프로세스가 교체될 때 <code>Emulation.setAutoDarkModeOverride</code>와 <code>prefers-reduced-motion</code> 에뮬레이션이 초기화되던 캐시 버그를 오리진 커밋 추적으로 수정(동일 오리진 내 SPA 이동은 불필요한 호출 생략)<br>

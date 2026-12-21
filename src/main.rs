@@ -149,6 +149,7 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()
     };
+    window::init_process_app_user_model_id();
 
     // Scope BrowserApp so all COM interfaces are dropped BEFORE CoUninitialize()
     let incognito_cleanup_dir: Option<std::path::PathBuf> = {
