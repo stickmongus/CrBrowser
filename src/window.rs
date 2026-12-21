@@ -851,6 +851,7 @@ pub const TIMER_DL_BANNER: usize = 1004;
 pub const TIMER_ENV_RETRY: usize = 1005;
 pub const TIMER_DL_POLL: usize = 1006;
 pub const TIMER_TAB_DRAG: usize = 1007;
+pub const TIMER_AUX_IDLE: usize = 1008;
 pub const WM_APP_FLUSH_CLOSED: u32 = WM_APP + 1;
 pub const WM_APP_ASYNC_EVENT: u32 = WM_APP + 2;
 pub const WM_APP_DEFERRED_ACTION: u32 = WM_APP + 4;
@@ -996,12 +997,22 @@ pub struct BrowserApp {
     pub chrome_wv: RefCell<Option<ICoreWebView2>>,
     pub vtabs_ctrl: RefCell<Option<ICoreWebView2Controller>>,
     pub vtabs_wv: RefCell<Option<ICoreWebView2>>,
+    pub vtabs_creating: Cell<bool>,
     pub sidepanel_ctrl: RefCell<Option<ICoreWebView2Controller>>,
     pub sidepanel_wv: RefCell<Option<ICoreWebView2>>,
+    pub sidepanel_creating: Cell<bool>,
+    pub sidepanel_closed_ms: Cell<u64>,
     pub popup_ctrl: RefCell<Option<ICoreWebView2Controller>>,
     pub popup_wv: RefCell<Option<ICoreWebView2>>,
     pub submenu_ctrl: RefCell<Option<ICoreWebView2Controller>>,
     pub submenu_wv: RefCell<Option<ICoreWebView2>>,
+    pub submenu_creating: Cell<bool>,
+    pub submenu_ready: Cell<bool>,
+    pub pending_submenu: RefCell<Option<(i32, i32, i32, String)>>,
+    pub popup_mem_low: Cell<Option<bool>>,
+    pub submenu_mem_low: Cell<Option<bool>>,
+    pub sidepanel_mem_low: Cell<Option<bool>>,
+    pub vtabs_mem_low: Cell<Option<bool>>,
     pub state: RefCell<BrowserState>,
     pub dragging_split: Cell<bool>,
     pub saved_placement: RefCell<Option<SavedPlacement>>,
@@ -1051,12 +1062,22 @@ impl BrowserApp {
             chrome_wv: RefCell::new(None),
             vtabs_ctrl: RefCell::new(None),
             vtabs_wv: RefCell::new(None),
+            vtabs_creating: Cell::new(false),
             sidepanel_ctrl: RefCell::new(None),
             sidepanel_wv: RefCell::new(None),
+            sidepanel_creating: Cell::new(false),
+            sidepanel_closed_ms: Cell::new(0),
             popup_ctrl: RefCell::new(None),
             popup_wv: RefCell::new(None),
             submenu_ctrl: RefCell::new(None),
             submenu_wv: RefCell::new(None),
+            submenu_creating: Cell::new(false),
+            submenu_ready: Cell::new(false),
+            pending_submenu: RefCell::new(None),
+            popup_mem_low: Cell::new(None),
+            submenu_mem_low: Cell::new(None),
+            sidepanel_mem_low: Cell::new(None),
+            vtabs_mem_low: Cell::new(None),
             state: RefCell::new(BrowserState::new(incognito, profile_id, app_mode)),
             dragging_split: Cell::new(false),
             saved_placement: RefCell::new(None),
@@ -1288,6 +1309,7 @@ impl BrowserApp {
                 }
             }
             crate::webview::sync_tabs_memory_target_level(self, true);
+            crate::webview::sync_aux_memory_target_level(self, true);
             return;
         }
 
@@ -1414,6 +1436,7 @@ impl BrowserApp {
         }
 
         crate::webview::sync_tabs_memory_target_level(self, false);
+        crate::webview::sync_aux_memory_target_level(self, false);
 
         unsafe {
             let _ = InvalidateRect(hwnd, None, false);
@@ -1629,6 +1652,7 @@ impl BrowserApp {
 
         let popup_wv_opt = self.popup_wv.borrow().clone();
         if let Some(wv) = popup_wv_opt {
+            crate::webview::set_webview_memory_low(&wv, &self.popup_mem_low, false);
             let wide: Vec<u16> = payload_json
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -1736,8 +1760,9 @@ impl BrowserApp {
 
     /// Shows the dedicated floating hover submenu window right next to the 3-dot Main Menu
     /// without moving or resizing `popup_hwnd` (zero flicker, zero cursor coordinate shift).
+    /// Lazily initializes `submenu_wv` on first hover and flushes the queued payload on DOMContentLoaded.
     pub fn show_submenu(
-        &self,
+        self: &Rc<Self>,
         logical_w: i32,
         logical_h: i32,
         row_offset_y: i32,
@@ -1750,6 +1775,14 @@ impl BrowserApp {
         if submenu_hwnd.0.is_null() {
             return;
         }
+        let sub_wv_opt = self.submenu_wv.borrow().clone();
+        if sub_wv_opt.is_none() || !self.submenu_ready.get() {
+            *self.pending_submenu.borrow_mut() =
+                Some((logical_w, logical_h, row_offset_y, payload_json.to_string()));
+            crate::webview::ensure_submenu_webview(self);
+            return;
+        }
+        self.pending_submenu.borrow_mut().take();
         let (pop_l, pop_t, pop_r, pop_b) = self.popup_screen_rect.get();
         if pop_r <= pop_l {
             return;
@@ -1787,8 +1820,8 @@ impl BrowserApp {
         let max_y = (pop_b - sh).min(work_max_y).max(min_y);
         let final_y = desired_y.clamp(min_y, max_y);
 
-        let sub_wv_opt = self.submenu_wv.borrow().clone();
         if let Some(wv) = sub_wv_opt {
+            crate::webview::set_webview_memory_low(&wv, &self.submenu_mem_low, false);
             let wide: Vec<u16> = payload_json
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -1831,6 +1864,7 @@ impl BrowserApp {
     }
 
     pub fn hide_submenu(&self) {
+        self.pending_submenu.borrow_mut().take();
         let submenu_hwnd = self.submenu_hwnd.get();
         if !submenu_hwnd.0.is_null() {
             unsafe {
@@ -1842,6 +1876,9 @@ impl BrowserApp {
             unsafe {
                 let _ = ctrl.SetIsVisible(false);
             }
+        }
+        if let Some(wv) = self.submenu_wv.borrow().clone() {
+            crate::webview::set_webview_memory_low(&wv, &self.submenu_mem_low, true);
         }
     }
 
@@ -1875,6 +1912,9 @@ impl BrowserApp {
             unsafe {
                 let _ = ctrl.SetIsVisible(false);
             }
+        }
+        if let Some(wv) = self.popup_wv.borrow().clone() {
+            crate::webview::set_webview_memory_low(&wv, &self.popup_mem_low, true);
         }
     }
 
@@ -2556,6 +2596,7 @@ impl BrowserApp {
                 let _ = KillTimer(main_hwnd, TIMER_DL_BANNER);
                 let _ = KillTimer(main_hwnd, TIMER_ENV_RETRY);
                 let _ = KillTimer(main_hwnd, TIMER_DL_POLL);
+                let _ = KillTimer(main_hwnd, TIMER_AUX_IDLE);
                 let _ = ShowWindow(main_hwnd, SW_HIDE);
             }
         }
@@ -2592,6 +2633,7 @@ impl BrowserApp {
         if !main_hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(main_hwnd, TIMER_CLOSE_FINISH);
+                let _ = KillTimer(main_hwnd, TIMER_AUX_IDLE);
             }
         }
 
@@ -3676,6 +3718,9 @@ unsafe extern "system" fn main_wnd_proc(
                 webview::poll_active_downloads(&app);
             } else if wparam.0 == TIMER_TAB_DRAG {
                 webview::poll_active_tab_drag(&app);
+            } else if wparam.0 == TIMER_AUX_IDLE {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_AUX_IDLE);
+                webview::handle_aux_idle_timer(&app);
             }
             LRESULT(0)
         }

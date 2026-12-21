@@ -118,6 +118,33 @@ pub struct Tab {
     pub host_ref: Option<Rc<TabHostRef>>,
 }
 
+impl Tab {
+    /// Clears live WebView2 handles and every per-WebView cached runtime flag so a recreated
+    /// controller/renderer starts from a clean slate (never inheriting stale CDP/early-script/memory state).
+    pub fn reset_webview_runtime_state(&mut self) {
+        self.controller = None;
+        self.webview = None;
+        self.host_ref = None;
+        self.webview_creating = false;
+        self.fetch_adblock_active = None;
+        self.cdp_auto_dark_applied = None;
+        self.cdp_reduced_motion_applied = false;
+        self.memory_low_applied = None;
+        self.early_adblock_script_id = None;
+        self.early_adblock_desired = false;
+        self.early_adblock_gen = self.early_adblock_gen.wrapping_add(1);
+        self.early_spotify_script_id = None;
+        self.early_spotify_desired = false;
+        self.early_spotify_gen = self.early_spotify_gen.wrapping_add(1);
+        self.suspended = false;
+        self.renderer_unresponsive = false;
+        self.loading = false;
+        self.pending_internal_load = false;
+        self.internal_page_ready = false;
+        self.pending_error_html = false;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ClosedTab {
     pub url: String,
@@ -1154,5 +1181,47 @@ mod tests {
         // Paused item (90%) and compressed overflow item (120 > 50) must not skew active 25/100 = 25%
         assert_eq!(snap.download_progress_pct, Some(25));
         assert!(downloads_popup_height_logical(&st.storage.downloads) >= 350);
+    }
+
+    #[test]
+    fn tab_reset_webview_runtime_state_clears_all_cached_flags() {
+        let mut st = BrowserState::new(true, "default", false);
+        let id = st.alloc_tab("https://example.com".into(), "Ex".into(), false);
+        let t = st.tab_by_id_mut(id).unwrap();
+        t.webview_creating = true;
+        t.fetch_adblock_active = Some(true);
+        t.cdp_auto_dark_applied = Some(true);
+        t.cdp_reduced_motion_applied = true;
+        t.memory_low_applied = Some(true);
+        t.early_adblock_script_id = Some("s1".into());
+        t.early_adblock_desired = true;
+        t.early_spotify_script_id = Some("s2".into());
+        t.early_spotify_desired = true;
+        t.suspended = true;
+        t.renderer_unresponsive = true;
+        t.loading = true;
+        t.pending_internal_load = true;
+        t.internal_page_ready = true;
+        t.pending_error_html = true;
+
+        t.reset_webview_runtime_state();
+
+        assert!(!t.webview_creating);
+        assert_eq!(t.fetch_adblock_active, None);
+        assert_eq!(t.cdp_auto_dark_applied, None);
+        assert!(!t.cdp_reduced_motion_applied);
+        assert_eq!(t.memory_low_applied, None);
+        assert_eq!(t.early_adblock_script_id, None);
+        assert!(!t.early_adblock_desired);
+        assert_eq!(t.early_adblock_gen, 1);
+        assert_eq!(t.early_spotify_script_id, None);
+        assert!(!t.early_spotify_desired);
+        assert_eq!(t.early_spotify_gen, 1);
+        assert!(!t.suspended);
+        assert!(!t.renderer_unresponsive);
+        assert!(!t.loading);
+        assert!(!t.pending_internal_load);
+        assert!(!t.internal_page_ready);
+        assert!(!t.pending_error_html);
     }
 }

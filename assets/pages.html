@@ -2454,7 +2454,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.5 (최신 · WebView2 백그라운드 탭 LOW 메모리 모드 &amp; 작업 관리자 비동기 측정)</h2>
+        <h2>v2.12.6 (최신 · 보조 UI WebView 지연 생성·자동 해제 &amp; 런타임 버그 4건 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>보조 UI WebView 지연 생성 · 저메모리 전환 · 유휴 해제</b>: 3점 서브메뉴 WebView를 시작 시 선행 생성하지 않고 최초 호버 시 지연 생성(<code>DOMContentLoaded</code> 즉시 렌더링), 숨겨진 팝업·서브메뉴·사이드 패널·세로 탭 WebView에 <code>SetMemoryUsageTargetLevel(LOW)</code> 자동 적용, 세로 탭 OFF 시 즉시 해제 및 닫힌 사이드 패널 30초 유휴 해제(메모 자동 저장 보호)<br>
+          • <b>발견된 버그 4건 수정</b>: 분할 화면이 접혀 숨겨진 우측 탭이 <code>LOW</code> 메모리 대상에서 누락되던 버그, 창 간 탭 이동(reparent) 실패 폴백 시 CDP·초기 스크립트·메모리 캐시 플래그가 초기화되지 않던 버그, 작업 관리자(<code>crbrowser://tasks</code>) 최초 열림 시 <code>0.0 MB (0개 프로세스)</code>가 깜빡이던 표시 오류, 보조 WebView 연타 시 중복 컨트롤러 생성 레이스 수정
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.5 (WebView2 백그라운드 탭 LOW 메모리 모드 &amp; 작업 관리자 비동기 측정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>WebView2 공식 <code>SetMemoryUsageTargetLevel(LOW)</code> 자동 적용</b>: 화면에서 가려진 백그라운드 탭과 최소화 상태의 비오디오 탭을 즉시 저메모리 모드로 전환해 V8/Blink 캐시를 회수하고, 탭 활성화 또는 소리 재생 시작 시 즉시 <code>NORMAL</code>로 복귀(탭별 캐시로 불필요한 COM 호출 0건)<br>
           • <b>작업 관리자 메모리 측정(<code>measure_browser_memory_mb</code>) 백그라운드 비동기화</b>: <code>crbrowser://tasks</code> 조회 시 UI 스레드에서 최대 4,096개 프로세스를 동기 순회하던 작업을 백그라운드 스레드로 분리해 화면 끊김 원천 차단
@@ -2987,6 +2994,7 @@ function renderTasks() {
   const wvMb = Number(tm.webview_mb || 0);
   const totalMb = hostMb + wvMb;
   const wvProcs = Number(tm.webview_procs || 0);
+  const isMeasuring = !!tm.measuring;
   const suspendedCnt = tabs.filter(t => t.suspended).length;
   const loadedCnt = tabs.filter(t => t.loaded && !t.suspended).length;
 
@@ -3005,8 +3013,8 @@ function renderTasks() {
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:16px;">
         <div class="panel" style="margin:0;padding:16px;">
           <div style="font-size:12px;color:var(--muted);">전체 브라우저 메모리 (RAM)</div>
-          <div style="font-size:26px;font-weight:700;color:var(--accent);margin-top:4px;">${totalMb.toFixed(1)} MB</div>
-          <div style="font-size:11.5px;color:var(--muted);margin-top:4px;">호스트 ${hostMb.toFixed(1)} MB · WebView2 ${wvMb.toFixed(1)} MB (${wvProcs}개 프로세스)</div>
+          <div style="font-size:26px;font-weight:700;color:var(--accent);margin-top:4px;">${isMeasuring ? '측정 중...' : totalMb.toFixed(1) + ' MB'}</div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:4px;">${isMeasuring ? '백그라운드에서 프로세스 메모리 집계 중...' : `호스트 ${hostMb.toFixed(1)} MB · WebView2 ${wvMb.toFixed(1)} MB (${wvProcs}개 프로세스)`}</div>
         </div>
         <div class="panel" style="margin:0;padding:16px;">
           <div style="font-size:12px;color:var(--muted);">열린 탭</div>

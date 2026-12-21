@@ -178,10 +178,166 @@ fn should_use_low_memory_target(is_visible: bool, is_audible: bool) -> bool {
     !is_visible && !is_audible
 }
 
+#[inline]
+fn tab_is_visible_in_layout(
+    tab_id: u64,
+    left_id: Option<u64>,
+    right_id: Option<u64>,
+    right_visible: bool,
+    window_minimized: bool,
+) -> bool {
+    !window_minimized
+        && (Some(tab_id) == left_id || (right_visible && Some(tab_id) == right_id))
+}
+
+/// Applies `ICoreWebView2_19::SetMemoryUsageTargetLevel` to a single WebView using a per-WebView
+/// `Cell<Option<bool>>` cache so unchanged targets incur zero COM calls.
+pub fn set_webview_memory_low(
+    wv: &ICoreWebView2,
+    cache: &std::cell::Cell<Option<bool>>,
+    want_low: bool,
+) {
+    if cache.get() == Some(want_low) {
+        return;
+    }
+    cache.set(Some(want_low));
+    if let Ok(wv19) = wv.cast::<ICoreWebView2_19>() {
+        let level = if want_low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        unsafe {
+            let _ = wv19.SetMemoryUsageTargetLevel(level);
+        }
+    }
+}
+
+/// Synchronizes `SetMemoryUsageTargetLevel(LOW / NORMAL)` for auxiliary UI WebViews
+/// (`vtabs_wv`, `sidepanel_wv`, `popup_wv`, `submenu_wv`) based on their actual visibility.
+pub fn sync_aux_memory_target_level(app: &BrowserApp, window_minimized: bool) {
+    let (vtabs_vis, sp_vis, popup_open) = {
+        let st = app.state.borrow();
+        let vt = !window_minimized && st.vertical_tabs_width_logical() > 0;
+        let sp = !window_minimized && st.side_panel_open && !st.app_mode && !st.fullscreen;
+        let pop = !window_minimized && st.popup_kind != PopupKind::None;
+        (vt, sp, pop)
+    };
+    if let Some(wv) = app.vtabs_wv.borrow().clone() {
+        set_webview_memory_low(&wv, &app.vtabs_mem_low, !vtabs_vis);
+    }
+    if let Some(wv) = app.sidepanel_wv.borrow().clone() {
+        set_webview_memory_low(&wv, &app.sidepanel_mem_low, !sp_vis);
+    }
+    if let Some(wv) = app.popup_wv.borrow().clone() {
+        if !popup_open {
+            set_webview_memory_low(&wv, &app.popup_mem_low, true);
+        }
+    }
+    if window_minimized {
+        if let Some(wv) = app.submenu_wv.borrow().clone() {
+            set_webview_memory_low(&wv, &app.submenu_mem_low, true);
+        }
+    }
+}
+
+fn arm_aux_idle_timer(app: &BrowserApp, delay_ms: u32) {
+    let hwnd = app.hwnd.get();
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                hwnd,
+                crate::window::TIMER_AUX_IDLE,
+                delay_ms,
+                None,
+            );
+        }
+    }
+}
+
+fn cancel_aux_idle_timer(app: &BrowserApp) {
+    let hwnd = app.hwnd.get();
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                hwnd,
+                crate::window::TIMER_AUX_IDLE,
+            );
+        }
+    }
+}
+
+fn release_vtabs_webview(app: &BrowserApp) {
+    app.vtabs_creating.set(false);
+    app.vtabs_mem_low.set(None);
+    let ctrl = app.vtabs_ctrl.borrow_mut().take();
+    let wv = app.vtabs_wv.borrow_mut().take();
+    if let Some(c) = ctrl {
+        app.defer_close_webview(c, wv);
+    }
+}
+
+fn release_sidepanel_webview(app: &BrowserApp) {
+    app.sidepanel_creating.set(false);
+    app.sidepanel_mem_low.set(None);
+    let ctrl = app.sidepanel_ctrl.borrow_mut().take();
+    let wv = app.sidepanel_wv.borrow_mut().take();
+    if let Some(c) = ctrl {
+        app.defer_close_webview(c, wv);
+    }
+}
+
+fn release_submenu_webview(app: &BrowserApp) {
+    app.submenu_creating.set(false);
+    app.submenu_ready.set(false);
+    app.submenu_mem_low.set(None);
+    app.pending_submenu.borrow_mut().take();
+    let sub_hwnd = app.submenu_hwnd.get();
+    if !sub_hwnd.0.is_null() {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                sub_hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+    }
+    let ctrl = app.submenu_ctrl.borrow_mut().take();
+    let wv = app.submenu_wv.borrow_mut().take();
+    if let Some(c) = ctrl {
+        app.defer_close_webview(c, wv);
+    }
+}
+
+pub fn handle_aux_idle_timer(app: &BrowserApp) {
+    if app.closing.get() {
+        return;
+    }
+    if !app.state.borrow().side_panel_open && app.sidepanel_ctrl.borrow().is_some() {
+        release_sidepanel_webview(app);
+    }
+}
+
+fn release_idle_aux_webviews_now(app: &BrowserApp) {
+    if app.state.borrow().popup_kind != PopupKind::MainMenu
+        && app.submenu_ctrl.borrow().is_some()
+    {
+        release_submenu_webview(app);
+    }
+    if !app.state.borrow().side_panel_open
+        && app.sidepanel_ctrl.borrow().is_some()
+        && now_millis().saturating_sub(app.sidepanel_closed_ms.get()) >= 1_500
+    {
+        cancel_aux_idle_timer(app);
+        release_sidepanel_webview(app);
+    }
+    sync_aux_memory_target_level(app, false);
+}
+
 /// Applies WebView2's official `ICoreWebView2_19::SetMemoryUsageTargetLevel` (LOW for hidden,
 /// non-audible tabs; NORMAL for visible or audio-playing tabs) using per-tab caching so
 /// unchanged tabs incur zero COM calls during window resize or focus changes.
 pub fn sync_tabs_memory_target_level(app: &BrowserApp, window_minimized: bool) {
+    let right_visible = !window_minimized && app.split_divider_rect().is_some();
     let updates: Vec<(ICoreWebView2, bool)> = {
         let mut st = app.state.borrow_mut();
         let left_id = st.left_tab_id;
@@ -191,8 +347,13 @@ pub fn sync_tabs_memory_target_level(app: &BrowserApp, window_minimized: bool) {
             let Some(wv) = t.webview.as_ref() else {
                 continue;
             };
-            let is_visible = !window_minimized
-                && (Some(t.id) == left_id || Some(t.id) == right_id);
+            let is_visible = tab_is_visible_in_layout(
+                t.id,
+                left_id,
+                right_id,
+                right_visible,
+                window_minimized,
+            );
             let want_low = should_use_low_memory_target(is_visible, t.audible);
             if t.memory_low_applied != Some(want_low) {
                 t.memory_low_applied = Some(want_low);
@@ -1114,35 +1275,28 @@ fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
     app.chrome_wv.borrow_mut().take();
     app.vtabs_ctrl.borrow_mut().take();
     app.vtabs_wv.borrow_mut().take();
+    app.vtabs_creating.set(false);
+    app.vtabs_mem_low.set(None);
     app.popup_ctrl.borrow_mut().take();
     app.popup_wv.borrow_mut().take();
+    app.popup_mem_low.set(None);
     app.submenu_ctrl.borrow_mut().take();
     app.submenu_wv.borrow_mut().take();
+    app.submenu_creating.set(false);
+    app.submenu_ready.set(false);
+    app.submenu_mem_low.set(None);
+    app.pending_submenu.borrow_mut().take();
     app.sidepanel_ctrl.borrow_mut().take();
     app.sidepanel_wv.borrow_mut().take();
+    app.sidepanel_creating.set(false);
+    app.sidepanel_mem_low.set(None);
+    cancel_aux_idle_timer(app);
     app.env.borrow_mut().take();
     app.extensions_synced.set(false);
     {
         let mut st = app.state.borrow_mut();
         for t in &mut st.tabs {
-            t.controller = None;
-            t.webview = None;
-            t.webview_creating = false;
-            t.fetch_adblock_active = None;
-            t.cdp_auto_dark_applied = None;
-            t.cdp_reduced_motion_applied = false;
-            t.memory_low_applied = None;
-            t.early_adblock_script_id = None;
-            t.early_adblock_desired = false;
-            t.early_adblock_gen = t.early_adblock_gen.wrapping_add(1);
-            t.early_spotify_script_id = None;
-            t.early_spotify_desired = false;
-            t.early_spotify_gen = t.early_spotify_gen.wrapping_add(1);
-            t.suspended = false;
-            t.renderer_unresponsive = false;
-            t.loading = false;
-            t.pending_internal_load = false;
-            t.internal_page_ready = false;
+            t.reset_webview_runtime_state();
         }
     }
     app.env_retry_count.set(0);
@@ -1169,6 +1323,9 @@ fn attach_ui_process_failed(
     let wv_c = wv.clone();
     let mut token = EventRegistrationToken::default();
     let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        if app_c.closing.get() {
+            return Ok(());
+        }
         let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
         if let Some(a) = args {
             unsafe {
@@ -1271,7 +1428,7 @@ fn init_chrome_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
 }
 
 fn ensure_vtabs_webview(app: &Rc<BrowserApp>) {
-    if app.vtabs_ctrl.borrow().is_some() {
+    if app.vtabs_ctrl.borrow().is_some() || app.vtabs_creating.get() {
         return;
     }
     let Some(env) = app.env.borrow().clone() else {
@@ -1281,16 +1438,22 @@ fn ensure_vtabs_webview(app: &Rc<BrowserApp>) {
     if hwnd.0.is_null() {
         return;
     }
+    app.vtabs_creating.set(true);
     let app_clone = Rc::clone(app);
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |res, ctrl_opt| {
+            app_clone.vtabs_creating.set(false);
             if res.is_err() {
                 return Ok(());
             }
             let Some(ctrl) = ctrl_opt else {
                 return Ok(());
             };
-            if app_clone.closing.get() || app_clone.vtabs_ctrl.borrow().is_some() {
+            let want_vtabs = {
+                let st = app_clone.state.borrow();
+                st.storage.settings.vertical_tabs && !st.app_mode
+            };
+            if app_clone.closing.get() || !want_vtabs || app_clone.vtabs_ctrl.borrow().is_some() {
                 close_controller_safely(&ctrl);
                 return Ok(());
             }
@@ -1346,7 +1509,7 @@ fn ensure_vtabs_webview(app: &Rc<BrowserApp>) {
 }
 
 fn ensure_sidepanel_webview(app: &Rc<BrowserApp>) {
-    if app.sidepanel_ctrl.borrow().is_some() {
+    if app.sidepanel_ctrl.borrow().is_some() || app.sidepanel_creating.get() {
         return;
     }
     let Some(env) = app.env.borrow().clone() else {
@@ -1356,16 +1519,22 @@ fn ensure_sidepanel_webview(app: &Rc<BrowserApp>) {
     if hwnd.0.is_null() {
         return;
     }
+    app.sidepanel_creating.set(true);
     let app_clone = Rc::clone(app);
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |res, ctrl_opt| {
+            app_clone.sidepanel_creating.set(false);
             if res.is_err() {
                 return Ok(());
             }
             let Some(ctrl) = ctrl_opt else {
                 return Ok(());
             };
-            if app_clone.closing.get() || app_clone.sidepanel_ctrl.borrow().is_some() {
+            let want_sp = {
+                let st = app_clone.state.borrow();
+                st.side_panel_open && !st.app_mode
+            };
+            if app_clone.closing.get() || !want_sp || app_clone.sidepanel_ctrl.borrow().is_some() {
                 close_controller_safely(&ctrl);
                 return Ok(());
             }
@@ -1489,6 +1658,9 @@ fn init_popup_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
 
             *app_clone.popup_ctrl.borrow_mut() = Some(ctrl);
             *app_clone.popup_wv.borrow_mut() = Some(wv.clone());
+            if app_clone.state.borrow().popup_kind == PopupKind::None {
+                set_webview_memory_low(&wv, &app_clone.popup_mem_low, true);
+            }
 
             let html_w = to_wide(pages::POPUP_HTML);
             unsafe {
@@ -1501,21 +1673,32 @@ fn init_popup_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
     unsafe {
         let _ = env.CreateCoreWebView2Controller(popup_hwnd, &handler);
     }
-    init_submenu_webview(app, env);
 }
 
-fn init_submenu_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
+/// Lazily creates the dedicated floating hover-submenu WebView2 only when the user actually
+/// hovers a submenu row in the 3-dot Main Menu (saving an entire idle WebView2 per window).
+pub fn ensure_submenu_webview(app: &Rc<BrowserApp>) {
+    if app.submenu_ctrl.borrow().is_some() || app.submenu_creating.get() {
+        return;
+    }
+    let Some(env) = app.env.borrow().clone() else {
+        return;
+    };
     let submenu_hwnd = app.submenu_hwnd.get();
     if submenu_hwnd.0.is_null() {
         return;
     }
-    let app_clone = Rc::clone(&app);
+    app.submenu_creating.set(true);
+    let app_clone = Rc::clone(app);
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |res, ctrl_opt| {
+            app_clone.submenu_creating.set(false);
             if res.is_err() {
+                app_clone.pending_submenu.borrow_mut().take();
                 return Ok(());
             }
             let Some(ctrl) = ctrl_opt else {
+                app_clone.pending_submenu.borrow_mut().take();
                 return Ok(());
             };
             if app_clone.closing.get() || app_clone.submenu_ctrl.borrow().is_some() {
@@ -1558,11 +1741,43 @@ fn init_submenu_webview(app: Rc<BrowserApp>, env: ICoreWebView2Environment) {
                 let _ = wv.add_WebMessageReceived(&msg_handler, &mut token);
             }
 
+            // Deliver any queued hover submenu immediately once POPUP_HTML finishes loading
+            if let Ok(wv2) = wv.cast::<ICoreWebView2_2>() {
+                let app_nav = Rc::clone(&app_clone);
+                let mut nav_tok = EventRegistrationToken::default();
+                let nav_handler = DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
+                    if app_nav.closing.get() {
+                        return Ok(());
+                    }
+                    app_nav.submenu_ready.set(true);
+                    let pending = app_nav.pending_submenu.borrow_mut().take();
+                    if let Some((w, h, row_y, json)) = pending {
+                        if app_nav.state.borrow().popup_kind == PopupKind::MainMenu {
+                            app_nav.show_submenu(w, h, row_y, &json);
+                            return Ok(());
+                        }
+                    }
+                    if let Some(wv_now) = app_nav.submenu_wv.borrow().clone() {
+                        set_webview_memory_low(&wv_now, &app_nav.submenu_mem_low, true);
+                    }
+                    Ok(())
+                }));
+                unsafe {
+                    let _ = wv2.add_DOMContentLoaded(&nav_handler, &mut nav_tok);
+                }
+            } else {
+                app_clone.submenu_ready.set(true);
+            }
+
             attach_accelerator_handler(&ctrl, Rc::clone(&app_clone), false);
             attach_ui_process_failed(&app_clone, &wv, pages::POPUP_HTML, false);
 
+            app_clone.submenu_ready.set(false);
             *app_clone.submenu_ctrl.borrow_mut() = Some(ctrl);
             *app_clone.submenu_wv.borrow_mut() = Some(wv.clone());
+            if app_clone.pending_submenu.borrow().is_none() {
+                set_webview_memory_low(&wv, &app_clone.submenu_mem_low, true);
+            }
 
             let html_w = to_wide(pages::POPUP_HTML);
             unsafe {
@@ -4270,6 +4485,7 @@ fn build_internal_page_data_json_ex(
             "host_mb": mem.host_mb,
             "webview_mb": mem.webview_mb,
             "webview_procs": mem.webview_procs,
+            "measuring": mem.updated_ms == 0,
             "tabs": tab_rows,
         })
     } else {
@@ -4458,6 +4674,8 @@ fn sync_shared_profile_to_sibling_windows(app: &BrowserApp) {
         };
         if need_vtabs {
             ensure_vtabs_webview(&sib);
+        } else {
+            release_vtabs_webview(&sib);
         }
         if theme_changed {
             apply_theme_to_all_webviews(&sib);
@@ -4782,6 +5000,7 @@ fn suspend_other_tabs(app: &Rc<BrowserApp>, keep_id: u64) {
         suspend_tab_wv(app, tid, &wv);
     }
     sync_tabs_memory_target_level(app, false);
+    release_idle_aux_webviews_now(app);
     app.trim_process_memory();
     crate::window::spawn_measure_browser_memory(app.hwnd.get(), true);
     app.state.borrow_mut().set_toast(
@@ -5505,24 +5724,7 @@ fn recreate_tab_webview(app: &Rc<BrowserApp>, tab_id: u64) {
         };
         let old_ctrl = t.controller.take();
         let old_wv = t.webview.take();
-        t.host_ref = None;
-        t.webview_creating = false;
-        t.fetch_adblock_active = None;
-        t.cdp_auto_dark_applied = None;
-        t.cdp_reduced_motion_applied = false;
-        t.memory_low_applied = None;
-        t.early_adblock_script_id = None;
-        t.early_adblock_desired = false;
-        t.early_adblock_gen = t.early_adblock_gen.wrapping_add(1);
-        t.early_spotify_script_id = None;
-        t.early_spotify_desired = false;
-        t.early_spotify_gen = t.early_spotify_gen.wrapping_add(1);
-        t.suspended = false;
-        t.renderer_unresponsive = false;
-        t.loading = false;
-        t.pending_internal_load = false;
-        t.internal_page_ready = false;
-        t.pending_error_html = false;
+        t.reset_webview_runtime_state();
         old_ctrl.map(|c| (c, old_wv))
     };
     if let Some((ctrl, wv)) = old_pair {
@@ -6397,6 +6599,7 @@ fn optimize_memory_now(app: &Rc<BrowserApp>) {
         suspend_tab_wv(app, tid, &wv);
     }
     sync_tabs_memory_target_level(app, false);
+    release_idle_aux_webviews_now(app);
     app.trim_process_memory();
     crate::window::spawn_measure_browser_memory(app.hwnd.get(), true);
     app.state.borrow_mut().set_toast(
@@ -8964,7 +9167,7 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     s.ask_download_location = b;
                 }
                 let bm_changed = prev_bm != s.show_bookmark_bar || prev_vtabs != s.vertical_tabs;
-                let want_vtabs = s.vertical_tabs;
+                let vertical_tabs_on = s.vertical_tabs;
                 let th_changed = prev_theme != s.theme
                     || prev_accent != s.accent_color
                     || prev_force_dark != s.force_dark_web;
@@ -8976,12 +9179,15 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     || prev_cookie != s.ext_cookie_blocker
                     || prev_clear != s.ext_clear_urls
                     || prev_tr != s.ext_inline_translate;
+                let want_vtabs = vertical_tabs_on && !st.app_mode;
                 st.storage.save_settings();
                 st.set_toast("설정이 저장되었습니다", "success");
                 (bm_changed, want_vtabs, th_changed, af_changed, ad_changed)
             };
             if need_vtabs {
                 ensure_vtabs_webview(app);
+            } else {
+                release_vtabs_webview(app);
             }
             if need_layout {
                 app.layout_webviews();
@@ -9680,6 +9886,8 @@ fn close_side_panel(app: &BrowserApp) {
         prev
     };
     if was_open {
+        app.sidepanel_closed_ms.set(now_millis());
+        arm_aux_idle_timer(app, 30_000);
         app.layout_webviews();
         push_ui_state(app);
     }
@@ -9698,11 +9906,15 @@ fn open_side_panel(app: &Rc<BrowserApp>, initial_tab: &str) {
         st.side_panel_open
     };
     if now_open {
+        cancel_aux_idle_timer(app);
+        app.sidepanel_closed_ms.set(0);
         ensure_sidepanel_webview(app);
         app.layout_webviews();
         let tab = app.state.borrow().side_panel_tab.clone();
         refresh_side_panel_if_open(app, &tab);
     } else {
+        app.sidepanel_closed_ms.set(now_millis());
+        arm_aux_idle_timer(app, 30_000);
         app.layout_webviews();
     }
     push_ui_state(app);
@@ -11008,10 +11220,7 @@ fn init_window_with_existing_env(
             {
                 let mut st = new_app.state.borrow_mut();
                 if let Some(t) = st.tab_by_id_mut(new_id) {
-                    t.controller = None;
-                    t.webview = None;
-                    t.host_ref = None;
-                    t.webview_creating = false;
+                    t.reset_webview_runtime_state();
                 }
             }
             src_app.defer_close_webview(ctrl, wv_opt);
@@ -11084,10 +11293,7 @@ fn transfer_live_tab_to_window(
             {
                 let mut st = dst.state.borrow_mut();
                 if let Some(t) = st.tab_by_id_mut(new_id) {
-                    t.controller = None;
-                    t.webview = None;
-                    t.host_ref = None;
-                    t.webview_creating = false;
+                    t.reset_webview_runtime_state();
                 }
             }
             src.defer_close_webview(ctrl, wv_opt);
@@ -11802,6 +12008,8 @@ fn toggle_vertical_tabs(app: &Rc<BrowserApp>) {
     };
     if enabled {
         ensure_vtabs_webview(app);
+    } else {
+        release_vtabs_webview(app);
     }
     app.layout_webviews();
     push_ui_state(app);
@@ -13102,5 +13310,12 @@ mod detach_repro_tests {
         assert!(!should_use_low_memory_target(true, true));
         assert!(!should_use_low_memory_target(false, true));
         assert!(should_use_low_memory_target(false, false));
+
+        // Collapsed split pane (right_visible == false) must treat right_tab as hidden -> LOW memory
+        assert!(tab_is_visible_in_layout(1, Some(1), Some(2), false, false));
+        assert!(!tab_is_visible_in_layout(2, Some(1), Some(2), false, false));
+        assert!(tab_is_visible_in_layout(2, Some(1), Some(2), true, false));
+        assert!(!tab_is_visible_in_layout(1, Some(1), Some(2), true, true));
+        assert!(!tab_is_visible_in_layout(3, Some(1), Some(2), true, false));
     }
 }
