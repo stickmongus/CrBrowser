@@ -1560,11 +1560,14 @@ function renderState(s) {
 
   // Bookmark bar (folders + draggable root bookmarks + safe right-click context menu!)
   const bmBar = $('bookmark-bar');
-  bmBar.classList.toggle('hidden', !s.settings.show_bookmark_bar);
-  const bmJson = JSON.stringify(s.bookmarks);
-  if (bmJson !== lastBookmarksJson) {
-    lastBookmarksJson = bmJson;
-    bmBar.innerHTML = '';
+  const showBmBar = !!s.settings.show_bookmark_bar;
+  bmBar.classList.toggle('hidden', !showBmBar);
+  if (showBmBar) {
+    if (Array.isArray(s.bookmarks)) {
+      const bmJson = JSON.stringify(s.bookmarks);
+      if (bmJson !== lastBookmarksJson) {
+        lastBookmarksJson = bmJson;
+        bmBar.innerHTML = '';
     let draggingBmId = null;
 
     // 1. Folder dropdown buttons first (preserving folder appearance order)
@@ -1675,13 +1678,15 @@ function renderState(s) {
       post({ type: 'open_bookmark_overflow_popup', x: Math.round(r.right), y: Math.round(r.bottom + 4) });
     };
     bmBar.appendChild(ov);
-    requestAnimationFrame(() => {
-      ov.style.display = bmBar.scrollWidth > bmBar.clientWidth + 4 ? 'inline-flex' : 'none';
-    });
-  } else {
-    const ov = $('bm-overflow-btn');
-    if (ov) {
-      ov.style.display = bmBar.scrollWidth > bmBar.clientWidth + 4 ? 'inline-flex' : 'none';
+      requestAnimationFrame(() => {
+        ov.style.display = bmBar.scrollWidth > bmBar.clientWidth + 4 ? 'inline-flex' : 'none';
+      });
+      }
+    } else {
+      const ov = $('bm-overflow-btn');
+      if (ov) {
+        ov.style.display = bmBar.scrollWidth > bmBar.clientWidth + 4 ? 'inline-flex' : 'none';
+      }
     }
   }
 

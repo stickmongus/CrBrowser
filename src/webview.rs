@@ -1290,6 +1290,8 @@ fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
     app.sidepanel_wv.borrow_mut().take();
     app.sidepanel_creating.set(false);
     app.sidepanel_mem_low.set(None);
+    app.last_chrome_bm_sig.set(0);
+    app.sidepanel_ctx_sig.set(0);
     cancel_aux_idle_timer(app);
     app.env.borrow_mut().take();
     app.extensions_synced.set(false);
@@ -1576,6 +1578,7 @@ fn ensure_sidepanel_webview(app: &Rc<BrowserApp>) {
                 let app_nav = Rc::clone(&app_clone);
                 let mut nav_tok = EventRegistrationToken::default();
                 let nav_handler = DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
+                    app_nav.sidepanel_ctx_sig.set(0);
                     let tab = app_nav.state.borrow().side_panel_tab.clone();
                     refresh_side_panel_if_open(&app_nav, &tab);
                     Ok(())
@@ -2739,6 +2742,7 @@ fn configure_content_webview(
             let display_url = pages::to_display_url(&src);
             let mut show_err_html = None;
             let mut https_fallback_url = None;
+            let mut recorded_visit: Option<(String, String)> = None;
             let effective_tab_url: String;
 
             {
@@ -2779,7 +2783,9 @@ fn configure_content_webview(
                             .tab_by_id(tab_id)
                             .map(|t| t.title.clone())
                             .unwrap_or_default();
-                        st.storage.record_visit(&display_url, &title);
+                        if st.storage.record_visit(&display_url, &title) {
+                            recorded_visit = Some((display_url.clone(), title));
+                        }
                     }
                     st.save_session();
                 } else if http_status >= 400 {
@@ -2849,6 +2855,10 @@ fn configure_content_webview(
                 unsafe {
                     let _ = wv_c.NavigateToString(PCWSTR(html_w.as_ptr()));
                 }
+            }
+
+            if let Some((v_url, v_title)) = recorded_visit {
+                sync_visit_to_sibling_windows(&app_c, &v_url, &v_title);
             }
 
             if pages::is_internal_url(&effective_tab_url) {
@@ -4412,10 +4422,25 @@ pub fn flush_ui_state_now(app: &BrowserApp) {
         return;
     }
     app.ui_last_push_ms.set(now_millis());
-    let snapshot = app.state.borrow().ui_snapshot();
+    let include_bookmarks = {
+        let st = app.state.borrow();
+        if !st.storage.settings.show_bookmark_bar {
+            app.last_chrome_bm_sig.set(0);
+            false
+        } else {
+            let fp = crate::state::bookmarks_fingerprint(&st.storage.bookmarks);
+            if app.last_chrome_bm_sig.get() != fp {
+                app.last_chrome_bm_sig.set(fp);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    let chrome_snapshot = app.state.borrow().chrome_ui_snapshot(include_bookmarks);
     if let Ok(json_str) = serde_json::to_string(&json!({
         "type": "state",
-        "data": snapshot,
+        "data": chrome_snapshot,
     })) {
         let w = to_wide(&json_str);
         if let Some(wv) = chrome_opt {
@@ -4429,10 +4454,13 @@ pub fn flush_ui_state_now(app: &BrowserApp) {
             }
         }
     }
-    // Live-refresh Shield popup when it is currently open (e.g. toggling site protection or 1-click allow)
+    // Live-refresh Shield popup ONLY when it is actually open (keeps full ui_snapshot off the 24ms hot path)
     if app.state.borrow().popup_kind == PopupKind::Shield {
         if let Some(pwv) = app.popup_wv.borrow().clone() {
-            if let Ok(s) = serde_json::to_string(&json!({ "kind": "shield", "state": snapshot })) {
+            let full_snapshot = app.state.borrow().ui_snapshot();
+            if let Ok(s) =
+                serde_json::to_string(&json!({ "kind": "shield", "state": full_snapshot }))
+            {
                 let pw = to_wide(&s);
                 unsafe {
                     let _ = pwv.PostWebMessageAsJson(PCWSTR(pw.as_ptr()));
@@ -4440,7 +4468,7 @@ pub fn flush_ui_state_now(app: &BrowserApp) {
             }
         }
     }
-    // Keep docked Side Panel context (current tab URL/title, bookmarks, history, scraps) live without stealing focus
+    // Keep docked Side Panel context live (fingerprint-deduped inside push_side_panel_context)
     if app.state.borrow().side_panel_open {
         push_side_panel_context(app);
     }
@@ -4625,10 +4653,85 @@ fn broadcast_internal_pages_local(app: &BrowserApp) {
     }
 }
 
-/// Keeps other open in-process windows of the same profile synchronized with shared storage
-/// (settings, bookmarks, history, speed_dial, userscripts, quick_note, scraps, workspaces)
-/// so editing in one window never gets overwritten by stale memory in another window.
-fn sync_shared_profile_to_sibling_windows(app: &BrowserApp) {
+fn broadcast_internal_pages_local_routes(app: &BrowserApp, routes: &[&str]) {
+    let targets: Vec<(ICoreWebView2, String)> = {
+        let st = app.state.borrow();
+        st.tabs
+            .iter()
+            .filter(|t| {
+                pages::is_internal_url(&t.url)
+                    && routes.contains(&pages::internal_route_name(&t.url).as_str())
+            })
+            .filter_map(|t| {
+                let wv = t.webview.clone()?;
+                Some((wv, t.url.clone()))
+            })
+            .collect()
+    };
+    for (wv, url) in targets {
+        push_internal_page_data(app, &wv, &url);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncScope(u16);
+
+impl SyncScope {
+    const SETTINGS: Self = Self(1 << 0);
+    const BOOKMARKS: Self = Self(1 << 1);
+    const HISTORY: Self = Self(1 << 2);
+    const SPEED_DIAL: Self = Self(1 << 3);
+    const USERSCRIPTS: Self = Self(1 << 4);
+    const QUICK_NOTE: Self = Self(1 << 5);
+    const SCRAPS: Self = Self(1 << 6);
+    const WORKSPACES: Self = Self(1 << 7);
+    const ALL: Self = Self(0x00FF);
+
+    #[inline]
+    const fn has(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline]
+    const fn affects_internal_pages(self) -> bool {
+        (self.0
+            & (Self::SETTINGS.0
+                | Self::BOOKMARKS.0
+                | Self::HISTORY.0
+                | Self::SPEED_DIAL.0
+                | Self::USERSCRIPTS.0
+                | Self::WORKSPACES.0))
+            != 0
+    }
+}
+
+/// Propagates a single visited `(url, title)` into open sibling windows of the same profile
+/// in-memory (no 2,000-entry history clone, no extra disk write, and refreshes only `history`/`newtab`).
+fn sync_visit_to_sibling_windows(app: &BrowserApp, url: &str, title: &str) {
+    let (incog, prof) = {
+        let st = app.state.borrow();
+        (st.storage.incognito, st.storage.profile_id.clone())
+    };
+    if incog {
+        return;
+    }
+    let siblings =
+        crate::window::other_open_windows_same_profile(app.hwnd.get(), incog, &prof);
+    for sib in siblings {
+        let changed = sib.state.borrow_mut().storage.record_visit_in_memory(url, title);
+        if changed {
+            if sib.state.borrow().side_panel_open {
+                push_side_panel_context(&sib);
+            }
+            broadcast_internal_pages_local_routes(&sib, &["history", "newtab"]);
+        }
+    }
+}
+
+/// Keeps other open in-process windows of the same profile synchronized with ONLY the changed
+/// storage collections in `scope` (avoiding full-storage clones on quick-note/scrap edits and
+/// propagating adblock/autofill/theme/layout updates to sibling windows cleanly).
+fn sync_shared_profile_to_sibling_windows_scoped(app: &BrowserApp, scope: SyncScope) {
     let (incog, prof) = {
         let st = app.state.borrow();
         (st.storage.incognito, st.storage.profile_id.clone())
@@ -4641,41 +4744,77 @@ fn sync_shared_profile_to_sibling_windows(app: &BrowserApp) {
     let (settings, bookmarks, history, speed_dial, userscripts, quick_note, scraps, workspaces) = {
         let st = app.state.borrow();
         (
-            st.storage.settings.clone(),
-            st.storage.bookmarks.clone(),
-            st.storage.history.clone(),
-            st.storage.speed_dial.clone(),
-            st.storage.userscripts.clone(),
-            st.storage.quick_note.clone(),
-            st.storage.scraps.clone(),
-            st.storage.workspaces.clone(),
+            scope.has(SyncScope::SETTINGS).then(|| st.storage.settings.clone()),
+            scope.has(SyncScope::BOOKMARKS).then(|| st.storage.bookmarks.clone()),
+            scope.has(SyncScope::HISTORY).then(|| st.storage.history.clone()),
+            scope.has(SyncScope::SPEED_DIAL).then(|| st.storage.speed_dial.clone()),
+            scope.has(SyncScope::USERSCRIPTS).then(|| st.storage.userscripts.clone()),
+            scope.has(SyncScope::QUICK_NOTE).then(|| st.storage.quick_note.clone()),
+            scope.has(SyncScope::SCRAPS).then(|| st.storage.scraps.clone()),
+            scope.has(SyncScope::WORKSPACES).then(|| st.storage.workspaces.clone()),
         )
     };
+    let affects_pages = scope.affects_internal_pages();
     for sib in siblings {
-        let (theme_changed, layout_changed, need_vtabs) = {
+        let (theme_changed, layout_changed, need_vtabs, adblock_changed, autofill_changed) = {
             let mut sst = sib.state.borrow_mut();
-            let prev = &sst.storage.settings;
-            let t_chg = prev.theme != settings.theme
-                || prev.accent_color != settings.accent_color
-                || prev.force_dark_web != settings.force_dark_web;
-            let l_chg = prev.show_bookmark_bar != settings.show_bookmark_bar
-                || prev.vertical_tabs != settings.vertical_tabs
-                || prev.vertical_tabs_collapsed != settings.vertical_tabs_collapsed;
-            let vt = settings.vertical_tabs && !sst.app_mode;
-            sst.storage.settings = settings.clone();
-            sst.storage.bookmarks = bookmarks.clone();
-            sst.storage.history = history.clone();
-            sst.storage.speed_dial = speed_dial.clone();
-            sst.storage.userscripts = userscripts.clone();
-            sst.storage.quick_note = quick_note.clone();
-            sst.storage.scraps = scraps.clone();
-            sst.storage.workspaces = workspaces.clone();
-            (t_chg, l_chg, vt)
+            let mut t_chg = false;
+            let mut l_chg = false;
+            let mut vt = None;
+            let mut ad_chg = false;
+            let mut af_chg = false;
+            if let Some(ref s) = settings {
+                let prev = &sst.storage.settings;
+                t_chg = prev.theme != s.theme
+                    || prev.accent_color != s.accent_color
+                    || prev.force_dark_web != s.force_dark_web;
+                l_chg = prev.show_bookmark_bar != s.show_bookmark_bar
+                    || prev.vertical_tabs != s.vertical_tabs
+                    || prev.vertical_tabs_collapsed != s.vertical_tabs_collapsed;
+                ad_chg = prev.adblock_enabled != s.adblock_enabled
+                    || prev.adblock_whitelist != s.adblock_whitelist
+                    || prev.adblock_custom_domains != s.adblock_custom_domains
+                    || prev.adblock_allowed_domains != s.adblock_allowed_domains
+                    || prev.adblock_custom_cosmetic != s.adblock_custom_cosmetic
+                    || prev.ext_youtube_enhancer != s.ext_youtube_enhancer
+                    || prev.ext_youtube_hide_shorts != s.ext_youtube_hide_shorts
+                    || prev.ext_cookie_blocker != s.ext_cookie_blocker
+                    || prev.ext_clear_urls != s.ext_clear_urls
+                    || prev.ext_inline_translate != s.ext_inline_translate;
+                af_chg = prev.autofill_enabled != s.autofill_enabled
+                    || prev.password_autosave != s.password_autosave;
+                vt = Some(s.vertical_tabs && !sst.app_mode);
+                sst.storage.settings = s.clone();
+            }
+            if let Some(ref b) = bookmarks {
+                sst.storage.bookmarks = b.clone();
+            }
+            if let Some(ref h) = history {
+                sst.storage.history = h.clone();
+            }
+            if let Some(ref sd) = speed_dial {
+                sst.storage.speed_dial = sd.clone();
+            }
+            if let Some(ref us) = userscripts {
+                sst.storage.userscripts = us.clone();
+            }
+            if let Some(ref qn) = quick_note {
+                sst.storage.quick_note = qn.clone();
+            }
+            if let Some(ref sc) = scraps {
+                sst.storage.scraps = sc.clone();
+            }
+            if let Some(ref ws) = workspaces {
+                sst.storage.workspaces = ws.clone();
+            }
+            (t_chg, l_chg, vt, ad_chg, af_chg)
         };
-        if need_vtabs {
-            ensure_vtabs_webview(&sib);
-        } else {
-            release_vtabs_webview(&sib);
+        if let Some(want_vt) = need_vtabs {
+            if want_vt {
+                ensure_vtabs_webview(&sib);
+            } else {
+                release_vtabs_webview(&sib);
+            }
         }
         if theme_changed {
             apply_theme_to_all_webviews(&sib);
@@ -4683,14 +4822,24 @@ fn sync_shared_profile_to_sibling_windows(app: &BrowserApp) {
         if layout_changed {
             sib.layout_webviews();
         }
-        push_ui_state(&sib);
-        broadcast_internal_pages_local(&sib);
+        if autofill_changed {
+            apply_autofill_settings_to_all_tabs(&sib);
+        }
+        if adblock_changed {
+            force_sync_adblock_to_all_tabs(&sib);
+        }
+        if affects_pages {
+            push_ui_state(&sib);
+            broadcast_internal_pages_local(&sib);
+        } else if sib.state.borrow().side_panel_open {
+            push_side_panel_context(&sib);
+        }
     }
 }
 
 fn broadcast_internal_pages(app: &BrowserApp) {
     broadcast_internal_pages_local(app);
-    sync_shared_profile_to_sibling_windows(app);
+    sync_shared_profile_to_sibling_windows_scoped(app, SyncScope::ALL);
 }
 
 /// Exits fullscreen automatically ONLY if fullscreen was entered via an HTML5 video element
@@ -6860,6 +7009,7 @@ fn handle_chrome_message(app: &Rc<BrowserApp>, json_str: &str) {
     let msg_type = v["type"].as_str().unwrap_or("");
     match msg_type {
         "chrome_ready" => {
+            app.last_chrome_bm_sig.set(0);
             push_ui_state(app);
         }
         "vtabs_ready" => {
@@ -7638,7 +7788,7 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                 }
                 push_ui_state(app);
                 refresh_side_panel_if_open(app, "scraps");
-                sync_shared_profile_to_sibling_windows(app);
+                sync_shared_profile_to_sibling_windows_scoped(app, SyncScope::SCRAPS);
             }
         }
         "popup_edit_bookmark" => {
@@ -7741,7 +7891,7 @@ fn handle_popup_message(app: &Rc<BrowserApp>, json_str: &str) {
                     st.storage.quick_note.updated_at = now_millis();
                     st.storage.save_quick_note();
                 }
-                sync_shared_profile_to_sibling_windows(app);
+                sync_shared_profile_to_sibling_windows_scoped(app, SyncScope::QUICK_NOTE);
             }
         }
         "side_open_url" => {
@@ -9828,12 +9978,41 @@ fn build_side_panel_payload(app: &BrowserApp, initial_tab: &str) -> Value {
     })
 }
 
+fn side_panel_context_fingerprint(st: &crate::state::BrowserState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(t) = st.focused_tab() {
+        t.url.hash(&mut h);
+        t.title.hash(&mut h);
+    }
+    crate::state::bookmarks_fingerprint(&st.storage.bookmarks).hash(&mut h);
+    st.storage.history.len().hash(&mut h);
+    if let Some(top) = st.storage.history.first() {
+        top.url.hash(&mut h);
+        top.visited_at.hash(&mut h);
+        top.title.hash(&mut h);
+    }
+    st.storage.scraps.len().hash(&mut h);
+    if let Some(top_s) = st.storage.scraps.first() {
+        top_s.id.hash(&mut h);
+    }
+    st.storage.quick_note.updated_at.hash(&mut h);
+    st.storage.quick_note.content.len().hash(&mut h);
+    let out = h.finish();
+    if out == 0 { 1 } else { out }
+}
+
 fn push_side_panel_context(app: &BrowserApp) {
     let Some(wv) = app.sidepanel_wv.borrow().clone() else {
         return;
     };
     let payload = {
         let st = app.state.borrow();
+        let fp = side_panel_context_fingerprint(&st);
+        if app.sidepanel_ctx_sig.get() == fp {
+            return;
+        }
+        app.sidepanel_ctx_sig.set(fp);
         let (active_url, active_title) = st
             .focused_tab()
             .map(|t| (t.url.clone(), t.title.clone()))
@@ -9867,6 +10046,8 @@ fn refresh_side_panel_if_open(app: &BrowserApp, tab: &str) {
         app.state.borrow_mut().side_panel_tab = tab.to_string();
         tab.to_string()
     };
+    app.sidepanel_ctx_sig
+        .set(side_panel_context_fingerprint(&app.state.borrow()));
     let payload = build_side_panel_payload(app, &effective_tab);
     if let Ok(s) = serde_json::to_string(&payload) {
         if let Some(wv) = app.sidepanel_wv.borrow().clone() {
@@ -9908,6 +10089,7 @@ fn open_side_panel(app: &Rc<BrowserApp>, initial_tab: &str) {
     if now_open {
         cancel_aux_idle_timer(app);
         app.sidepanel_closed_ms.set(0);
+        app.sidepanel_ctx_sig.set(0);
         ensure_sidepanel_webview(app);
         app.layout_webviews();
         let tab = app.state.borrow().side_panel_tab.clone();
@@ -11044,7 +11226,7 @@ fn start_clip_current_page(app: &Rc<BrowserApp>, tab_id: u64, tag: String) {
         }
         push_ui_state(&app_c);
         refresh_side_panel_if_open(&app_c, "scraps");
-        sync_shared_profile_to_sibling_windows(&app_c);
+        sync_shared_profile_to_sibling_windows_scoped(&app_c, SyncScope::SCRAPS);
         Ok(())
     }));
     unsafe {
@@ -13317,5 +13499,23 @@ mod detach_repro_tests {
         assert!(tab_is_visible_in_layout(2, Some(1), Some(2), true, false));
         assert!(!tab_is_visible_in_layout(1, Some(1), Some(2), true, true));
         assert!(!tab_is_visible_in_layout(3, Some(1), Some(2), true, false));
+    }
+
+    #[test]
+    fn sync_scope_and_side_panel_fingerprint_behave_accurately() {
+        assert!(!SyncScope::QUICK_NOTE.affects_internal_pages());
+        assert!(!SyncScope::SCRAPS.affects_internal_pages());
+        assert!(SyncScope::SETTINGS.affects_internal_pages());
+        assert!(SyncScope::BOOKMARKS.affects_internal_pages());
+        assert!(SyncScope::ALL.affects_internal_pages());
+
+        let mut st = crate::state::BrowserState::new(true, "default", false);
+        let fp1 = side_panel_context_fingerprint(&st);
+        assert_ne!(fp1, 0);
+        st.storage.quick_note.content = "hello".into();
+        st.storage.quick_note.updated_at = 42;
+        let fp2 = side_panel_context_fingerprint(&st);
+        assert_ne!(fp2, 0);
+        assert_ne!(fp1, fp2);
     }
 }

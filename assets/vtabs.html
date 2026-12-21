@@ -803,8 +803,9 @@ window.chrome?.webview?.addEventListener('message', (ev) => {
     const line = document.getElementById('vt-merge-line');
     if (active && typeof msg.y === 'number') {
       const list = document.getElementById('vt-list');
-      // Convert window client y into vtabs viewport y (chrome topbar sits above vtabs!)
-      const topOffset = lastState?.settings?.show_bookmark_bar ? 114 : 82;
+      // Convert window client y into vtabs viewport y (exact chrome topbar height incl. bookmark/find bars!)
+      const topOffset = lastState?.chrome_height
+        ?? ((lastState?.settings?.show_bookmark_bar ? 116 : 84) + (lastState?.find_open ? 40 : 0));
       const localY = msg.y - topOffset;
       const rows = Array.from(list.querySelectorAll('.vtab'));
       let insertIdx = rows.length;

@@ -240,6 +240,85 @@ pub struct UiSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ChromeSettingsDto {
+    pub theme: String,
+    pub accent_color: String,
+    pub vertical_tabs: bool,
+    pub vertical_tabs_collapsed: bool,
+    pub search_engine: String,
+    pub adblock_enabled: bool,
+    pub show_bookmark_bar: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChromeActiveTabDto {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub display_url: String,
+    pub host: String,
+    pub is_https: bool,
+    pub is_internal: bool,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_bookmarked: bool,
+    pub ads_blocked: u32,
+    pub adblock_site_enabled: bool,
+    pub blocked_popups: Vec<String>,
+    pub zoom_percent: u32,
+}
+
+/// Lightweight 24ms push payload for `chrome.html` and `vtabs.html`.
+/// Avoids cloning full `Settings` (whitelists/cosmetic rules/permissions), `recent_closed`,
+/// `latest_download`, `adblock_stats` (mutex), `blocked_domains` sorting, and unchanged `bookmarks`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChromeUiSnapshot {
+    pub tabs: Vec<TabUiDto>,
+    pub groups: Vec<TabGroup>,
+    pub active: Option<ChromeActiveTabDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bookmarks: Option<Vec<Bookmark>>,
+    pub settings: ChromeSettingsDto,
+    pub chrome_height: i32,
+    pub incognito: bool,
+    pub app_mode: bool,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub maximized: bool,
+    pub always_on_top: bool,
+    pub split_active: bool,
+    pub side_panel_open: bool,
+    pub active_downloads_count: usize,
+    pub download_progress_pct: Option<u8>,
+    pub find_open: bool,
+    pub find_query: String,
+    pub find_current: usize,
+    pub find_total: usize,
+    pub toast: Option<ToastDto>,
+    pub update_available: Option<String>,
+    pub update_downloading: bool,
+    pub extension_count: usize,
+    pub workspace_count: usize,
+}
+
+/// Fast non-zero fingerprint for `storage.bookmarks` so `flush_ui_state_now` only clones &
+/// serializes bookmarks to `chrome.html` when the bookmark bar is visible and contents changed.
+pub fn bookmarks_fingerprint(bookmarks: &[Bookmark]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bookmarks.len().hash(&mut h);
+    for b in bookmarks {
+        b.id.hash(&mut h);
+        b.title.hash(&mut h);
+        b.url.hash(&mut h);
+        b.folder.hash(&mut h);
+    }
+    let out = h.finish();
+    if out == 0 { 1 } else { out }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ToastDto {
     pub id: u64,
     pub message: String,
@@ -843,6 +922,149 @@ impl BrowserState {
         h
     }
 
+    fn download_progress_summary(&self) -> (usize, Option<u8>) {
+        let active_downloads_count = self.in_progress_downloads_count();
+        let download_progress_pct = if active_downloads_count > 0 {
+            let has_running = self
+                .storage
+                .downloads
+                .iter()
+                .any(|d| d.state == "in_progress" && !d.paused);
+            let (rec, tot) = self
+                .storage
+                .downloads
+                .iter()
+                .filter(|d| {
+                    d.state == "in_progress"
+                        && (!has_running || !d.paused)
+                        && d.total_bytes > 0
+                        && d.received_bytes <= d.total_bytes
+                })
+                .fold((0u64, 0u64), |(r, t), d| {
+                    (
+                        r.saturating_add(d.received_bytes),
+                        t.saturating_add(d.total_bytes),
+                    )
+                });
+            if tot > 0 {
+                Some(rec.saturating_mul(100).checked_div(tot).unwrap_or(0).min(100) as u8)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (active_downloads_count, download_progress_pct)
+    }
+
+    pub fn chrome_ui_snapshot(&self, include_bookmarks: bool) -> ChromeUiSnapshot {
+        let focused_id = self.focused_tab_id();
+        let tabs: Vec<TabUiDto> = self
+            .tabs
+            .iter()
+            .map(|t| TabUiDto {
+                id: t.id,
+                title: t.title.clone(),
+                url: t.url.clone(),
+                favicon: t.favicon.clone(),
+                loading: t.loading,
+                pinned: t.pinned,
+                group_id: t.group_id.clone(),
+                muted: t.muted,
+                audible: t.audible,
+                mobile_view: t.mobile_view,
+                suspended: t.suspended,
+                is_left_active: self.left_tab_id == Some(t.id),
+                is_right_active: self.right_tab_id == Some(t.id),
+                is_focused_active: focused_id == Some(t.id),
+            })
+            .collect();
+
+        let active = self.focused_tab().map(|t| {
+            let is_internal = pages::is_internal_url(&t.url);
+            let display_url = if is_internal && pages::internal_route_name(&t.url) == "newtab" {
+                String::new()
+            } else {
+                t.url.clone()
+            };
+            let host = adblock::extract_host(&t.url).unwrap_or_default();
+            let adblock_site_enabled = self.storage.settings.adblock_enabled
+                && !is_internal
+                && !host.is_empty()
+                && !adblock::is_host_whitelisted(&host, &self.storage.settings.adblock_whitelist);
+            ChromeActiveTabDto {
+                id: t.id,
+                title: t.title.clone(),
+                url: t.url.clone(),
+                display_url,
+                host,
+                is_https: t.url.len() >= 8
+                    && t.url.is_char_boundary(8)
+                    && t.url[..8].eq_ignore_ascii_case("https://"),
+                is_internal,
+                loading: t.loading,
+                can_go_back: t.can_go_back,
+                can_go_forward: t.can_go_forward,
+                is_bookmarked: self.storage.is_bookmarked(&t.url),
+                ads_blocked: t.ads_blocked,
+                adblock_site_enabled,
+                blocked_popups: t.blocked_popups.clone(),
+                zoom_percent: (t.zoom * 100.0).round() as u32,
+            }
+        });
+
+        let (active_downloads_count, download_progress_pct) = self.download_progress_summary();
+        let s = &self.storage.settings;
+
+        ChromeUiSnapshot {
+            tabs,
+            groups: self.groups.clone(),
+            active,
+            bookmarks: if include_bookmarks {
+                Some(self.storage.bookmarks.clone())
+            } else {
+                None
+            },
+            settings: ChromeSettingsDto {
+                theme: s.theme.clone(),
+                accent_color: s.accent_color.clone(),
+                vertical_tabs: s.vertical_tabs,
+                vertical_tabs_collapsed: s.vertical_tabs_collapsed,
+                search_engine: s.search_engine.clone(),
+                adblock_enabled: s.adblock_enabled,
+                show_bookmark_bar: s.show_bookmark_bar,
+            },
+            chrome_height: self.chrome_height_logical(),
+            incognito: self.storage.incognito,
+            app_mode: self.app_mode,
+            profile_id: self.storage.profile_id.clone(),
+            profile_name: self.storage.profile_name.clone(),
+            maximized: self.maximized,
+            always_on_top: self.always_on_top,
+            split_active: self.right_tab_id.is_some(),
+            side_panel_open: self.side_panel_open,
+            active_downloads_count,
+            download_progress_pct,
+            find_open: self.find_open,
+            find_query: self.find_query.clone(),
+            find_current: self.find_current,
+            find_total: self.find_total,
+            toast: self.toast.clone(),
+            update_available: self
+                .available_update
+                .as_ref()
+                .map(|u| u.latest_version.clone()),
+            update_downloading: self.update_downloading,
+            extension_count: self
+                .storage
+                .browser_extensions
+                .iter()
+                .filter(|e| e.enabled)
+                .count(),
+            workspace_count: self.storage.workspaces.len(),
+        }
+    }
+
     pub fn ui_snapshot(&self) -> UiSnapshot {
         let focused_id = self.focused_tab_id();
         let tabs: Vec<TabUiDto> = self
@@ -918,37 +1140,7 @@ impl BrowserState {
             }
         });
 
-        let active_downloads_count = self.in_progress_downloads_count();
-        let download_progress_pct = if active_downloads_count > 0 {
-            let has_running = self
-                .storage
-                .downloads
-                .iter()
-                .any(|d| d.state == "in_progress" && !d.paused);
-            let (rec, tot) = self
-                .storage
-                .downloads
-                .iter()
-                .filter(|d| {
-                    d.state == "in_progress"
-                        && (!has_running || !d.paused)
-                        && d.total_bytes > 0
-                        && d.received_bytes <= d.total_bytes
-                })
-                .fold((0u64, 0u64), |(r, t), d| {
-                    (
-                        r.saturating_add(d.received_bytes),
-                        t.saturating_add(d.total_bytes),
-                    )
-                });
-            if tot > 0 {
-                Some(rec.saturating_mul(100).checked_div(tot).unwrap_or(0).min(100) as u8)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let (active_downloads_count, download_progress_pct) = self.download_progress_summary();
         let latest_download = self.storage.downloads.first().cloned();
 
         let recent_closed: Vec<ClosedTabDto> = self
@@ -1223,5 +1415,38 @@ mod tests {
         assert!(!t.pending_internal_load);
         assert!(!t.internal_page_ready);
         assert!(!t.pending_error_html);
+    }
+
+    #[test]
+    fn chrome_ui_snapshot_omits_unchanged_bookmarks_and_tracks_height() {
+        let mut st = BrowserState::new(true, "default", false);
+        st.storage.bookmarks.clear();
+        st.alloc_tab("https://example.com".into(), "Ex".into(), false);
+        st.storage.settings.show_bookmark_bar = false;
+        st.find_open = false;
+
+        let fp_empty = bookmarks_fingerprint(&st.storage.bookmarks);
+        assert_ne!(fp_empty, 0, "empty bookmark fingerprint must be non-zero");
+
+        let s1 = st.chrome_ui_snapshot(false);
+        assert!(s1.bookmarks.is_none());
+        assert_eq!(s1.chrome_height, 84);
+
+        st.storage.settings.show_bookmark_bar = true;
+        st.find_open = true;
+        st.storage.bookmarks.push(Bookmark {
+            id: "b1".into(),
+            title: "Example".into(),
+            url: "https://example.com".into(),
+            folder: String::new(),
+            created_at: 1,
+        });
+        let fp_one = bookmarks_fingerprint(&st.storage.bookmarks);
+        assert_ne!(fp_one, 0);
+        assert_ne!(fp_one, fp_empty);
+
+        let s2 = st.chrome_ui_snapshot(true);
+        assert_eq!(s2.bookmarks.as_ref().map(|v| v.len()), Some(1));
+        assert_eq!(s2.chrome_height, 156);
     }
 }

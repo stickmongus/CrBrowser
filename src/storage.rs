@@ -1127,7 +1127,9 @@ impl Storage {
         }
     }
 
-    pub fn record_visit(&mut self, url: &str, title: &str) {
+    /// Updates in-memory visit history (deduplicating and moving the visited URL to index 0
+    /// without re-sorting all 2,000 items). Returns `true` if a visit was recorded.
+    pub fn record_visit_in_memory(&mut self, url: &str, title: &str) -> bool {
         let lower_prefix = url.len() >= 6 && url.is_char_boundary(6);
         let is_about = lower_prefix && url[..6].eq_ignore_ascii_case("about:");
         let is_data = url.len() >= 5 && url.is_char_boundary(5) && url[..5].eq_ignore_ascii_case("data:");
@@ -1137,14 +1139,16 @@ impl Storage {
             || is_about
             || is_data
         {
-            return;
+            return false;
         }
         let clean_title = if title.trim().is_empty() { url } else { title };
         let now = now_millis();
-        if let Some(existing) = self.history.iter_mut().find(|h| h.url == url) {
+        if let Some(pos) = self.history.iter().position(|h| h.url == url) {
+            let mut existing = self.history.remove(pos);
             existing.title = clean_title.to_string();
             existing.visited_at = now;
             existing.visit_count = existing.visit_count.saturating_add(1);
+            self.history.insert(0, existing);
         } else {
             self.history.insert(
                 0,
@@ -1157,11 +1161,19 @@ impl Storage {
                 },
             );
         }
-        self.history.sort_by_key(|a| std::cmp::Reverse(a.visited_at));
         if self.history.len() > 2000 {
             self.history.truncate(2000);
         }
-        self.save_history();
+        true
+    }
+
+    pub fn record_visit(&mut self, url: &str, title: &str) -> bool {
+        if self.record_visit_in_memory(url, title) {
+            self.save_history();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {
@@ -1589,5 +1601,30 @@ mod tests {
         assert_eq!(sanitize_custom_search_url("javascript:alert('{}')"), "");
         assert_eq!(sanitize_custom_search_url("https://no-placeholder.example"), "");
         assert_eq!(sanitize_custom_search_url("   "), "");
+    }
+
+    #[test]
+    fn record_visit_in_memory_dedupes_and_moves_latest_to_front() {
+        let mut st = Storage::load(true, "default");
+        // Incognito must never record visits
+        assert!(!st.record_visit_in_memory("https://a.example", "A"));
+        assert!(st.history.is_empty());
+
+        st.incognito = false;
+        assert!(!st.record_visit_in_memory("crbrowser://newtab", "New Tab"));
+        assert!(!st.record_visit_in_memory("about:blank", ""));
+        assert!(!st.record_visit_in_memory("data:text/html,hi", ""));
+
+        assert!(st.record_visit_in_memory("https://a.example", "A"));
+        assert!(st.record_visit_in_memory("https://b.example", "B"));
+        assert_eq!(st.history.len(), 2);
+        assert_eq!(st.history[0].url, "https://b.example");
+
+        // Re-visiting A moves it back to front and increments visit_count without duplicates
+        assert!(st.record_visit_in_memory("https://a.example", "A Updated"));
+        assert_eq!(st.history.len(), 2);
+        assert_eq!(st.history[0].url, "https://a.example");
+        assert_eq!(st.history[0].title, "A Updated");
+        assert_eq!(st.history[0].visit_count, 2);
     }
 }

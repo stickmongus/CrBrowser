@@ -2454,7 +2454,15 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.6 (최신 · 보조 UI WebView 지연 생성·자동 해제 &amp; 런타임 버그 4건 수정)</h2>
+        <h2>v2.12.7 (최신 · UI 스냅샷 경량화 · 형제 창 스코프 동기화 &amp; 버그 4건 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>24ms UI 상태 전송(<code>ChromeUiSnapshot</code>) 초경량화</b>: 툴바·세로 탭 갱신 시 전체 <code>Settings</code>(광고 예외·필터·권한 목록), <code>recent_closed</code>, <code>adblock_stats</code>(뮤텍스), <code>blocked_domains</code> 정렬 복제를 제거하고, 북마크바가 숨겨져 있거나 변경이 없으면 북마크 배열 전송 및 DOM 재구성을 생략(사이드 패널 컨텍스트도 지문 캐시로 미변경 시 전송 생략)<br>
+          • <b>형제 창 스코프 동기화(<code>SyncScope</code>) &amp; 방문 기록 증분 전파</b>: 빠른 메모·스크랩 편집 시 다른 창의 전체 방문 기록·북마크·설정을 통째로 복제하거나 내부 페이지를 재렌더링하지 않도록 분리하고, 일반 방문 기록은 단일 항목만 인메모리 전파해 다중 창 동시 서핑 시 방문 기록 유실을 방지<br>
+          • <b>발견된 버그 4건 수정</b>: 다중 창에서 광고 차단·내장 확장·자동완성 설정 변경 시 다른 창 열린 탭에 즉시 반영되지 않던 동기화 누락 수정, 세로 탭 모드에서 찾기 바(<code>Ctrl+F</code>)가 열렸을 때 타 창 탭 합치기 드롭 위치가 40px 어긋나던 오프셋 버그 수정, 숨겨진 북마크바에서 불필요한 DOM 생성·파비콘 요청·강제 리플로우 제거, <code>record_visit</code> 매 방문 전체 정렬(O(N log N))을 선두 이동으로 개선
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.6 (보조 UI WebView 지연 생성·자동 해제 &amp; 런타임 버그 4건 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>보조 UI WebView 지연 생성 · 저메모리 전환 · 유휴 해제</b>: 3점 서브메뉴 WebView를 시작 시 선행 생성하지 않고 최초 호버 시 지연 생성(<code>DOMContentLoaded</code> 즉시 렌더링), 숨겨진 팝업·서브메뉴·사이드 패널·세로 탭 WebView에 <code>SetMemoryUsageTargetLevel(LOW)</code> 자동 적용, 세로 탭 OFF 시 즉시 해제 및 닫힌 사이드 패널 30초 유휴 해제(메모 자동 저장 보호)<br>
           • <b>발견된 버그 4건 수정</b>: 분할 화면이 접혀 숨겨진 우측 탭이 <code>LOW</code> 메모리 대상에서 누락되던 버그, 창 간 탭 이동(reparent) 실패 폴백 시 CDP·초기 스크립트·메모리 캐시 플래그가 초기화되지 않던 버그, 작업 관리자(<code>crbrowser://tasks</code>) 최초 열림 시 <code>0.0 MB (0개 프로세스)</code>가 깜빡이던 표시 오류, 보조 WebView 연타 시 중복 컨트롤러 생성 레이스 수정
