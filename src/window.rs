@@ -2526,6 +2526,7 @@ impl BrowserApp {
             self.state.borrow().save_session();
         }
         self.hide_popup();
+        self.stop_tab_drag_timer();
 
         let popup_hwnd = self.popup_hwnd.get();
         let submenu_hwnd = self.submenu_hwnd.get();

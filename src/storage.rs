@@ -305,6 +305,38 @@ pub fn sanitize_hex_color(raw: &str, fallback: &str) -> String {
     }
 }
 
+pub fn sanitize_home_url(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return "crbrowser://newtab".to_string();
+    }
+    if let Some(rest) = t.strip_prefix("cbrowser://") {
+        let route = rest.trim();
+        return if route.is_empty() {
+            "crbrowser://newtab".to_string()
+        } else {
+            format!("crbrowser://{route}")
+        };
+    }
+    if crate::pages::is_internal_url(t) || is_http_or_https_url(t) {
+        t.to_string()
+    } else {
+        "crbrowser://newtab".to_string()
+    }
+}
+
+pub fn sanitize_custom_search_url(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if is_http_or_https_url(t) && t.contains("{}") {
+        t.to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// Normalizes a URL for deduplication: lowercases ONLY scheme & host, trims trailing slash on
 /// path (preserving case sensitivity of path, query, and fragment per RFC 3986).
 pub fn canonical_url_dedupe_key(raw: &str) -> String {
@@ -1539,5 +1571,23 @@ mod tests {
         let tag = r#"<a data-href="https://bad.com" href="https://good.com">"#;
         let pos = find_attr_value_start(tag, "href").unwrap();
         assert!(tag[pos..].starts_with("\"https://good.com\""));
+    }
+
+    #[test]
+    fn setting_url_sanitizers_normalize_and_reject_unsafe_schemes() {
+        assert_eq!(sanitize_home_url(""), "crbrowser://newtab");
+        assert_eq!(sanitize_home_url("cbrowser://newtab"), "crbrowser://newtab");
+        assert_eq!(sanitize_home_url("crbrowser://bookmarks"), "crbrowser://bookmarks");
+        assert_eq!(sanitize_home_url("https://naver.com"), "https://naver.com");
+        assert_eq!(sanitize_home_url("javascript:alert(1)"), "crbrowser://newtab");
+        assert_eq!(sanitize_home_url("file:///C:/Windows/win.ini"), "crbrowser://newtab");
+
+        assert_eq!(
+            sanitize_custom_search_url("https://search.example/?q={}"),
+            "https://search.example/?q={}"
+        );
+        assert_eq!(sanitize_custom_search_url("javascript:alert('{}')"), "");
+        assert_eq!(sanitize_custom_search_url("https://no-placeholder.example"), "");
+        assert_eq!(sanitize_custom_search_url("   "), "");
     }
 }

@@ -173,6 +173,7 @@ fn set_theme_bg(app: &BrowserApp, ctrl: &ICoreWebView2Controller) {
 
 fn apply_content_color_scheme(
     app: &BrowserApp,
+    tab_id: u64,
     ctrl: &ICoreWebView2Controller,
     wv: &ICoreWebView2,
     is_internal: bool,
@@ -220,21 +221,41 @@ fn apply_content_color_scheme(
         }
     }
 
-    // 3. Chromium native Auto-Dark Mode override (properly transforms text + bg, keeps images intact)
-    let params = if use_auto_dark {
-        w!(r#"{"enabled":true}"#)
-    } else {
-        w!("{}")
+    // 3. Cache CDP Emulation overrides per tab so identical values are not resent on every navigation.
+    let (send_auto_dark, send_reduced_motion) = {
+        let mut st = app.state.borrow_mut();
+        if let Some(tab) = st.tab_by_id_mut(tab_id) {
+            let ad_changed = tab.cdp_auto_dark_applied != Some(use_auto_dark);
+            if ad_changed {
+                tab.cdp_auto_dark_applied = Some(use_auto_dark);
+            }
+            let rm_needed = !tab.cdp_reduced_motion_applied;
+            if rm_needed {
+                tab.cdp_reduced_motion_applied = true;
+            }
+            (ad_changed, rm_needed)
+        } else {
+            (true, true)
+        }
     };
     unsafe {
-        let _ = wv.CallDevToolsProtocolMethod(w!("Emulation.setAutoDarkModeOverride"), params, None);
-        // Ensure web app animations (e.g. Gemini thinking dots) stay active even when Windows
-        // disables OS client-area animations (`SPI_GETCLIENTAREAANIMATION = FALSE`).
-        let _ = wv.CallDevToolsProtocolMethod(
-            w!("Emulation.setEmulatedMedia"),
-            w!(r#"{"features":[{"name":"prefers-reduced-motion","value":"no-preference"}]}"#),
-            None,
-        );
+        if send_auto_dark {
+            let params = if use_auto_dark {
+                w!(r#"{"enabled":true}"#)
+            } else {
+                w!("{}")
+            };
+            let _ = wv.CallDevToolsProtocolMethod(w!("Emulation.setAutoDarkModeOverride"), params, None);
+        }
+        if send_reduced_motion {
+            // Ensure web app animations (e.g. Gemini thinking dots) stay active even when Windows
+            // disables OS client-area animations (`SPI_GETCLIENTAREAANIMATION = FALSE`).
+            let _ = wv.CallDevToolsProtocolMethod(
+                w!("Emulation.setEmulatedMedia"),
+                w!(r#"{"features":[{"name":"prefers-reduced-motion","value":"no-preference"}]}"#),
+                None,
+            );
+        }
     }
 }
 
@@ -329,22 +350,47 @@ fn sync_tab_fetch_adblock(app: &BrowserApp, tab_id: u64, wv: &ICoreWebView2, des
     }
 }
 
-/// Flushes any potentially wedged CDP Fetch paused requests on a tab before reload.
-fn reset_tab_fetch_adblock(app: &BrowserApp, tab_id: u64, wv: &ICoreWebView2) {
-    let was_active = app
-        .state
-        .borrow()
-        .tab_by_id(tab_id)
-        .and_then(|t| t.fetch_adblock_active)
-        .unwrap_or(false);
+/// Flushes any potentially wedged CDP Fetch paused requests on a tab before reload,
+/// sequencing `Fetch.enable` inside `Fetch.disable`'s completion callback so the two calls
+/// cannot race or re-arm a tab whose adblock/suspend state changed in the meantime.
+fn reset_tab_fetch_adblock(app: &Rc<BrowserApp>, tab_id: u64, wv: &ICoreWebView2) {
+    let (was_active, host_opt) = {
+        let st = app.state.borrow();
+        st.tab_by_id(tab_id)
+            .map(|t| (t.fetch_adblock_active.unwrap_or(false), t.host_ref.clone()))
+            .unwrap_or((false, None))
+    };
     if was_active {
+        let app_fallback = Rc::clone(app);
+        let wv_c = wv.clone();
+        let cb = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, _| {
+            let Some((app_c, cur_tab_id)) = (match host_opt.as_ref() {
+                Some(hr) => hr.resolve(),
+                None => Some((Rc::clone(&app_fallback), tab_id)),
+            }) else {
+                return Ok(());
+            };
+            if app_c.closing.get() {
+                return Ok(());
+            }
+            let still_active = app_c
+                .state
+                .borrow()
+                .tab_by_id(cur_tab_id)
+                .is_some_and(|t| !t.suspended && t.fetch_adblock_active == Some(true));
+            if still_active {
+                unsafe {
+                    let _ = wv_c.CallDevToolsProtocolMethod(
+                        w!("Fetch.enable"),
+                        w!(r#"{"patterns":[{"urlPattern":"http://*","requestStage":"Request"},{"urlPattern":"https://*","requestStage":"Request"}]}"#),
+                        None,
+                    );
+                }
+            }
+            Ok(())
+        }));
         unsafe {
-            let _ = wv.CallDevToolsProtocolMethod(w!("Fetch.disable"), w!("{}"), None);
-            let _ = wv.CallDevToolsProtocolMethod(
-                w!("Fetch.enable"),
-                w!(r#"{"patterns":[{"urlPattern":"http://*","requestStage":"Request"},{"urlPattern":"https://*","requestStage":"Request"}]}"#),
-                None,
-            );
+            let _ = wv.CallDevToolsProtocolMethod(w!("Fetch.disable"), w!("{}"), &cb);
         }
     }
 }
@@ -556,7 +602,14 @@ fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cosmetic: bool) {
             .collect();
         items
     };
-    let global_ad = app.state.borrow().storage.settings.adblock_enabled;
+    let (global_ad, ext_yt_shorts, ext_cookie) = {
+        let st = app.state.borrow();
+        (
+            st.storage.settings.adblock_enabled,
+            st.storage.settings.ext_youtube_hide_shorts,
+            st.storage.settings.ext_cookie_blocker,
+        )
+    };
     for (id, wv, en, host, custom_css) in items {
         // Keep CDP Fetch & early document_start scripts armed on internal pages (e.g. crbrowser://newtab)
         // so navigating to external sites never races; disable on whitelisted external sites or global OFF.
@@ -573,6 +626,22 @@ fn sync_adblock_to_all_tabs_inner(app: &Rc<BrowserApp>, force_cosmetic: bool) {
                 } else {
                     let rm = w!("document.getElementById('__cbrowser_adblock_css')?.remove();if(window.__crAdObserver){window.__crAdObserver.disconnect();delete window.__crAdObserver;}");
                     let _ = wv.ExecuteScript(rm, None);
+                }
+                if is_youtube_host(&host) {
+                    if ext_yt_shorts {
+                        let js_w = to_wide(extensions::YOUTUBE_HIDE_SHORTS_JS);
+                        let _ = wv.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                    } else {
+                        let rm_sh = w!("document.getElementById('__cr_yt_shorts_css')?.remove();");
+                        let _ = wv.ExecuteScript(rm_sh, None);
+                    }
+                }
+                if ext_cookie {
+                    let js_w = to_wide(extensions::COOKIE_BLOCKER_JS);
+                    let _ = wv.ExecuteScript(PCWSTR(js_w.as_ptr()), None);
+                } else {
+                    let rm_ck = w!("document.getElementById('__cr_cookie_css')?.remove();window.__crCookieBlocker=false;");
+                    let _ = wv.ExecuteScript(rm_ck, None);
                 }
             }
         }
@@ -717,19 +786,19 @@ fn apply_theme_to_all_webviews(app: &BrowserApp) {
     if let Some(tab_name) = sp_tab {
         refresh_side_panel_if_open(app, &tab_name);
     }
-    let tab_items: Vec<(ICoreWebView2Controller, ICoreWebView2, bool)> = {
+    let tab_items: Vec<(u64, ICoreWebView2Controller, ICoreWebView2, bool)> = {
         let st = app.state.borrow();
         st.tabs
             .iter()
             .filter_map(|t| {
                 let c = t.controller.clone()?;
                 let w = t.webview.clone()?;
-                Some((c, w, pages::is_internal_url(&t.url)))
+                Some((t.id, c, w, pages::is_internal_url(&t.url)))
             })
             .collect()
     };
-    for (ctrl, wv, is_internal) in tab_items {
-        apply_content_color_scheme(app, &ctrl, &wv, is_internal);
+    for (tab_id, ctrl, wv, is_internal) in tab_items {
+        apply_content_color_scheme(app, tab_id, &ctrl, &wv, is_internal);
     }
 }
 
@@ -1016,6 +1085,8 @@ fn recover_from_browser_process_exit(app: &Rc<BrowserApp>) {
             t.webview = None;
             t.webview_creating = false;
             t.fetch_adblock_active = None;
+            t.cdp_auto_dark_applied = None;
+            t.cdp_reduced_motion_applied = false;
             t.early_adblock_script_id = None;
             t.early_adblock_desired = false;
             t.early_adblock_gen = t.early_adblock_gen.wrapping_add(1);
@@ -1738,7 +1809,7 @@ fn ensure_tab_webview_with_popup(
             };
 
             let is_init_internal = pages::is_internal_url(&initial_url);
-            apply_content_color_scheme(&app_clone, &ctrl, &wv, is_init_internal);
+            apply_content_color_scheme(&app_clone, tab_id, &ctrl, &wv, is_init_internal);
             configure_content_webview(&app_clone, tab_id, host_ref, &ctrl, &wv, muted, mobile);
             if (init_zoom - 1.0).abs() > 0.005 {
                 unsafe {
@@ -2219,7 +2290,7 @@ fn configure_content_webview(
                 unsafe {
                     let _ = args.SetCancel(true);
                 }
-                apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, true);
+                apply_content_color_scheme(&app_c, tab_id, &ctrl_c, &wv_c, true);
                 apply_saved_site_zoom(&app_c, tab_id, &ctrl_c, &prev_internal);
                 load_internal_page(&app_c, tab_id, &wv_c, &prev_internal);
                 app_c.update_window_title();
@@ -2227,7 +2298,7 @@ fn configure_content_webview(
                 return Ok(());
             }
             if let Some(is_int) = next_internal {
-                apply_content_color_scheme(&app_c, &ctrl_c, &wv_c, is_int);
+                apply_content_color_scheme(&app_c, tab_id, &ctrl_c, &wv_c, is_int);
                 let ad_en = !is_int && should_enable_adblock_for_url(&app_c, &effective_url);
                 let early_ad_en = {
                     let st = app_c.state.borrow();
@@ -4742,7 +4813,7 @@ pub fn navigate_tab(app: &Rc<BrowserApp>, tab_id: u64, display_url: &str) {
     if let Some(wv) = wv_opt {
         if is_int {
             if let Some(ctrl) = ctrl_opt {
-                apply_content_color_scheme(app, &ctrl, &wv, true);
+                apply_content_color_scheme(app, tab_id, &ctrl, &wv, true);
                 apply_saved_site_zoom(app, tab_id, &ctrl, &norm);
             }
             if reuse_internal_dom {
@@ -5356,6 +5427,8 @@ fn recreate_tab_webview(app: &Rc<BrowserApp>, tab_id: u64) {
         t.host_ref = None;
         t.webview_creating = false;
         t.fetch_adblock_active = None;
+        t.cdp_auto_dark_applied = None;
+        t.cdp_reduced_motion_applied = false;
         t.early_adblock_script_id = None;
         t.early_adblock_desired = false;
         t.early_adblock_gen = t.early_adblock_gen.wrapping_add(1);
@@ -8714,13 +8787,16 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                 let prev_tr = st.storage.settings.ext_inline_translate;
                 let s = &mut st.storage.settings;
                 if let Some(e) = v["search_engine"].as_str() {
-                    s.search_engine = e.to_string();
+                    let eng = e.trim().to_ascii_lowercase();
+                    if matches!(eng.as_str(), "google" | "naver" | "bing" | "duckduckgo" | "custom") {
+                        s.search_engine = eng;
+                    }
                 }
                 if let Some(cu) = v["custom_search_url"].as_str() {
-                    s.custom_search_url = cu.to_string();
+                    s.custom_search_url = crate::storage::sanitize_custom_search_url(cu);
                 }
                 if let Some(hu) = v["home_url"].as_str() {
-                    s.home_url = hu.to_string();
+                    s.home_url = crate::storage::sanitize_home_url(hu);
                 }
                 if let Some(b) = v["show_bookmark_bar"].as_bool() {
                     s.show_bookmark_bar = b;
@@ -8744,10 +8820,13 @@ fn handle_internal_page_message(app: &Rc<BrowserApp>, tab_id: u64, json_str: &st
                     s.popup_blocker_enabled = b;
                 }
                 if let Some(a) = v["accent_color"].as_str() {
-                    s.accent_color = a.to_string();
+                    s.accent_color = crate::storage::sanitize_hex_color(a, &s.accent_color);
                 }
                 if let Some(t) = v["theme"].as_str() {
-                    s.theme = t.to_string();
+                    let th = t.trim().to_ascii_lowercase();
+                    if matches!(th.as_str(), "dark" | "midnight" | "light") {
+                        s.theme = th;
+                    }
                 }
                 if let Some(b) = v["force_dark_web"].as_bool() {
                     s.force_dark_web = b;
