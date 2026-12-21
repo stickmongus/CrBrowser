@@ -1735,10 +1735,10 @@ pub const SMART_DARK_JS: &str = r##"
   function remapText(c) {
     if (!c || c[3] < 0.05) return null;
     const lum = relLum(c[0], c[1], c[2]);
-    if (lum >= 0.46) return null;
+    if (lum >= 0.52) return null;
     const [h, s, l] = rgbToHsl(c[0], c[1], c[2]);
     if (s < 0.18) {
-      const nl = Math.min(0.92, Math.max(0.76, 0.92 - l * 0.32));
+      const nl = Math.min(0.92, Math.max(0.74, 0.92 - l * 0.34));
       const [nr, ng, nb] = hslToRgb(220 / 360, 0.08, nl);
       return fmtRgba(nr, ng, nb, c[3]);
     }
@@ -1807,10 +1807,24 @@ pub const SMART_DARK_JS: &str = r##"
     s.textContent = `
       html[data-cr-smart-dark="1"] { color-scheme: dark !important; background-color: #18191e !important; color: #e8eaed !important; }
       html[data-cr-smart-dark="1"] body { background-color: #18191e !important; color: #e8eaed !important; }
-      html[data-cr-smart-dark="1"] input, html[data-cr-smart-dark="1"] textarea, html[data-cr-smart-dark="1"] select {
+      html[data-cr-smart-dark="1"] input, html[data-cr-smart-dark="1"] textarea, html[data-cr-smart-dark="1"] select, html[data-cr-smart-dark="1"] [contenteditable] {
         color-scheme: dark !important;
+        caret-color: #e8eaed !important;
       }
       html[data-cr-smart-dark="1"] ::placeholder { color: #9aa0a6 !important; opacity: 1 !important; }
+      /* Google Docs / Sheets render document text & grid lines directly onto <canvas> tiles */
+      html[data-cr-smart-dark="1"] canvas.kix-canvas-tile-content,
+      html[data-cr-smart-dark="1"] .kix-canvas-tile-content canvas,
+      html[data-cr-smart-dark="1"] .kix-appview-editor canvas,
+      html[data-cr-smart-dark="1"] .kix-paginateddocumentplugin canvas,
+      html[data-cr-smart-dark="1"] #waffle-grid-container canvas,
+      html[data-cr-smart-dark="1"] .grid-container canvas,
+      html[data-cr-smart-dark="1"] .docs-ruler-face canvas {
+        filter: invert(0.89) hue-rotate(180deg) !important;
+      }
+      html[data-cr-smart-dark="1"] .kix-cursor-caret {
+        border-color: #e8eaed !important;
+      }
     `;
     (document.head || document.documentElement).appendChild(s);
   }
@@ -1835,11 +1849,17 @@ pub const SMART_DARK_JS: &str = r##"
       return;
     }
 
-    const nbg = remapBg(parseRgb(cs.backgroundColor));
+    const bgParsed = parseRgb(cs.backgroundColor);
+    const nbg = remapBg(bgParsed);
     if (nbg) setProp(el, 'background-color', nbg);
 
-    const nfg = remapText(parseRgb(cs.color));
-    if (nfg) setProp(el, 'color', nfg);
+    // Keep dark text dark if it sits on an intentionally un-remapped vivid bright button (e.g. #fbbc04)
+    const brightUnremappedBg =
+      !nbg && bgParsed && bgParsed[3] > 0.6 && relLum(bgParsed[0], bgParsed[1], bgParsed[2]) > 0.55;
+    if (!brightUnremappedBg) {
+      const nfg = remapText(parseRgb(cs.color));
+      if (nfg) setProp(el, 'color', nfg);
+    }
 
     if (cs.borderTopWidth !== '0px') {
       const nb = remapBorder(parseRgb(cs.borderTopColor));

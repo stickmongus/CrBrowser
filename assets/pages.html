@@ -2482,7 +2482,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.10 (최신 · 안드로이드 스타일 스마트 다크모드 엔진 — 글자·아이콘 가독성 보정 및 이미지/네이티브 다크 보호)</h2>
+        <h2>v2.12.11 (최신 · Google Docs · Sheets 캔버스 문서 다크모드 가독성 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>Google Docs · Sheets <code>&lt;canvas&gt;</code> 본문 반전 및 커서 보정</b>: Google Docs(<code>.kix-canvas-tile-content</code>)와 Google Sheets(<code>#waffle-grid-container canvas</code>)가 본문 글자를 투명 캔버스에 검은색 픽셀로 그려 어두운 배경 위에서 거의 안 보이던 문제를 수정했습니다. 해당 문서·시트·눈금자 캔버스에만 <code>invert(0.89) hue-rotate(180deg)</code>를 적용해 본문·제목·링크 색상을 안드로이드 Google Docs 다크모드처럼 선명하게 표시하고, 입력 커서(<code>.kix-cursor-caret</code>·<code>caret-color</code>)도 밝게 보정합니다(일반 웹 캔버스·이미지는 비영향).<br>
+          • <b>보조 텍스트 대비 보정 강화</b>: 회색 보조 글자 보정 임계값을 높이고, 밝은 유색 버튼 위 어두운 글자는 원색 대비를 유지하도록 개선했습니다.
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.10 (안드로이드 스타일 스마트 다크모드 엔진 — 글자·아이콘 가독성 보정 및 이미지/네이티브 다크 보호)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>스마트 다크모드 엔진(<code>SMART_DARK_JS</code>)으로 전면 교체</b>: 구글 드라이브·문서 등 복잡한 웹앱에서 글자·아이콘이 안 보이게 깨지던 Chromium 강제 반전(<code>Emulation.setAutoDarkModeOverride</code>)을 제거하고, 밝은 배경만 어둡게 낮추면서 어두운 글자와 단색 SVG 아이콘은 가독성 높은 밝은 톤으로 자동 보정하는 안드로이드 스타일 동적 대비 엔진을 적용했습니다.<br>
           • <b>이미지 · 컬러 아이콘 · 네이티브 다크 사이트 완벽 보호</b>: 사진·영상·캔버스·컬러 브랜드 아이콘(Google Drive/Docs 등)은 전혀 반전하지 않으며, YouTube·GitHub·Gemini처럼 이미 자체 다크모드가 적용된 페이지는 자동 감지해 건너뜁니다.<br>

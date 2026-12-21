@@ -13892,6 +13892,8 @@ mod detach_repro_tests {
                                     <span id="muted" style="color:#5f6368;">파일 목록</span>
                                     <a id="lnk" style="color:#1a73e8;">내 드라이브</a>
                                     <svg width="20" height="20"><path id="mono" fill="#444746" d="M0 0h10v10H0z"/><path id="col" fill="#4285f4" d="M0 0h10v10H0z"/></svg>
+                                    <canvas id="gdoc" class="kix-canvas-tile-content" width="20" height="20"></canvas>
+                                    <canvas id="game" width="20" height="20"></canvas>
                                   </div>`;
                                 document.documentElement.style.backgroundColor = '#ffffff';
                                 document.body.style.backgroundColor = '#ffffff';
@@ -13902,10 +13904,13 @@ mod detach_repro_tests {
                                 const fgLum = lum(parse(getComputedStyle(document.getElementById('drv')).color));
                                 const monoLum = lum(parse(getComputedStyle(document.getElementById('mono')).fill));
                                 const colFill = getComputedStyle(document.getElementById('col')).fill;
+                                const gdocFilter = getComputedStyle(document.getElementById('gdoc')).filter;
+                                const gameFilter = getComputedStyle(document.getElementById('game')).filter;
                                 const activeFlag = document.documentElement.dataset.crSmartDark === '1';
                                 // 2. Disable cleanly
                                 window.__crSmartDarkDisable();
                                 const revertedBg = lum(parse(getComputedStyle(document.getElementById('drv')).backgroundColor));
+                                const gdocReverted = getComputedStyle(document.getElementById('gdoc')).filter === 'none';
                                 // 3. Native dark page must auto-skip
                                 document.documentElement.style.backgroundColor = '#0f0f0f';
                                 document.body.style.backgroundColor = '#0f0f0f';
@@ -13917,6 +13922,9 @@ mod detach_repro_tests {
                                   fgReadable: fgLum > 0.72,
                                   monoVisible: monoLum > 0.65,
                                   colorPreserved: colFill === 'rgb(66, 133, 244)',
+                                  gdocInverted: gdocFilter.includes('invert(') && gdocFilter.includes('hue-rotate('),
+                                  gameUntouched: gameFilter === 'none',
+                                  gdocReverted,
                                   revertedLight: revertedBg > 0.95,
                                   skippedNativeDark
                                 }};
@@ -13949,6 +13957,9 @@ mod detach_repro_tests {
             assert_eq!(v["fgReadable"], true, "expected fgReadable=true: {got}");
             assert_eq!(v["monoVisible"], true, "expected monoVisible=true: {got}");
             assert_eq!(v["colorPreserved"], true, "expected colorPreserved=true: {got}");
+            assert_eq!(v["gdocInverted"], true, "expected gdocInverted=true: {got}");
+            assert_eq!(v["gameUntouched"], true, "expected gameUntouched=true: {got}");
+            assert_eq!(v["gdocReverted"], true, "expected gdocReverted=true: {got}");
             assert_eq!(v["revertedLight"], true, "expected revertedLight=true: {got}");
             assert_eq!(v["skippedNativeDark"], true, "expected skippedNativeDark=true: {got}");
         }
