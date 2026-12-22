@@ -1084,7 +1084,9 @@ function fmtDlPageMeta(d) {
       stText = spd ? `${prefix} · ${spd}` : `${prefix}...`;
     }
   } else stText = d.security_blocked ? 'Edge 보안 검사 차단' : '중단됨';
-  const sizePart = hasTot
+  const sizePart = d.state === 'completed'
+    ? fmtBytes(d.total_bytes || d.received_bytes)
+    : hasTot
     ? `${fmtBytes(Math.min(d.received_bytes, d.total_bytes))} / ${fmtBytes(d.total_bytes)}`
     : fmtBytes(d.received_bytes);
   return {
@@ -2482,7 +2484,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.11 (최신 · Google Docs · Sheets 캔버스 문서 다크모드 가독성 수정)</h2>
+        <h2>v2.12.12 (최신 · WebView2 기본 다운로드 팝업 차단 &amp; 다운로드 진행률 버그 수정)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>WebView2 기본 다운로드 UI 중복 노출 차단</b>: 모든 콘텐츠 WebView에 <code>ICoreWebView2_9::IsDefaultDownloadDialogOpenChanged</code> 감시 핸들러를 연결해, 사용자가 <b>유지 확인</b>을 직접 누른 경우를 제외하고 WebView2 기본 다운로드 팝업이 CrBrowser 다운로드 UI와 함께 뜨는 즉시 자동 닫기 처리했습니다.<br>
+          • <b>다운로드 진행률 멈춤·오표시 버그 수정</b>: 200ms 스로틀 구간 내 빠른 진행률 변화가 다음 폴링에서 누락되어 팝업/다운로드 페이지가 과거 %에 멈추던 버그를 <code>dirty_bcast</code> 플래그로 수정, 완료 시 실제 디스크 파일 크기로 <code>received_bytes</code>/<code>total_bytes</code> 일치(<code>0 B / 5 MB</code> 오표시 제거), 직접 받기 전환 시 이전 <code>total_bytes</code> 잔존 제거, 일시정지된 미정 크기 다운로드의 툴바 무한 애니메이션 중지, 다운로드 진행 중 타 내부 페이지 불필요 재렌더링 제거
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.11 (Google Docs · Sheets 캔버스 문서 다크모드 가독성 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>Google Docs · Sheets <code>&lt;canvas&gt;</code> 본문 반전 및 커서 보정</b>: Google Docs(<code>.kix-canvas-tile-content</code>)와 Google Sheets(<code>#waffle-grid-container canvas</code>)가 본문 글자를 투명 캔버스에 검은색 픽셀로 그려 어두운 배경 위에서 거의 안 보이던 문제를 수정했습니다. 해당 문서·시트·눈금자 캔버스에만 <code>invert(0.89) hue-rotate(180deg)</code>를 적용해 본문·제목·링크 색상을 안드로이드 Google Docs 다크모드처럼 선명하게 표시하고, 입력 커서(<code>.kix-cursor-caret</code>·<code>caret-color</code>)도 밝게 보정합니다(일반 웹 캔버스·이미지는 비영향).<br>
           • <b>보조 텍스트 대비 보정 강화</b>: 회색 보조 글자 보정 임계값을 높이고, 밝은 유색 버튼 위 어두운 글자는 원색 대비를 유지하도록 개선했습니다.

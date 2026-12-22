@@ -79,7 +79,8 @@ use webview2_com::{
     DOMContentLoadedEventHandler, DevToolsProtocolEventReceivedEventHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
     FaviconChangedEventHandler, FocusChangedEventHandler, GetCookiesCompletedHandler,
-    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    HistoryChangedEventHandler, IsDefaultDownloadDialogOpenChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler,
     IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler, PrintToPdfCompletedHandler,
     ProcessFailedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
@@ -3430,6 +3431,37 @@ fn configure_content_webview(
         }
     }
 
+    // 13b. Strictly suppress WebView2's built-in Default Download Dialog unless the user
+    //      explicitly clicked CrBrowser's "유지 확인" button for a dangerous-file prompt.
+    if let Ok(wv9) = wv.cast::<ICoreWebView2_9>() {
+        let host_c = Rc::clone(&host);
+        let wv9_c = wv9.clone();
+        let mut token = EventRegistrationToken::default();
+        let handler = IsDefaultDownloadDialogOpenChangedEventHandler::create(Box::new(
+            move |_, _| {
+                let Some((app_c, _)) = host_c.resolve() else {
+                    return Ok(());
+                };
+                let mut open = windows::Win32::Foundation::BOOL(0);
+                if unsafe { wv9_c.IsDefaultDownloadDialogOpen(&mut open) }.is_ok() {
+                    if open.as_bool() {
+                        if !app_c.allow_native_dl_dialog.get() {
+                            unsafe {
+                                let _ = wv9_c.CloseDefaultDownloadDialog();
+                            }
+                        }
+                    } else {
+                        app_c.allow_native_dl_dialog.set(false);
+                    }
+                }
+                Ok(())
+            },
+        ));
+        unsafe {
+            let _ = wv9.add_IsDefaultDownloadDialogOpenChanged(&handler, &mut token);
+        }
+    }
+
     // 14. Clean Chrome-style Context Menu (strips Edge clutter, eliminates duplicates,
     //     places Link/Search at natural top positions, groups CrBrowser tools in a neat submenu!)
     if let Ok(wv11) = wv.cast::<ICoreWebView2_11>() {
@@ -5460,6 +5492,7 @@ fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::Pat
 }
 
 fn close_native_download_dialog(app: &BrowserApp) {
+    app.allow_native_dl_dialog.set(false);
     let wvs: Vec<ICoreWebView2> = app
         .state
         .borrow()
@@ -5533,6 +5566,7 @@ fn open_native_download_dialog(app: &BrowserApp, dl_id: Option<&str>) {
     .or_else(|| any_content_webview(app));
     if let Some(wv) = wv_opt {
         if let Ok(wv9) = wv.cast::<ICoreWebView2_9>() {
+            app.allow_native_dl_dialog.set(true);
             unsafe {
                 let _ = wv9.OpenDefaultDownloadDialog();
             }
@@ -5679,16 +5713,28 @@ fn sync_dl_operation_state(
             let prev_tot = d.total_bytes;
             let prev_spd = d.speed_bps;
 
-            d.received_bytes = rec_u;
-            if new_state == "in_progress" && tot_u > 0 && rec_u > tot_u {
-                // Compressed/chunked response where uncompressed BytesReceived exceeds compressed Content-Length:
-                // switch to unknown-total streaming mode so progress never freezes at fake 100%.
-                d.total_bytes = 0;
-            } else if tot_u > 0 {
-                d.total_bytes = tot_u;
-            }
             if !op_path.is_empty() && d.save_path != op_path {
                 d.save_path = op_path;
+            }
+            if new_state == "completed" {
+                let final_size = std::fs::metadata(&d.save_path)
+                    .ok()
+                    .map(|m| m.len())
+                    .filter(|&sz| sz > 0)
+                    .unwrap_or_else(|| rec_u.max(tot_u).max(d.received_bytes));
+                d.received_bytes = final_size;
+                d.total_bytes = final_size;
+            } else {
+                d.received_bytes = rec_u;
+                if new_state == "in_progress" && tot_u > 0 && rec_u > tot_u {
+                    // Compressed/chunked response where uncompressed BytesReceived exceeds compressed Content-Length:
+                    // switch to unknown-total streaming mode so progress never freezes at fake 100%.
+                    d.total_bytes = 0;
+                } else if tot_u > 0 {
+                    d.total_bytes = tot_u;
+                } else if new_state == "in_progress" && rec_u > d.total_bytes && d.total_bytes > 0 {
+                    d.total_bytes = 0;
+                }
             }
             if d.state != "cancelled" {
                 d.state = new_state.to_string();
@@ -5756,13 +5802,17 @@ fn sync_dl_operation_state(
                 }
             }
             st.storage.save_downloads();
-        } else if progress_changed {
+        } else {
             if let Some(tr) = st.active_downloads.get_mut(id_s) {
-                if now.saturating_sub(tr.last_bcast_at) >= 250 {
+                if progress_changed {
+                    tr.dirty_bcast = true;
+                }
+                if tr.dirty_bcast && now.saturating_sub(tr.last_bcast_at) >= 200 {
+                    tr.dirty_bcast = false;
                     tr.last_bcast_at = now;
                     should_bcast_progress = true;
                 }
-            } else {
+            } else if progress_changed {
                 should_bcast_progress = true;
             }
         }
@@ -5782,8 +5832,11 @@ fn sync_dl_operation_state(
     if state_changed || progress_changed {
         push_ui_state(app_s);
     }
-    if state_changed || should_bcast_progress {
+    if state_changed {
         broadcast_internal_pages(app_s);
+        refresh_downloads_popup_if_open(app_s);
+    } else if should_bcast_progress {
+        broadcast_internal_pages_local_routes(app_s, &["downloads"]);
         refresh_downloads_popup_if_open(app_s);
     }
     if open_confirm_dialog {
@@ -5819,6 +5872,9 @@ pub fn poll_active_downloads(app: &Rc<BrowserApp>) {
             }
         }
         return;
+    }
+    if !app.allow_native_dl_dialog.get() {
+        close_native_download_dialog(app);
     }
     for (id, op) in entries {
         sync_dl_operation_state(app, &id, &op);
@@ -5886,6 +5942,7 @@ fn register_download_operation(
                 last_sample_at: now,
                 last_progress_at: now,
                 last_bcast_at: 0,
+                dirty_bcast: false,
                 full_since: if init_tot_u > 0 && init_rec_u >= init_tot_u {
                     Some(now)
                 } else {
@@ -5896,6 +5953,9 @@ fn register_download_operation(
         );
         st.set_toast(format!("다운로드 시작: {filename}"), "info");
         st.storage.save_downloads();
+    }
+    if !app.allow_native_dl_dialog.get() {
+        close_native_download_dialog(app);
     }
     push_ui_state(app);
     broadcast_internal_pages(app);
@@ -8749,7 +8809,7 @@ fn start_direct_download_by_id(app: &Rc<BrowserApp>, id: &str) {
             d.security_blocked = false;
             d.direct_mode = true;
             d.received_bytes = 0;
-            // Preserve previously known total_bytes until WinHTTP response headers arrive
+            d.total_bytes = 0;
             d.speed_bps = 0;
             d.started_at = now_millis();
         }
@@ -8852,11 +8912,11 @@ pub fn handle_direct_download_event(
                         false
                     } else {
                         d.received_bytes = received;
-                        if total > 0 && received > total {
-                            d.total_bytes = 0;
-                        } else if total > 0 {
-                            d.total_bytes = total;
-                        }
+                        d.total_bytes = if total > 0 && received <= total {
+                            total
+                        } else {
+                            0
+                        };
                         d.speed_bps = if speed_bps == 0 || d.speed_bps == 0 {
                             speed_bps
                         } else {
@@ -8870,7 +8930,7 @@ pub fn handle_direct_download_event(
             };
             if updated {
                 push_ui_state(app);
-                broadcast_internal_pages(app);
+                broadcast_internal_pages_local_routes(app, &["downloads"]);
                 refresh_downloads_popup_if_open(app);
             }
         }

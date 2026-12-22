@@ -336,6 +336,7 @@ pub struct ActiveDownloadTracker {
     pub last_sample_at: u64,
     pub last_progress_at: u64,
     pub last_bcast_at: u64,
+    pub dirty_bcast: bool,
     pub full_since: Option<u64>,
     pub confirm_prompted: bool,
 }
@@ -953,6 +954,9 @@ impl BrowserState {
                 });
             if tot > 0 {
                 Some(rec.saturating_mul(100).checked_div(tot).unwrap_or(0).min(100) as u8)
+            } else if !has_running {
+                // All active downloads are paused with unknown total -> show static 0% instead of pulsing
+                Some(0)
             } else {
                 None
             }
@@ -1380,6 +1384,24 @@ mod tests {
         // Paused item (90%) and compressed overflow item (120 > 50) must not skew active 25/100 = 25%
         assert_eq!(snap.download_progress_pct, Some(25));
         assert!(downloads_popup_height_logical(&st.storage.downloads) >= 350);
+
+        // When the ONLY active download is paused with unknown total, return static Some(0) (not indeterminate None)
+        st.storage.downloads = vec![DownloadRecord {
+            id: "4".into(),
+            filename: "paused-stream.bin".into(),
+            url: "https://example.com/d".into(),
+            save_path: String::new(),
+            total_bytes: 0,
+            received_bytes: 4096,
+            state: "in_progress".into(),
+            started_at: 1,
+            speed_bps: 0,
+            paused: true,
+            needs_confirm: false,
+            security_blocked: false,
+            direct_mode: false,
+        }];
+        assert_eq!(st.ui_snapshot().download_progress_pct, Some(0));
     }
 
     #[test]

@@ -1124,7 +1124,9 @@ function formatDownloadMeta(d) {
   } else {
     statusText = d.security_blocked ? 'Edge 보안 검사 차단' : '중단됨';
   }
-  const sizeText = hasTot
+  const sizeText = d.state === 'completed'
+    ? fmtBytes(d.total_bytes || d.received_bytes)
+    : hasTot
     ? `${fmtBytes(Math.min(d.received_bytes, d.total_bytes))} / ${fmtBytes(d.total_bytes)}`
     : fmtBytes(d.received_bytes);
   return { pct, isIndet: d.state === 'in_progress' && !d.paused && !d.needs_confirm && pct === null, statusText, sizeText };
