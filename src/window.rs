@@ -48,9 +48,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, FOLDERID_Desktop, IFileOpenDialog,
-    ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
-    SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    HDROP, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH,
+    ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteW,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
@@ -768,8 +767,6 @@ pub fn force_redraw_window(hwnd: HWND) {
     }
 }
 
-pub const CRBROWSER_AUMID: &str = "CrBrowser.Desktop";
-
 const PKEY_AUMID_FMTID: windows::core::GUID =
     windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3);
 const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
@@ -794,19 +791,111 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
-/// Sets CrBrowser's explicit Windows AppUserModelID before any window or WebView2 spawns so
-/// Windows Taskbar groups CrBrowser and WebView2 helper windows (DevTools, etc.) together.
-pub fn init_process_app_user_model_id() {
+fn known_folder_path_str(folder_id: &windows::core::GUID) -> Option<String> {
     unsafe {
-        let _ = SetCurrentProcessExplicitAppUserModelID(w!("CrBrowser.Desktop"));
+        let pwstr = SHGetKnownFolderPath(folder_id, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s
     }
 }
 
-/// Stamps CrBrowser's AppUserModelID, relaunch metadata, and (optionally) CrBrowser's HICON onto
-/// `hwnd` so WebView2's standalone DevTools/popup windows group cleanly under CrBrowser's taskbar
-/// icon instead of appearing as a separate blue WebView2 taskbar entry.
+/// Computes Windows Shell's exact system-generated AppUserModelID for an executable path
+/// (KnownFolder GUID substitution for machine Program Files/System folders, otherwise the
+/// executable path verbatim). Leaving CrBrowser's own process & main window on Windows'
+/// native exe-path identity prevents duplicate taskbar icons with any pinned shortcut, while
+/// stamping this canonical AUMID onto WebView2 DevTools windows groups them cleanly under
+/// CrBrowser's single taskbar icon.
+pub(crate) fn canonical_aumid_for_path(exe_path: &str, folder_map: &[(&str, &str)]) -> String {
+    let cleaned = exe_path.strip_prefix(r"\\?\").unwrap_or(exe_path).trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let cleaned_lower = cleaned.to_ascii_lowercase();
+    for (dir, guid) in folder_map {
+        let dir_trimmed = dir.trim_end_matches('\\');
+        if dir_trimmed.is_empty() {
+            continue;
+        }
+        let dir_lower = dir_trimmed.to_ascii_lowercase();
+        if cleaned_lower.starts_with(&dir_lower)
+            && cleaned.as_bytes().get(dir_trimmed.len()) == Some(&b'\\')
+        {
+            return format!("{guid}{}", &cleaned[dir_trimmed.len()..]);
+        }
+    }
+    cleaned.to_string()
+}
+
+/// Returns Windows' canonical auto-generated AppUserModelID for the running CrBrowser executable.
+pub fn canonical_crbrowser_aumid() -> &'static str {
+    static CACHED: OnceLock<String> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            use windows::Win32::UI::Shell::{
+                FOLDERID_ProgramFilesCommonX64, FOLDERID_ProgramFilesCommonX86,
+                FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_System,
+                FOLDERID_SystemX86, FOLDERID_Windows,
+            };
+            let exe_str = std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if exe_str.is_empty() {
+                return String::new();
+            }
+            let candidates: [(&windows::core::GUID, &str); 7] = [
+                (
+                    &FOLDERID_ProgramFilesCommonX64,
+                    "{6365D5A7-0F0D-45E5-87F6-0DA56B6A4F7D}",
+                ),
+                (
+                    &FOLDERID_ProgramFilesCommonX86,
+                    "{DE974D24-D9C6-4D3E-BF91-F4455120B917}",
+                ),
+                (
+                    &FOLDERID_ProgramFilesX64,
+                    "{6D809377-6AF0-444B-8957-A3773F02200E}",
+                ),
+                (
+                    &FOLDERID_ProgramFilesX86,
+                    "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}",
+                ),
+                (
+                    &FOLDERID_System,
+                    "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}",
+                ),
+                (
+                    &FOLDERID_SystemX86,
+                    "{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}",
+                ),
+                (
+                    &FOLDERID_Windows,
+                    "{F38BF404-1D43-42F2-9305-67DE0B28FC23}",
+                ),
+            ];
+            let resolved: Vec<(String, &str)> = candidates
+                .iter()
+                .filter_map(|(fid, guid)| known_folder_path_str(fid).map(|p| (p, *guid)))
+                .collect();
+            let refs: Vec<(&str, &str)> = resolved
+                .iter()
+                .map(|(p, g)| (p.as_str(), *g))
+                .collect();
+            canonical_aumid_for_path(&exe_str, &refs)
+        })
+        .as_str()
+}
+
+/// Stamps CrBrowser's canonical exe-path AppUserModelID, relaunch metadata, and (optionally)
+/// CrBrowser's HICON onto an external WebView2 `hwnd` (e.g., DevTools) so it groups cleanly under
+/// CrBrowser's single taskbar icon instead of appearing as a separate blue WebView2 taskbar entry.
 pub fn apply_crbrowser_taskbar_identity(hwnd: HWND, apply_window_icon: bool) -> bool {
     if hwnd.0.is_null() {
+        return false;
+    }
+    let aumid = canonical_crbrowser_aumid();
+    if aumid.is_empty() {
         return false;
     }
     let exe_str = std::env::current_exe()
@@ -816,7 +905,7 @@ pub fn apply_crbrowser_taskbar_identity(hwnd: HWND, apply_window_icon: bool) -> 
     let mut stamped = false;
     unsafe {
         if let Ok(store) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd) {
-            let pv_id = windows::core::PROPVARIANT::from(CRBROWSER_AUMID);
+            let pv_id = windows::core::PROPVARIANT::from(aumid);
             if store.SetValue(&PKEY_APP_USER_MODEL_ID, &pv_id).is_ok() {
                 if !exe_str.is_empty() {
                     let pv_cmd = windows::core::PROPVARIANT::from(exe_str.as_str());
@@ -3269,7 +3358,6 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
             cyBottomHeight: 0,
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        apply_crbrowser_taskbar_identity(hwnd, false);
 
         // Owned floating popup window (for Omnibox suggestions, menus, popovers)
         let popup_ptr = Rc::into_raw(Rc::clone(app)) as *const std::ffi::c_void;
@@ -4447,5 +4535,39 @@ mod tests {
         assert!("DATA:text/html,hi"
             .get(..14)
             .is_some_and(|p| p.eq_ignore_ascii_case("data:text/html")));
+    }
+
+    #[test]
+    fn canonical_aumid_matches_windows_shell_known_folders() {
+        let folders = [
+            (r"C:\Program Files\Common Files", "{6365D5A7-0F0D-45E5-87F6-0DA56B6A4F7D}"),
+            (r"C:\Program Files (x86)\Common Files", "{DE974D24-D9C6-4D3E-BF91-F4455120B917}"),
+            (r"C:\Program Files", "{6D809377-6AF0-444B-8957-A3773F02200E}"),
+            (r"C:\Program Files (x86)", "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}"),
+            (r"C:\Windows\System32", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}"),
+            (r"C:\Windows", "{F38BF404-1D43-42F2-9305-67DE0B28FC23}"),
+        ];
+        assert_eq!(
+            canonical_aumid_for_path(r"C:\Program Files\CrBrowser\CrBrowser.exe", &folders),
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\CrBrowser\CrBrowser.exe"
+        );
+        assert_eq!(
+            canonical_aumid_for_path(r"\\?\c:\program files\CrBrowser\CrBrowser.exe", &folders),
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\CrBrowser\CrBrowser.exe"
+        );
+        // Must NOT confuse "Program Files (x86)" with "Program Files"
+        assert_eq!(
+            canonical_aumid_for_path(r"C:\Program Files (x86)\CrBrowser\CrBrowser.exe", &folders),
+            r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\CrBrowser\CrBrowser.exe"
+        );
+        // Per-user %LOCALAPPDATA%\Programs keeps full path verbatim (matching Get-StartApps)
+        assert_eq!(
+            canonical_aumid_for_path(
+                r"C:\Users\test\AppData\Local\Programs\CrBrowser\CrBrowser.exe",
+                &folders
+            ),
+            r"C:\Users\test\AppData\Local\Programs\CrBrowser\CrBrowser.exe"
+        );
+        assert!(!canonical_crbrowser_aumid().is_empty());
     }
 }

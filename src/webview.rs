@@ -13791,7 +13791,8 @@ mod detach_repro_tests {
         };
 
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-        crate::window::init_process_app_user_model_id();
+        let expected_aumid = crate::window::canonical_crbrowser_aumid();
+        assert!(!expected_aumid.is_empty(), "canonical AUMID must be non-empty");
         {
             let app = crate::window::BrowserApp::new(
                 true,
@@ -13801,6 +13802,11 @@ mod detach_repro_tests {
                 Some((-3000, -3000)),
             );
             crate::window::create_windows(&app).expect("create window");
+            assert_eq!(
+                crate::window::read_window_app_user_model_id(app.hwnd.get()),
+                None,
+                "main CrBrowser window must not override native exe-path AUMID"
+            );
             init_environment(Rc::clone(&app));
 
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
@@ -13863,7 +13869,7 @@ mod detach_repro_tests {
                         found_devtools = ctx.found;
                         let _ = crate::window::brand_webview_windows_for_pid(browser_pid);
                         found_aumid = crate::window::read_window_app_user_model_id(found_devtools);
-                        if found_aumid.as_deref() == Some(crate::window::CRBROWSER_AUMID) {
+                        if found_aumid.as_deref() == Some(expected_aumid) {
                             break;
                         }
                     }
@@ -13888,8 +13894,8 @@ mod detach_repro_tests {
             );
             assert_eq!(
                 found_aumid.as_deref(),
-                Some(crate::window::CRBROWSER_AUMID),
-                "DevTools window must carry CrBrowser AppUserModelID, got {found_aumid:?}"
+                Some(expected_aumid),
+                "DevTools window must carry canonical CrBrowser AppUserModelID, got {found_aumid:?}"
             );
         }
         if com {

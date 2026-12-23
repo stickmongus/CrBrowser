@@ -2484,7 +2484,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.12 (최신 · WebView2 기본 다운로드 팝업 차단 &amp; 다운로드 진행률 버그 수정)</h2>
+        <h2>v2.12.13 (최신 · 작업 표시줄 고정 시 아이콘 2개 중복 표시 수정 &amp; DevTools 그룹 통합 유지)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>작업 표시줄 고정 아이콘 중복(2개 표시) 완전 해결</b>: v2.12.9에서 도입한 커스텀 <code>AppUserModelID</code>(<code>CrBrowser.Desktop</code>)가 기존 작업 표시줄 고정 바로가기와 불일치해 실행 시 CrBrowser 아이콘이 2개로 갈라지던 문제를 수정했습니다. CrBrowser 본체 프로세스·메인 창·설치 바로가기는 Windows 기본 실행 파일 경로 기반 식별자를 그대로 사용해 기존 고정 아이콘을 다시 고정하지 않아도 즉시 하나로 합쳐집니다.<br>
+          • <b>F12 개발자 도구(DevTools) 작업 표시줄 통합 유지</b>: 외부 WebView2 개발자 도구 창에는 Windows 셸이 자동 생성하는 CrBrowser의 정확한 정규 <code>AppUserModelID</code>(<code>KnownFolder GUID + 상대 경로</code>)를 계산해 적용하므로, 작업 표시줄 고정 시 단일 아이콘을 유지하면서도 F12 개발자 도구가 여전히 CrBrowser 그룹 안으로 깔끔하게 통합됩니다.
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.12 (WebView2 기본 다운로드 팝업 차단 &amp; 다운로드 진행률 버그 수정)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>WebView2 기본 다운로드 UI 중복 노출 차단</b>: 모든 콘텐츠 WebView에 <code>ICoreWebView2_9::IsDefaultDownloadDialogOpenChanged</code> 감시 핸들러를 연결해, 사용자가 <b>유지 확인</b>을 직접 누른 경우를 제외하고 WebView2 기본 다운로드 팝업이 CrBrowser 다운로드 UI와 함께 뜨는 즉시 자동 닫기 처리했습니다.<br>
           • <b>다운로드 진행률 멈춤·오표시 버그 수정</b>: 200ms 스로틀 구간 내 빠른 진행률 변화가 다음 폴링에서 누락되어 팝업/다운로드 페이지가 과거 %에 멈추던 버그를 <code>dirty_bcast</code> 플래그로 수정, 완료 시 실제 디스크 파일 크기로 <code>received_bytes</code>/<code>total_bytes</code> 일치(<code>0 B / 5 MB</code> 오표시 제거), 직접 받기 전환 시 이전 <code>total_bytes</code> 잔존 제거, 일시정지된 미정 크기 다운로드의 툴바 무한 애니메이션 중지, 다운로드 진행 중 타 내부 페이지 불필요 재렌더링 제거
