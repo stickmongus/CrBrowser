@@ -1,7 +1,7 @@
 ; CrBrowser 2.0 Installer Script (Inno Setup 6)
 
 #define MyAppName "CrBrowser"
-#define MyAppVersion "2.12.13"
+#define MyAppVersion "2.12.14"
 #define MyAppPublisher "CrBrowser"
 #define MyAppExeName "CrBrowser.exe"
 
@@ -40,6 +40,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "..\dist\CrBrowser.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+Type: files; Name: "{autoprograms}\{#MyAppName}.lnk"
+Type: files; Name: "{autodesktop}\{#MyAppName}.lnk"
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"

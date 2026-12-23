@@ -48,8 +48,9 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, FOLDERID_Desktop, IFileOpenDialog,
-    ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteW,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH,
+    ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
+    SetCurrentProcessExplicitAppUserModelID, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    HDROP, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
@@ -887,9 +888,25 @@ pub fn canonical_crbrowser_aumid() -> &'static str {
         .as_str()
 }
 
+/// Explicitly registers CrBrowser's canonical Windows-generated exe-path AppUserModelID on the
+/// process so Windows Taskbar matches existing pinned shortcuts (e.g.
+/// `{6D809377-6AF0-444B-8957-A3773F02200E}\CrBrowser\CrBrowser.exe`) directly instead of falling
+/// back to any stale `shell:AppsFolder` Start Menu cache entry from earlier versions.
+pub fn init_process_app_user_model_id() {
+    let aumid = canonical_crbrowser_aumid();
+    if aumid.is_empty() || aumid.encode_utf16().count() > 128 {
+        return;
+    }
+    let wide: Vec<u16> = aumid.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(wide.as_ptr()));
+    }
+}
+
 /// Stamps CrBrowser's canonical exe-path AppUserModelID, relaunch metadata, and (optionally)
-/// CrBrowser's HICON onto an external WebView2 `hwnd` (e.g., DevTools) so it groups cleanly under
-/// CrBrowser's single taskbar icon instead of appearing as a separate blue WebView2 taskbar entry.
+/// CrBrowser's HICON onto `hwnd` (both CrBrowser's own main window — overriding stale
+/// `AppsFolder` cache entries — and external WebView2 DevTools windows) so all CrBrowser windows
+/// and DevTools group cleanly under the single pinned taskbar icon.
 pub fn apply_crbrowser_taskbar_identity(hwnd: HWND, apply_window_icon: bool) -> bool {
     if hwnd.0.is_null() {
         return false;
@@ -908,7 +925,8 @@ pub fn apply_crbrowser_taskbar_identity(hwnd: HWND, apply_window_icon: bool) -> 
             let pv_id = windows::core::PROPVARIANT::from(aumid);
             if store.SetValue(&PKEY_APP_USER_MODEL_ID, &pv_id).is_ok() {
                 if !exe_str.is_empty() {
-                    let pv_cmd = windows::core::PROPVARIANT::from(exe_str.as_str());
+                    let quoted_cmd = format!("\"{exe_str}\"");
+                    let pv_cmd = windows::core::PROPVARIANT::from(quoted_cmd.as_str());
                     let _ = store.SetValue(&PKEY_APP_USER_MODEL_RELAUNCH_COMMAND, &pv_cmd);
                     let icon_res = format!("{exe_str},0");
                     let pv_ico = windows::core::PROPVARIANT::from(icon_res.as_str());
@@ -3358,6 +3376,7 @@ pub fn create_windows(app: &Rc<BrowserApp>) -> windows::core::Result<(HWND, HWND
             cyBottomHeight: 0,
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        apply_crbrowser_taskbar_identity(hwnd, false);
 
         // Owned floating popup window (for Omnibox suggestions, menus, popovers)
         let popup_ptr = Rc::into_raw(Rc::clone(app)) as *const std::ffi::c_void;

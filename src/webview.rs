@@ -13793,6 +13793,7 @@ mod detach_repro_tests {
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
         let expected_aumid = crate::window::canonical_crbrowser_aumid();
         assert!(!expected_aumid.is_empty(), "canonical AUMID must be non-empty");
+        crate::window::init_process_app_user_model_id();
         {
             let app = crate::window::BrowserApp::new(
                 true,
@@ -13803,9 +13804,9 @@ mod detach_repro_tests {
             );
             crate::window::create_windows(&app).expect("create window");
             assert_eq!(
-                crate::window::read_window_app_user_model_id(app.hwnd.get()),
-                None,
-                "main CrBrowser window must not override native exe-path AUMID"
+                crate::window::read_window_app_user_model_id(app.hwnd.get()).as_deref(),
+                Some(expected_aumid),
+                "main CrBrowser window must explicitly carry canonical exe-path AUMID to override stale AppsFolder cache"
             );
             init_environment(Rc::clone(&app));
 

@@ -2484,7 +2484,14 @@ function renderChangelog() {
       ${navBar('changelog')}
       <h1 class="page-title" style="margin-bottom:20px;">${ic('list', 'ic-lg')}<span>CrBrowser 업데이트 로그</span></h1>
       <div class="panel">
-        <h2>v2.12.13 (최신 · 작업 표시줄 고정 시 아이콘 2개 중복 표시 수정 &amp; DevTools 그룹 통합 유지)</h2>
+        <h2>v2.12.14 (최신 · Windows 11 <code>AppsFolder</code> 캐시 잔존으로 인한 작업 표시줄 아이콘 중복 완전 해결)</h2>
+        <p style="color:var(--muted);line-height:1.7;margin:0;">
+          • <b>프로세스 · 메인 창에 정규 실행 파일 경로 <code>AppUserModelID</code> 명시 적용</b>: 이전 버전(<code>v2.12.9~2.12.12</code>)에서 Windows 11 <code>shell:AppsFolder</code> 캐시에 남아 있던 <code>CrBrowser.Desktop</code> 매핑 때문에 <code>v2.12.13</code>에서도 작업 표시줄 고정 아이콘과 실행 창이 분리되던 문제를 근본 수정했습니다. 프로세스(<code>SetCurrentProcessExplicitAppUserModelID</code>)와 메인 창·DevTools 창 모두에 Windows 셸 정규 경로 식별자(예: <code>{6D809377-6AF0-444B-8957-A3773F02200E}\CrBrowser\CrBrowser.exe</code>)를 명시적으로 기록해 탐색기 재시작이나 재고정 없이 즉시 기존 작업 표시줄 고정 아이콘과 하나로 합쳐집니다.<br>
+          • <b>설치 시 기존 시작 메뉴·바탕화면 바로가기 재생성</b>: 설치 프로그램(<code>[InstallDelete]</code>)이 이전 바로가기를 삭제 후 새로 생성해 Windows 시작 메뉴 캐시도 함께 정리되도록 보강했습니다.
+        </p>
+      </div>
+      <div class="panel">
+        <h2>v2.12.13 (작업 표시줄 고정 시 아이콘 2개 중복 표시 수정 &amp; DevTools 그룹 통합 유지)</h2>
         <p style="color:var(--muted);line-height:1.7;margin:0;">
           • <b>작업 표시줄 고정 아이콘 중복(2개 표시) 완전 해결</b>: v2.12.9에서 도입한 커스텀 <code>AppUserModelID</code>(<code>CrBrowser.Desktop</code>)가 기존 작업 표시줄 고정 바로가기와 불일치해 실행 시 CrBrowser 아이콘이 2개로 갈라지던 문제를 수정했습니다. CrBrowser 본체 프로세스·메인 창·설치 바로가기는 Windows 기본 실행 파일 경로 기반 식별자를 그대로 사용해 기존 고정 아이콘을 다시 고정하지 않아도 즉시 하나로 합쳐집니다.<br>
           • <b>F12 개발자 도구(DevTools) 작업 표시줄 통합 유지</b>: 외부 WebView2 개발자 도구 창에는 Windows 셸이 자동 생성하는 CrBrowser의 정확한 정규 <code>AppUserModelID</code>(<code>KnownFolder GUID + 상대 경로</code>)를 계산해 적용하므로, 작업 표시줄 고정 시 단일 아이콘을 유지하면서도 F12 개발자 도구가 여전히 CrBrowser 그룹 안으로 깔끔하게 통합됩니다.
